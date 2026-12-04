@@ -135,7 +135,10 @@ assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bd
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
 # The promiscuous listener's encrypted and too-short frames are dropped before those checks count them, with the
 # same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
-a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='72cba63050902e8156a4d30627a06972e2173b1b619795488176572efa358c05'
+# AirportItlwm port: the MAC context mask is read from the 22000 family's v1 descriptor too (iwxRxDescMacContext),
+# so the AX200/AX201/AX101/9560 listener tells its frames from the station's by mask, as the AX210 family does,
+# instead of by channel alone. The rest of the function is unchanged (tests/ax201_sim.py).
+a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='7299dcf7c4dd9a7c3197b513ac23e75c96c70dd5d84d3faa20921e982ac53a2b'
 # iwx_rx_frame: 0.6.0 adds only the phone's 5 GHz channel tracking from its TLV 18 sequence (PR #21). The AWDL
 # scheduler adds, each behind its own flag: frame counts while the follower runs (-itlschedsp); each peer's election v2
 # and sync TLV for the election (-itlschedclock), with the frame's RSSI, band and version (-itlschedelecrssi,

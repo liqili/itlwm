@@ -7503,6 +7503,15 @@ static bool awdlCoexSameChannelProbeWanted(struct iwx_softc *sc, uint64_t now)
 static bool awdlRxMacMaskValid;
 static uint8_t awdlRxMacMask;
 
+// The firmware's MAC context mask for one received frame. Both descriptor versions carry it with the same meaning
+// (iwlwifi's iwl_rx_mpdu_desc_v1/_v3 @mac_context): v3 on the AX210 family, v1 on the 22000 family (AX200, AX201,
+// AX101, 9560 class). The 22000 family used to report "no mask", which left the AX201's listener and station frames
+// told apart by channel alone, and not at all while both were on one channel. A zero mask still names no context.
+static inline uint8_t iwxRxDescMacContext(bool descV3, const struct iwx_rx_mpdu_desc *desc)
+{
+    return descV3 ? desc->v3.mac_context : desc->v1.mac_context;
+}
+
 // With promiscuous receive (or a filter state the firmware may hold), a frame is the listener's if the firmware's
 // MAC mask names the listener and not the station, or if it came in on the listener's channel while the station is
 // on another. Such frames go no further than the AWDL hand-off. A present but zero mask names no context (iface132:
@@ -13463,19 +13472,20 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     const bool rxDescAx = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
     const uint8_t rxDescChan = rxDescAx ? desc->v3.channel : desc->v1.channel;
     const uint32_t rxDescRate = le32toh(rxDescAx ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
-    const uint8_t rxDescMask = rxDescAx ? desc->v3.mac_context : 0;
+    const uint8_t rxDescMask = iwxRxDescMacContext(rxDescAx, desc);
+    const bool rxDescMaskValid = true;   // v1 and v3 both carry it
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
         /* Allow control frames in monitor mode. */
         if (len < sizeof(struct ieee80211_frame_cts)) {
             ic->ic_stats.is_rx_tooshort++;
             if (len <= maxlen - desc_size)
-                itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
+                itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescMaskValid, rxDescMask, rxDescChan, rxDescRate);
             IC2IFP(ic)->netStat->inputErrors++;
             mbuf_freem(m);
             return;
         }
     } else if (len < sizeof(struct ieee80211_frame)) {
-        if (awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx,
+        if (awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescMaskValid,
                                   rxDescMask)) {
             ++awdlCoexPromiscEarlyShort;
             mbuf_freem(m);
@@ -13483,7 +13493,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         }
         ic->ic_stats.is_rx_tooshort++;
         if (len <= maxlen - desc_size)
-            itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
+            itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescMaskValid, rxDescMask, rxDescChan, rxDescRate);
         IC2IFP(ic)->netStat->inputErrors++;
         mbuf_freem(m);
         return;
@@ -13581,7 +13591,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
      * verified as part of the CCMP nonce.
      */
     if ((mtod(m, const struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
-        awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx, rxDescMask)) {
+        awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescMaskValid, rxDescMask)) {
         ++awdlCoexPromiscEarlyProtected;
         mbuf_freem(m);
         return;
@@ -13591,7 +13601,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         if (itlRxDiag) {
             const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
                 ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
-            itlRxDiagNote(kind, ic, mtod(m, const uint8_t *), (uint32_t)mbuf_len(m), rxDescAx, rxDescMask, rxDescChan,
+            itlRxDiagNote(kind, ic, mtod(m, const uint8_t *), (uint32_t)mbuf_len(m), rxDescMaskValid, rxDescMask, rxDescChan,
                           rxDescRate);
         }
         mbuf_freem(m);
@@ -13658,8 +13668,8 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                        rate_n_flags, device_timestamp, &rxi, ml))
         return;
     
-    awdlRxMacMaskValid = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
-    awdlRxMacMask = awdlRxMacMaskValid ? desc->v3.mac_context : 0;
+    awdlRxMacMaskValid = true;
+    awdlRxMacMask = iwxRxDescMacContext(sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210, desc);
     iwx_rx_frame(sc, m, chanidx, le16toh(desc->status),
                  (phy_info & IWX_RX_MPDU_PHY_SHORT_PREAMBLE),
                  rate_n_flags, device_timestamp, &rxi, ml);
