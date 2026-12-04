@@ -45,6 +45,20 @@ jobs:
       run: |
         xcodebuild -scheme "AirportItlwm (all)" -configuration Debug -derivedDataPath build GIT_COMMIT=_${SHORT_SHA} | xcpretty && exit ${PIPESTATUS[0]}
 
+    - name: Build AirportItlwm for Sequoia and Tahoe (AirDrop)
+      # No Xcode target for these: tools/build.py builds them with the WCL sources (docs/AIRDROP.md).
+      # Only the kext goes next to the Xcode products, so the packing step zips it like the others.
+      run: |
+        for p in sequoia:Sequoia tahoe:Tahoe; do
+          python3 tools/build.py --target "${p%%:*}" --out "build/airdrop-${p%%:*}"
+          mkdir -p "$BUILD_OUTPUT/${p##*:}"
+          cp -R "build/airdrop-${p%%:*}/AirportItlwm.kext" "$BUILD_OUTPUT/${p##*:}/"
+        done
+
+    - name: Host tests (AirDrop, AX201 simulation, Xcode and build.py sources)
+      run: |
+        FORBIDDEN_SKIP_LOCALKEYS=1 python3 tools/test_awdl.py
+
     - name: Pack Artifacts
       run: |
         cd $BUILD_OUTPUT

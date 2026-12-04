@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
         output = Path(directory) / name
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
-            "-D__IO80211_TARGET=__MAC_26_0", "-I" + str(root / "include"), "-I" + str(root / "BTLEAdvFixup"), "-I" + str(root / "ForbiddenItlwm" / "WCL"),
+            "-D__IO80211_TARGET=__MAC_26_0", "-I" + str(root / "include"), "-I" + str(root / "BTLEAdvFixup"), "-I" + str(root / "AirportItlwm" / "WCL"),
             "-fsanitize=address,undefined", str(root / "tests" / (name + ".cpp")),
             "-o", str(output),
         ], check=True)
@@ -46,7 +46,12 @@ subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=T
 # The pattern set for the bluetoothd installed here (PR #1); 26.7.1's set elsewhere.
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
 pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673"}.get(build, "2671")
-subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
+# Only a Tahoe bluetoothd can match a Tahoe set: on another macOS (Ventura 13.7.8, say) the check says nothing
+# about the code, so it is skipped there; the FORBIDDEN_*_BLUETOOTHD paths below check other builds' copies.
+if build.startswith("25"):
+    subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
+else:
+    print("btleadv_patterns: skipped, this Mac runs %s, not Tahoe (set FORBIDDEN_*_BLUETOOTHD to check a copy)" % build)
 # -btleadvlocalkeys & -btleadvirklist (Instant Hotspot): check against this Mac's bluetoothd on Tahoe.
 if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and build.startswith("25"):
     subprocess.run(["python3", str(root / "tests/btleadv_localkeys.py")], check=True)
@@ -95,3 +100,9 @@ subprocess.run(["python3", str(root / "tests/btleadv_irk_vsc.py")], check=True)
 subprocess.run(["python3", str(root / "tests/native_scan_driver.py")], check=True)
 
 subprocess.run(["python3", str(root / "tests/native_scan_notifications.py")], check=True)
+
+# AX201 (22000 family): its real firmware's capabilities, and the HAL's RX MAC-context and TX command code run
+# against v1 descriptors and gen2 commands next to the AX210's v3 and gen3.
+subprocess.run(["python3", str(root / "tests/ax201_sim.py")], check=True)
+# Every Xcode target compiles what tools/build.py compiles for that macOS.
+subprocess.run(["python3", str(root / "tests/xcode_sources.py")], check=True)

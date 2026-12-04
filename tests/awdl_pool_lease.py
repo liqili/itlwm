@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
-s=(root/'ForbiddenItlwm/AirportItlwmV2.cpp').read_text()
+s=(root/'AirportItlwm/AirportItlwmV2.cpp').read_text()
 a=s.index('    int poolProbe = 0;');b=s.index('    IOSkywalkEthernetInterface::RegistrationInfo info',a)
 body=s[a:b]
 program=r'''
@@ -51,7 +51,7 @@ static bool PE_parse_boot_argn(const char*,void*,unsigned) { return true; }
 struct Owner {
     ItlSkywalkPoolView tx,rx;
     IOSkywalkPacketBufferPool *txPool=&tx,*rxPool=&rx;
-    IOEventSource queue;IOEventSource *packetQueues[3]={&queue,&queue,&queue};
+    IOEventSource queue;IOEventSource *packetQueues[4]={&queue,&queue,&queue,&queue};   // as AirportAWDLInterface.hpp: the RX copy test delivers to [3]
     template<typename... T> void setProperty(T...) {}
     void run();
 };

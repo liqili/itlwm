@@ -10,6 +10,13 @@ We highly recommend exploring our documentation before using this Kernel Extensi
 - [Compatibility](https://openintelwireless.github.io/itlwm/Compat)
 - [FAQ](https://openintelwireless.github.io/itlwm/FAQ)
 
+## AirDrop (experimental)
+
+AirportItlwm can run AirDrop (AWDL) beside normal Wi-Fi on macOS Tahoe, Sequoia 15.2+ and Sonoma 14.4+ with Intel
+Wi-Fi 6/6E cards (AX210/AX211, AX200/AX201, AX101 and 10th-gen+ 9560/9461/9462). It needs BTLEAdvFixup and
+`-btleadv`. Ventura and older get normal Wi-Fi only for now. What works, which kext to build, AX201 notes and the
+Ventura 13.7.x plan: [docs/AIRDROP.md](docs/AIRDROP.md).
+
 ## Download
 
 [![Download from https://github.com/OpenIntelWireless/itlwm/releases](https://img.shields.io/github/v/release/OpenIntelWireless/itlwm?label=Download)](https://github.com/OpenIntelWireless/itlwm/releases)
@@ -33,6 +40,7 @@ We only accept bug reports in GitHub Issues, before opening an issue, you're rec
 - [mercurysquad](https://github.com/mercurysquad) for [Voodoo80211](https://github.com/mercurysquad/Voodoo80211)
 - [OpenBSD](https://openbsd.org) for [net80211, iwn, iwm, and iwx](https://github.com/openbsd/src)
 - [pigworlds](https://github.com/OpenIntelWireless/itlwm/commits?author=pigworlds) for DVM devices support, MIRA bug fixes, and Tx aggregation for MVM Gen 1 devices
+- [retropineaple/ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm) for the AWDL (AirDrop) support and BTLEAdvFixup, and laobamac for AirportItlwm on Tahoe and Sequoia that it builds on; see [docs/AIRDROP.md](docs/AIRDROP.md#what-was-ported-and-from-where)
 - [rpeshkov](https://github.com/rpeshkov) for [black80211](https://github.com/rpeshkov/black80211)
 - [usr-sse2](https://github.com/usr-sse2) for implementing the usage of Apple RSN Supplicant and bug fixes
 - [zxystd](https://github.com/zxystd) for developing [itlwm](https://github.com/OpenIntelWireless/itlwm)

@@ -1,5 +1,11 @@
 # Installing ForbiddenItlwm
 
+> [!NOTE]
+> **In this repository (AirportItlwm with AirDrop) the kext is `AirportItlwm.kext`**, bundle `com.zxystd.AirportItlwm`,
+> executable `Contents/MacOS/AirportItlwm`. Read every `ForbiddenItlwm.kext` below as `AirportItlwm.kext`. Its
+> `Kernel` → `Add` entry is the one you already have, so you don't add a new one. The test history below is
+> ForbiddenItlwm's. Which kext to build for your macOS: [AIRDROP.md](AIRDROP.md#which-macos-gets-airdrop).
+
 This beta has been tested on one hackintosh: an HP Envy x360 13-bf with an Intel AX211, on macOS 26.7.1 (25G241), booted with OpenCore 1.0.8, with an iPhone 11. Users report it working on 26.7.2 (25G332) and 26.7.3 (25G342). The Sequoia build (15.7.3, 15.7.4, 15.7.8, 15.7.9 and 15.8 to 15.8.3) was verified offline. Users report Wi-Fi working on it. AirDrop needs 0.5.1-test1 or later; users confirmed it working on 15.8.1, 15.8.2, 15.8.3 and 15.6, on 15.8.1 and 15.8.2 before 0.6.0-beta.1. The Sonoma build (14.8.3, 14.8.4, 14.8.7, 14.8.8 and 14.8.9, test build) was verified offline, and one user reports AirDrop working on 14.8.9; it hasn't been tested on the project's hackintosh. The details are in [TESTED-HARDWARE.md](TESTED-HARDWARE.md). Read the whole page before you start.
 
 ## Before you start
@@ -62,7 +68,7 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    python3 tools/build.py --target sonoma --out build-sonoma
    ```
 
-   The result is `ForbiddenItlwm.kext` in the output folder. The first build also generates `include/FwBinary.cpp` from the firmware in `itlwm/firmware`.
+   The result is `AirportItlwm.kext` in the output folder (in ForbiddenItlwm's own repository, `ForbiddenItlwm.kext`). The first build also generates `include/FwBinary.cpp` from the firmware in `itlwm/firmware`.
 
 3. Build BTLEAdvFixup. It needs the Lilu SDK, which comes with Lilu's **DEBUG** release. Make a folder holding `MacKernelSDK` and the DEBUG `Lilu.kext`, then:
 
