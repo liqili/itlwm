@@ -106,10 +106,990 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#ifdef AIRPORT_WCL
+#include "../../ForbiddenItlwm/WCL/WCL.hpp"
+#endif
 #include "ItlIwx.hpp"
+// The tested set, on by default from 0.7.0-alpha.2 (AWDLBuildGuard.cpp).
+extern bool itlAWDLFlag(const char *name);
+extern bool itlAWDLDefaults();
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <FwData.h>
+#include <AWDLFrameParser.hpp>
+#include <AWDLFrameBuilder.hpp>
+#include <WCLScanDiag.hpp>
+#include <AWDLProbePolicy.hpp>
+#include <AWDLObservation.hpp>
+#include <AWDLPeerProbe.hpp>
+#include <AWDLPeerSchedule.hpp>
+#include <AWDLSessionFollow.hpp>
+#include <AWDLElection.hpp>
+#include <AWDLDataFrame.hpp>
+#include <AWDLRegulatory.hpp>
+#include <AWDLBlockAck.hpp>
+#include <AWDLPeerHandoff.hpp>
+#include <AWDLCacheStations.hpp>
+#include <AWDLPeerSlot.hpp>
+#include <AWDLPeerCache.hpp>
+#include <AWDLChannelMix.hpp>
+#include <AWDLAirtime.hpp>
+#include <AWDLRxDup.hpp>
+#include <AWDLSchedRestart.hpp>
+#include <AWDLSlotDiag.hpp>
+#include <AWDLFrameDump.hpp>
+#include <AWDLBaTxRules.hpp>
+#include <AWDLListenerWidth.hpp>
+#include <AWDLChainRssi.hpp>
+#include <AWDLTxPass.hpp>
+#include <AWDLServiceMerge.hpp>
+#include <AWDLSameChannelProbe.hpp>
+
+// The firmware station for the AWDL peer, used by -itlawdlba.
+constexpr uint8_t kAwdlBaStationId = 3;
+
+// Channels whose NVM/LAR entry has IWX_NVM_CHANNEL_GO_CONCURRENT ("GO operation is allowed when connected to
+// BSS"), filled by iwx_init_channel_map. The listener may treat such a passive channel as usable while the
+// station is associated on the same channel or in the same 5 GHz UNII sub-band, as Linux does for
+// IEEE80211_CHAN_IR_CONCURRENT (cfg80211_ir_permissive_check_wdev). -itlawdlnoirconcurrent turns it off.
+static uint8_t awdlCoexIrConcurrent[howmany(IEEE80211_CHAN_MAX + 1, NBBY)];
+static bool awdlCoexIrConcurrentOff;
+static uint32_t awdlCoexIrConcurrentUsed; // Channel checks that passed only because of this rule.
+// The listener's AWDL data peers (AWDLPeerSlot.hpp). awdlPeer, slot 0, is the peer with station 3, which may also
+// get our send agreement. -itlawdlmultipeer (on by default from 0.7.0-beta.1; -itlawdlnomultipeer turns it off) uses
+// the further slots: each peer gets its own station (5 and up, one slot per station the firmware has), receive
+// sessions and send aggregation, instead of being refused while slot 0 belongs to someone else.
+static ItlAWDL::PeerSlot awdlPeers[ItlAWDL::kMaxPeerSlots];
+static ItlAWDL::PeerSlot &awdlPeer = awdlPeers[0];
+static bool awdlCoexMultiPeer;
+// Test only (itlsimslotskip=N, with -itlawdlmultipeer): slots below N are never given to a peer, so one phone lands
+// in slot N and runs the further slots' code. The skipped slots stay empty (no station, no airtime), unlike real
+// devices there would. awdlFirstPeerSlot() is 0 without the flag.
+static unsigned awdlSimSlotSkip;
+static unsigned awdlPeerSlotsUsable = 1;
+// The firmware's station count (IWX_UCODE_TLV_FW_NUM_STATIONS; 0 = not given), for itlAWDLPeerCacheMaximum.
+static unsigned awdlFirmwareStations;
+static unsigned awdlFirstPeerSlot() { return ItlAWDL::firstSkippedSlots(awdlSimSlotSkip, awdlPeerSlotsUsable); }
+static uint32_t awdlPeerSlotAdds, awdlPeerSlotRemoves, awdlPeerSlotFailures, awdlPeerSlotFull;
+// -itlawdlstatest (test only, off by default): once per boot, with the listener up and no further slot in use, add
+// firmware stations 5 and up on the listener with made-up local addresses, note how many the firmware accepts, and
+// remove them again: how many peers it could hold (ITLAWDLStationTest). May restart the firmware if it objects.
+static bool awdlCoexStationTestEnabled, awdlCoexStationTestDone;
+static char awdlCoexStationTestResult[160];
+static bool awdlPeerAnyAdded()
+{
+    for (unsigned i = 0; i < awdlPeerSlotsUsable; ++i)
+        if (awdlPeers[i].added)
+            return true;
+    return false;
+}
+static bool awdlPeerAnyReceiveSession()
+{
+    for (unsigned i = 0; i < awdlPeerSlotsUsable; ++i)
+        if (awdlPeers[i].added && awdlPeers[i].rxTids)
+            return true;
+    return false;
+}
+// Sending to the further slots' peers (-itlawdlmultipeer): each gets its own aggregation queue, ADDBA request,
+// agreement, sequence and firmware rate control by slot 0's rules (AWDLBaTxRules.hpp). Once agreed, all its unicast
+// data goes through that queue in order; while the queue is full or paused, or its send gate is closed, its frames
+// wait here (freed with its station), and once this hold is full they stay parked in awdl0's queue, as slot 0's do.
+// Each slot's own schedule drives its pause and gate (awdlCoexPeerPauseStep, awdlPeerGateClosed).
+constexpr unsigned kAwdlPeerHoldMax = 128;
+static ItlAWDL::BoundedFifo<mbuf_t, kAwdlPeerHoldMax> awdlPeerHold[ItlAWDL::kMaxPeerSlots];
+static uint32_t awdlPeerTxQueues, awdlPeerTxAgreements, awdlPeerTxAggFrames, awdlPeerTxHeld, awdlPeerTxHoldDrops,
+    awdlPeerTxSingles, awdlPeerTxCandidates;
+// Held frames kept after a failed aggregate copy (tried again on the next pump), single frames that waited for the
+// peer's aggregation queue to drain first, and send agreements retried after a failure (ITLAWDLMultiPeerGuards).
+static uint32_t awdlPeerTxAggRetries, awdlPeerTxOrderWaits, awdlPeerTxRetries;
+constexpr uint64_t kAwdlPeerTxRetryUS = 30000000ULL;
+// The slot (index into awdlPeers) of the management frame being sent, kept with its descriptor so its completion
+// is credited to that peer.
+static uint8_t awdlCoexSendingPeer;
+// A peer without a station that we send bulk data to while slot 0 belongs to another peer: it gets a further slot.
+static uint8_t awdlTxCand[6];
+static uint32_t awdlTxCandFrames;
+static ItlAWDL::BaTxBulkState awdlTxCandBulk;
+static ItlAWDL::PeerSlot *awdlPeerForTxQueue(int qid)
+{
+    if (qid < 0)
+        return nullptr;
+    for (unsigned i = 0; i < awdlPeerSlotsUsable; ++i)
+        if (awdlPeers[i].txQueue == qid)
+            return &awdlPeers[i];
+    return nullptr;
+}
+static void awdlPeerHoldFree(unsigned slot)
+{
+    mbuf_t m = nullptr;
+    while (slot < ItlAWDL::kMaxPeerSlots && awdlPeerHold[slot].pop(m))
+        mbuf_freem(m);
+}
+static uint8_t awdlPeerIndex(const ItlAWDL::PeerSlot &slot) { return uint8_t(&slot - awdlPeers); }
+// While a slot's management frames are being sent (RAII).
+struct AwdlSendingPeer {
+    explicit AwdlSendingPeer(const ItlAWDL::PeerSlot &slot) { awdlCoexSendingPeer = awdlPeerIndex(slot); }
+    ~AwdlSendingPeer() { awdlCoexSendingPeer = 0; }
+};
+// -itlawdlcoextx: the second context's own station (the monitor's number, unused in station mode)
+// and queue, for AWDL frames sent beside Wi-Fi.
+static bool awdlCoexTx;
+static int awdlCoexQueue = -1;
+static int awdlCoexBaTxResetting = -1;
+// -itlawdlcoexmulti: the listener gets the spare PHY context and its own binding on another channel (6
+// for now), and the firmware, which manages time quotas itself (DYNAMIC_QUOTA), shares the radio between
+// it and the station. Without it, or if that channel can't be used, the listener shares the station's.
+constexpr int kAwdlCoexPhyId = 1;
+static bool awdlCoexMulti, awdlCoexMultiActive;
+static const char *awdlCoexMultiState = "off";
+static uint32_t awdlCoexPhyResult, awdlCoexMultiBindResult;
+// The listener's PHY context width. It applies only while that context's own command is being built:
+// each PHY command records which context it builds before computing the width, so a station command
+// built while ours waits can't pick it up.
+static int awdlCoexPhyWidth = -1; // Only while our own PHY command is being built; -1 otherwise.
+// Stage 2: the listener's own channel moves between 149 at 80 MHz and 6 at 20 MHz as the firmware's channel
+// map allows. Its ACK and frame rates follow that channel's band, not the BSS's.
+static struct ieee80211_channel *awdlCoexOwnChan;
+static int awdlCoexOwnWidth = -1, awdlCoexWide80FailedGen = -1, awdlCoexCountryGen = -1;
+static uint32_t awdlCoexMoves, awdlCoexMoveFailures, awdlCoexCountryNotices, awdlCoexCountryAnswers;
+static uint32_t awdlCoexCountryLastStatus, awdlCoexCountryAnswerSeconds;
+static uint16_t awdlCoexCountryNotice, awdlCoexCountryAnswered;
+static uint8_t awdlCoexCountrySource, awdlCoexCountrySourceAnswered;
+static bool awdlCoexCountryPending, awdlCoexCountryLearned;
+// GET_CURRENT reads while no country is learned (see awdlCoexTxTask): count, finds, last reply (mcc << 8 | source).
+static uint64_t awdlCoexCountryPollUS;
+static uint32_t awdlCoexCountryPolls, awdlCoexCountryPollFinds, awdlCoexCountryPollLast;
+// Bits 0-3: a beacon hint on 149, 153, 157, 161; bit 4: on 6; bits 8-11: on 36, 40, 44, 48
+// (ITLAWDLCoexBeaconHints).
+static uint32_t awdlCoexBeaconHints;
+// Apple's AWDL 5 GHz channel, as the phone's own channel sequence (TLV 18) shows it: 149 where the country
+// allows it, else 44 (Japan, for example). The listener follows it, as a Mac would. 0 until a peer is heard.
+// It lapses after kAwdlCoexPeer5GLifeUS without a frame. It's kept across firmware restarts.
+static uint8_t awdlCoexPeer5G;
+static uint64_t awdlCoexPeer5GUS;
+static uint32_t awdlCoexPeer5GFrames, awdlCoexPeer5GChanges;
+constexpr uint64_t kAwdlCoexPeer5GLifeUS = 600000000ULL;
+// The first channel of the 80 MHz block a listener channel belongs to: 149-161 or 36-48. 0 otherwise.
+static inline unsigned awdlCoex80BlockFirst(unsigned ch)
+{
+    if (ch >= 149 && ch <= 161 && (ch - 149) % 4 == 0) return 149;
+    if (ch >= 36 && ch <= 48 && ch % 4 == 0) return 36;
+    return 0;
+}
+static uint64_t awdlCoexLastMoveUS;
+// A move between two usable 5 GHz channels waits for a choice that held this long, and for this long
+// without AWDL data (#68). ITLAWDLCoexMovesSettleDropped counts choices that changed before they settled.
+static constexpr uint64_t kAwdlCoexMoveSettleUS = 60000000ULL, kAwdlCoexMoveQuietUS = 30000000ULL;
+static int awdlCoexSettleWant, awdlCoexSettleGen = -1;
+// The search on 6 for a device not heard yet (#35); -itlawdlnosearch6 turns it off. Wait 30 s after the listener is
+// added, then spend 15 s of every 60 s on 6 while no device's schedule is fresh.
+static constexpr uint64_t kAwdlCoexSearch6StartUS = 30000000ULL, kAwdlCoexSearch6CycleUS = 60000000ULL,
+    kAwdlCoexSearch6DwellUS = 15000000ULL;
+static bool awdlCoexNoSearch6, awdlCoexSearch6Active;
+static uint64_t awdlCoexAddedAtUS;
+static int awdlCoexSearch6Gen = -1;
+static uint32_t awdlCoexSearch6Dwells;
+// The follower (-itlschedsp, in the scheduler set): before each run of macOS's AWDL plan on the listener's channel it
+// sends SESSION_PROTECTION_CMD (v1, P2P_GO_NEGOTIATION, no start time) for the P2P Device handle in the listener's
+// binding, which brings the binding, and so the listener, on air for the run (include/AWDLSessionFollow.hpp).
+// Frames on the listener's and the station's channel are counted while a session runs and while none does. A send
+// error stops it for the boot; a firmware restart starts it again (-itlschedsafe).
+static bool awdlSchedSp, awdlSchedSpOff, awdlSchedSpActive;
+static uint32_t awdlSchedSpMacId = 1;   // the MAC the last session went to
+static uint32_t awdlSchedSpConf = 2, awdlSchedSpSent, awdlSchedSpStarts, awdlSchedSpEnds, awdlSchedSpFails,
+    awdlSchedSpLisIn, awdlSchedSpStaIn, awdlSchedSpLisOut, awdlSchedSpStaOut, awdlSchedSpStation;
+static uint64_t awdlSchedSpNextUS, awdlSchedSpFirstUS, awdlSchedSpStartUS, awdlSchedSpInUS;
+static int awdlSchedSpGen = -1, awdlSchedSpLastErr;
+// The firmware generation in which a listener session last started (-1: none yet). The overlap exceptions
+// (-itlsched80, -itlsched160) wait for it, so they never run before the scheduler really works.
+static int awdlSchedStartedGen = -1;
+static const char *awdlSchedSpState = "off";
+// Session timing: start delay (send to start notification) and real length, host time.
+static uint32_t awdlSchedSpDurationTU = 64;
+static bool awdlSchedSpAwaitStart;
+// Station transitions (join, leave, roam): sessions cancelled before the listener's contexts go, ticks skipped
+// meanwhile, and the last cancel's error. A live session on a MAC whose binding is removed asserts the firmware
+// (UMAC 0x2000320f on every network switch with itlawdlsched=3, 2026-11-24).
+static uint32_t awdlSchedLeaveCancels, awdlSchedTransitionSkips;
+static int awdlSchedLeaveCancelErr;
+static uint64_t awdlSchedSpSentUS, awdlSchedSpDelaySumUS, awdlSchedSpDelayMinUS = ~0ULL, awdlSchedSpDelayMaxUS,
+    awdlSchedSpLenMinUS = ~0ULL, awdlSchedSpLenMaxUS;
+static uint32_t awdlSchedSpDelays, awdlSchedSpAwdlIn, awdlSchedSpAwdlBase, awdlSchedSpAwdlMark;
+// The follower's timer: a one-shot for runs starting within 250 ms; never more than one session at a time.
+static CTimeout *awdlSchedFollowTimer;
+static struct task awdlSchedFollowTaskEntry;
+static bool awdlSchedFollowArmed;
+static int awdlSchedFollowArmedGen = -1;
+static uint64_t awdlSchedFollowSendAtUS, awdlSchedFollowEndUS, awdlSchedFollowLastDutyUS, awdlSchedFollowLateSumUS,
+    awdlSchedFollowLateMaxUS;
+static uint32_t awdlSchedFollowAligned, awdlSchedFollowDuty, awdlSchedFollowArms, awdlSchedFollowFired,
+    awdlSchedFollowStale, awdlSchedFollowEntries, awdlSchedFollowLateN;
+// why fired requests were dropped: plan/generation/token changed, the elected clock moved a second-channel run,
+// a session or move still running, a state that stops the follower, or the run already over.
+static uint32_t awdlSchedFollowStalePlan, awdlSchedFollowStaleClock, awdlSchedFollowStaleBusy,
+    awdlSchedFollowStaleState, awdlSchedFollowStaleLate;
+// -itlschedsecond: how far the elected clock may move an armed second-channel run before it is dropped.
+static constexpr uint64_t kAwdlSchedSecondClockToleranceUS = 1000;
+// the current session's requested length.
+static uint32_t awdlSchedSpCurDurTU;
+// macOS's own plan (AirportItlwmV2.cpp hands it over), followed on the elected AWDL clock.
+extern uint8_t itlAWDLPlanChannels[16];
+#ifdef AIRPORT_WCL
+// -itlscandiag (WCLScanDiag.hpp, defined in WCL.cpp): beacons and probe responses heard while macOS's scan runs.
+extern ItlAWDL::ScanDiag itlScanDiag;
+extern bool itlScanDiagOn;
+#endif
+extern volatile uint32_t itlAWDLPlanVersion;
+static uint32_t awdlSchedPlanVersionSeen, awdlSchedPlanTorn, awdlSchedPlanListener,
+    awdlSchedPlanStation, awdlSchedPlanOther;
+static uint8_t awdlSchedPlanLast[16];
+// -itlschedadvertise: advertise the schedule the radio really follows.
+static bool awdlSchedAdvertise;
+static uint32_t awdlSchedAdvertiseServed, awdlSchedAdvertiseRefused;
+// Entries the listener doesn't run are advertised as 0 (not available), as an iPhone marks its own: only the
+// station's context is on the station's channel then, and it can't ACK AWDL. -itlschedadvstation, off by default,
+// advertises the station's channel there instead (the behaviour before 2026-11-28). awdlSchedAdvertiseUnavailable
+// counts the 0 entries advertised.
+static bool awdlSchedAdvStation;
+static uint32_t awdlSchedAdvertiseUnavailable;
+// Entry 0 is never advertised 0 (ItlAWDL::advertisedEntryZero): an iPhone drops every frame whose channel sequence
+// starts with 0, so entry 0 carries macOS's channel, the station's where macOS put it there. Frames built that way.
+static uint32_t awdlSchedEntryZeroAdvertised;
+// -itlschedawdloff: while macOS has AWDL turned off (setAWDL_SYNC_ENABLED 0,
+// kept in AirportItlwmV2.cpp's itlAWDLSyncOn), the follower sends no session and the executed plan isn't
+// advertised, so the station gets the air back. macOS turns AWDL off on its own when nothing uses it.
+extern volatile uint32_t itlAWDLSyncOn;
+static bool awdlSchedHonorOff;
+static uint32_t awdlSchedOffSkips, awdlSchedOffStale;
+static inline bool awdlSchedAwdlOff() { return awdlSchedHonorOff && !itlAWDLSyncOn; }
+// -itlawstart: APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START (41) for macOS, once
+// per extended AW on the follower's clock, as the chip posts it. macOS re-checks the station's traffic only from
+// this event while AWDL is on. itlAWDLAwStart (posted by AirportItlwmV2.cpp's timer) builds the 36-byte payload.
+static bool awdlSchedAwStart;
+static uint32_t awdlSchedAwStartServed, awdlSchedAwStartRefused, awdlSchedAwStartRepeat;
+static uint32_t awdlSchedAwStartLastEaw;
+static bool awdlSchedAwStartHaveLast;
+// -itlawend, with -itlawstart: APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END (43) closing each extended AW
+// opened by an AW start. Without it macOS logs "AWDL SANITY FAILURE: Back to Back start events" at every start
+// (sanityCheckAWStart's open-AW flag at peer manager +0x4280 is cleared only by the end event). Built by itlAWDLAwEnd.
+static bool awdlSchedAwEnd;
+static bool awdlSchedAwOpen;                 // a start was posted and not yet closed
+static uint32_t awdlSchedAwOpenEaw;
+static ItlAWDL::Clock awdlSchedAwOpenClock = ItlAWDL::ownClock();
+static uint32_t awdlSchedAwEndServed, awdlSchedAwEndLate, awdlSchedAwEndClockMoved;
+static uint64_t awdlSchedAwEndBcnSince;      // station-up time for the beacon estimate (0 = station down)
+static ItlAWDL::Clock awdlSchedPlanClockNow = ItlAWDL::ownClock();   // the clock the follower last used
+// -itlschedextend: AW extension. In macOS's plan a 0 entry is free time; a real
+// Mac's chip extends the AWDL window into it while AWDL data flows. While AWDL data was received or sent within
+// kAwdlSchedExtHoldUS, the follower treats each 0 entry that follows one of the listener's entries (up to the next
+// non-zero entry, runs still capped at kFollowMaxEntries) as the listener's. Otherwise the station keeps it.
+// Channel 6's runs, the advertised plan and the AW-start events keep macOS's entries.
+static bool awdlSchedExtend;
+static uint32_t awdlSchedExtLastRx, awdlSchedExtLastTx, awdlSchedExtActiveTicks, awdlSchedExtIdleTicks,
+    awdlSchedExtSlots;
+static uint64_t awdlSchedExtActiveUS;
+constexpr uint64_t kAwdlSchedExtHoldUS = 200000;
+// the extended listener plan, advertised (itlAWDLExecPlan) while the extension is active, so peers
+// see us on the listener's channel in the extended slots. awdlSchedExtPlanUS is when it was last set.
+static uint8_t awdlSchedExtPlan[16];
+static uint64_t awdlSchedExtPlanUS;
+static uint32_t awdlSchedExtAdvertised;
+// -itlfwcrashrec, off by default, read only: a record of why the firmware restarted that survives
+// the restart, since the driver's 512-line log ring is overwritten by then. The last 4 firmware error tables
+// (filled in iwx_nic_error), a count per init_task site, macOS's interface disables, and command waits that
+// ran out (with the command id). Stored only; published from the coex task (ITLFwCrashRecords, ITLFwRestarts).
+// The AWDL scheduler: on by default with the tested set (from 0.7.0-beta.1), so the driver follows macOS's plan as
+// a real Mac does. itlawdlsched=<bits> still sets it: 1 = the scheduler set, 3 = the set plus its diagnostics
+// (-itlschedskew, -itlawdlpmdebug, -itlfwcrashrec, -itlrxloss), 0 = off (the 0.6.0-beta.4 behaviour), as does
+// -itlawdlnosched. -itlawdlnodefaults leaves it off unless itlawdlsched is set. Each flag on its own still turns its
+// part on.
+constexpr uint32_t kItlResWork = 0x1, kItlResDiag = 0x2;
+// How the scheduler was chosen, for ITLAWDLSchedStatus: 0 default, 1 itlawdlsched=N, 2 -itlawdlnosched, 3 no defaults.
+static uint8_t itlAwdlSchedSource;
+uint32_t itlAwdlSchedMask()
+{
+    static uint32_t mask = 0xffffffffU;
+    if (mask == 0xffffffffU) {
+        uint32_t v = 0;
+        int dummy = 0;
+        if (PE_parse_boot_argn("itlawdlsched", &v, sizeof(v))) {
+            mask = v;
+            itlAwdlSchedSource = 1;
+        } else if (PE_parse_boot_argn("-itlawdlnosched", &dummy, sizeof(dummy))) {
+            mask = 0;
+            itlAwdlSchedSource = 2;
+        } else if (!itlAWDLDefaults()) {
+            mask = 0;
+            itlAwdlSchedSource = 3;
+        } else {
+            mask = kItlResWork;
+            itlAwdlSchedSource = 0;
+        }
+    }
+    return mask;
+}
+bool itlResFlag(const char *name, uint32_t bit)
+{
+    int dummy = 0;
+    return PE_parse_boot_argn(name, &dummy, sizeof(dummy)) || (itlAwdlSchedMask() & bit);
+}
+static uint64_t awdlUptimeUS();
+// -itlawdlamsdurx, experimental: answer an Apple device's ADDBA with A-MSDU allowed when it asks (iPhones do), as a
+// real Mac's receiver may. The firmware already splits A-MSDUs into MSDUs on receive (iwx_rx_mpdu_mq clears the
+// A-MSDU bit, the reorder buffer handles subframes), so each reaches the AWDL hand-off as a plain data frame.
+// ITLAWDLAmsduRx: requests that asked / didn't, answers that allowed it, and A-MSDU subframes received with AWDL's
+// BSSID (whether the AWDL parser then took them shows in the data counters).
+static bool awdlAmsduRx;
+static uint32_t awdlAmsduRxAsked, awdlAmsduRxNotAsked, awdlAmsduRxAllowed, awdlAmsduRxSubframes;
+// -itlawdlamsdutx, experimental (step A2: plumbing, no packing yet): our ADDBA requests offer A-MSDU, the peer's
+// answer bit is kept per slot, the AWDL stations' rate control is configured with the VHT baseline maximum MPDU
+// length (3895) so the firmware can enable A-MSDU per TID, its TLC A-MSDU updates are kept per slot (apart from the
+// rate updates). TX buffers need no change: with VT-d every TX slot's bounce buffer is at least 4096 bytes
+// (bus_dmamap_create allocates MAX(size, 4096)), and without it the mbuf cursor takes several 2048-byte segments.
+// ITLAWDLAmsduTx shows what was offered, agreed and enabled. Off: unchanged.
+static bool awdlAmsduTx;
+static uint32_t awdlAmsduTxOffers, awdlAmsduTxAgreed, awdlAmsduTxRefused, awdlAmsduTxTlcUpdates,
+    awdlAmsduTxTlcUnmatched;
+// The largest MPDU iwx_tx's aggregation path takes: the VT-d bounce buffer (4096) less room for nothing else; the
+// 802.11 header goes into the TX command, the rest is the mapped payload.
+static constexpr size_t kAwdlAmsduTxBuffer = 4096;
+// Step A3: A-MSDUs sent and their subframes; tries that didn't pack, by reason: not ready (no agreement or the firmware
+// hasn't enabled A-MSDU on the TID), no room (the first frame leaves no room under the limits), nothing next (the next
+// queued frame isn't for this peer, doesn't fit, or frames are parked), split (both taken, but packing failed: each
+// went on as a frame of its own, in order).
+static uint32_t awdlAmsduTxSent, awdlAmsduTxSubframes, awdlAmsduTxNotReady, awdlAmsduTxNoRoom, awdlAmsduTxNoNext,
+    awdlAmsduTxSplit;
+static constexpr uint16_t kAwdlAmsduTxMaxMpdu = uint16_t(ItlAWDL::kAmsduBaselineMpdu);
+// The last A-MSDU TX command as handed to the hardware (length, offload_assist, TB1 length, payload segments and the
+// first two segment lengths, queue): if the firmware still rejects one, ITLAWDLAmsduTx shows what it was given.
+static uint32_t awdlAmsduTxLastLen, awdlAmsduTxLastOffload, awdlAmsduTxLastTb1, awdlAmsduTxLastSegs,
+    awdlAmsduTxLastSeg0, awdlAmsduTxLastSeg1, awdlAmsduTxLastQueue;
+// The station's receive Block Ack sessions (sc_rx_ba_sessions, mirrored for ITLRxBaSessions): the firmware's
+// receive sessions are one pool for the station and every AWDL peer, so the key shows them side by side.
+static uint32_t itlStationRxBa;
+// -itlawdlairtime: where slot 0's send time goes (AWDLAirtime.hpp), sampled at each data pump, Block Ack
+// notification and coex tick, in the gate. Published as ITLAWDLAirtime. Diagnostics only.
+static bool awdlAirtime;
+static ItlAWDL::AirtimeMeter awdlAirtimeMeter;
+static int awdlAirtimeGen = -1;
+static uint8_t awdlAirtimePeer[6];
+static uint8_t awdlAirtimeSlot;   // the peer slot being measured (slot 0, or a further slot when slot 0 is empty)
+static uint32_t awdlAirtimeOutOfGate;
+static bool itlFwCrashRec;
+struct ItlFwCrashRecord {
+    uint64_t upUS;
+    int gen;
+    uint32_t valid, id, trm0, trm1, blink2, ilink1, ilink2, d1, d2, d3, lastCmd, hcmd, gp2;
+    // The UMAC table (the command processor's own assert), filled by iwx_nic_umac_error right after.
+    uint32_t uvalid, uid, ublink1, ublink2, uilink1, uilink2, ud1, ud2, ud3, ucmd;
+    // the last kItlFwCmdHist host commands before the assert (wide id, ms before it), oldest first.
+    uint32_t histCode[16];
+    uint32_t histMsBefore[16];
+    uint16_t histLen[16];
+    uint8_t histCount;
+};
+static ItlFwCrashRecord itlFwCrashRecords[4];
+// The newest crash's error tables as the firmware wrote them, in full: firmware 68 declares a 300-byte LMAC and a
+// 76-byte UMAC error table in its own debug TLVs, and the structs above read only the first 152 and 60 bytes
+// (#97, #87). Raw words, read from the same base right after the parsed read; not interpreted. Published as
+// ITLFwCrashRaw.
+static constexpr unsigned kItlFwRawLmacWords = 300 / 4, kItlFwRawUmacWords = 76 / 4;
+static uint32_t itlFwRawLmac[kItlFwRawLmacWords], itlFwRawUmac[kItlFwRawUmacWords];
+static uint8_t itlFwRawLmacCount, itlFwRawUmacCount;
+static uint64_t itlFwRawUS;
+// the last 16 host commands sent (with -itlfwcrashrec), copied into each crash record.
+static constexpr unsigned kItlFwCmdHist = 16;
+static uint32_t itlFwCmdHistCode[kItlFwCmdHist];
+static uint64_t itlFwCmdHistUS[kItlFwCmdHist];
+static uint16_t itlFwCmdHistLen[kItlFwCmdHist];
+static uint32_t itlFwCmdHistNext;
+static uint32_t itlFwCrashCount, itlFwRestartSites[16], itlFwLastRestartSite, itlFwDisables, itlFwCmdTimeouts,
+    itlFwLastTimeoutCmd, itlFwPublishedStamp;
+static uint64_t itlFwLastRestartUS, itlFwLastDisableUS, itlFwLastTimeoutUS, itlFwNextPublishUS;
+// Restarts that follow a fault, counted on every boot (not only with -itlfwcrashrec): the AirDrop scheduler's restart
+// limit uses it. Which sites are faults: ItlAWDL::isFaultRestartSite (AWDLSchedRestart.hpp).
+static uint32_t itlFwFaultRestarts;
+static inline void itlFwNoteRestart(unsigned site)
+{
+    if (ItlAWDL::isFaultRestartSite(site))
+        ++itlFwFaultRestarts;
+    if (!itlFwCrashRec)
+        return;
+    if (site < 16)
+        ++itlFwRestartSites[site];
+    itlFwLastRestartSite = site;
+    itlFwLastRestartUS = awdlUptimeUS();
+}
+// -itlschedhandle, followers 6 and 7: the listener stays a LISTENER (its data path works) and a
+// second context, MAC 2, a P2P Device with its own address that never transmits, joins the listener's binding
+// as the handle the follower's sessions are sent to. If a session on one MAC brings the binding on air, the
+// listener gets the session's airtime too. Any failure turns the handle off for the boot.
+constexpr uint32_t kAwdlSchedHandleMacId = 2;
+static bool awdlSchedHandle, awdlSchedHandleOff, awdlSchedHandleAdded;
+static int awdlSchedHandleGen = -1;
+static uint32_t awdlSchedHandleAdds, awdlSchedHandleRemoves, awdlSchedHandleErr;
+// -itlschedclock, followers 6 and 7: the AWDL election and the master's clock (AWDLElection.hpp).
+// Peers' election v2 and sync TLVs are noted as they arrive; the election runs at each follower tick; macOS's
+// plan is then laid on the master's clock when we follow one, and our frames advertise the result.
+// Our own metric and counter come from macOS's template (AirportItlwmV2.cpp, itlAWDLSelf*).
+static bool awdlSchedClock;
+static ItlAWDL::Election awdlSchedElection;
+// -itlschedelecrssi, or itlschedelecrssi=N for -N dBm: the election skips peers below this smoothed
+// RSSI, as IO80211's own election does (default -78 dBm). 0 = off.
+static int32_t awdlSchedElectionMinRssi;
+static ItlAWDL::ElectionResult awdlSchedElectionNow;
+static uint64_t awdlSchedElectionRunUS;
+static uint32_t awdlSchedElectionFrames, awdlSchedElectionSyncs, awdlSchedElectionChanges, awdlSchedElectionClocked;
+static uint32_t awdlSchedElectionWeakSkips;   // election runs that left a weak peer out
+extern volatile uint32_t itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown;
+extern volatile uint32_t itlAWDLSelfElectionId, itlAWDLSelfElectionIdKnown;
+extern volatile int32_t itlAWDLElectionRssiFromMacOS;
+// AirportItlwmV2.cpp: macOS's election result (ELECTION_PARAMS, ADVERTISERS); the version is odd while written.
+extern ItlAWDL::MacOSElectionChoice itlAWDLMacChoice;
+extern volatile uint32_t itlAWDLMacChoiceVersion;
+extern volatile uint32_t itlAWDLMacChoiceParams, itlAWDLMacChoiceAdvertisers, itlAWDLMacChoiceRejected;
+// -itlsvctiming, AirportItlwmV2.cpp: peers' service responses not seen in the last 10 s, in the log.
+extern bool itlSvcTimingOn();
+extern volatile uint32_t itlSvcUpdates;
+extern volatile uint64_t itlSvcLastUpdateUS;
+static void awdlSvcNoteResponses(const uint8_t *frame, size_t length, uint64_t nowUS)
+{
+    struct Seen { uint32_t hash; uint64_t us; };
+    static Seen seen[32];
+    static uint32_t next, loggedThisSecond, totalThisSecond, newThisSecond;
+    static uint64_t secondStartUS;
+    if (!frame || length < 40)
+        return;
+    if (nowUS - secondStartUS >= 1000000) {
+        if (totalThisSecond)   // repeats are the iPhone answering again with records we already have
+            XYLog("ITLSVC %llu rx second: %u service responses, %u new\n", (unsigned long long)(nowUS / 1000),
+                  totalThisSecond, newThisSecond);
+        secondStartUS = nowUS;
+        loggedThisSecond = totalThisSecond = newThisSecond = 0;
+    }
+    for (size_t i = 40; i + 3 <= length;) {
+        const size_t n = size_t(frame[i + 1]) | size_t(frame[i + 2]) << 8;
+        if (i + 3 + n > length)
+            return;
+        if (frame[i] == 2 && n) {   // service response
+            ++totalThisSecond;
+            uint32_t h = 2166136261u;
+            for (size_t k = 0; k < n; ++k)
+                h = (h ^ frame[i + 3 + k]) * 16777619u;
+            bool known = false;
+            for (auto &s : seen)
+                if (s.hash == h && nowUS - s.us < 10000000) { s.us = nowUS; known = true; break; }
+            if (!known) {
+                ++newThisSecond;
+                seen[next++ % 32] = {h, nowUS};
+                if (loggedThisSecond++ < 30) {
+                    const uint64_t since = itlSvcLastUpdateUS ? (nowUS - itlSvcLastUpdateUS) / 1000 : 0;
+                    XYLog("ITLSVC %llu rx new service response from ..:%02x:%02x len %u, +%llu ms after update #%u\n",
+                          (unsigned long long)(nowUS / 1000), frame[14], frame[15], unsigned(n),
+                          (unsigned long long)since, itlSvcUpdates);
+                }
+            }
+        }
+        i += 3 + n;
+    }
+}
+// -itlschedelecapple: IO80211's own election rules (AWDLElection.hpp runApple) in place of OWL's.
+static bool awdlSchedElectionApple;
+static ItlAWDL::ElectionResult awdlSchedElectionLastApple;   // per-rule skip counts of the last run
+// The follower syncs to the parent macOS elected (ELECTION_PARAMS and ADVERTISERS after each of macOS's
+// elections), as a real Mac's firmware does; its own election only fills in while macOS's choice can't be used
+// (not sent yet, stale, or a parent not heard here). On with the scheduler; -itlschedownelect keeps the
+// driver's own election in charge. With two deciders, the driver's clock and macOS's choice flipped at
+// different moments when the iPhone's RSSI sat at IO80211's -65 dBm edge (2026-11-27).
+static bool awdlSchedFollowMacOS;
+static uint32_t awdlSchedMacOSUsed, awdlSchedMacOSFallback, awdlSchedMacOSDisagree;
+static ItlAWDL::MacOSElectionChoice awdlSchedMacOSLast;
+// -itlschedch6, with -itlschedhandle: macOS's slots on channel 6 too. PHY 2
+// (unused by the station, which stays on PHY 0) is tuned to 6, and MAC 3, a second P2P Device handle with its
+// own address, promiscuous so it hears AWDL's broadcast frames, never transmitting, is bound to it alone. The
+// follower sends each run's session to the handle of that run's channel. Listen only: our own frames go out
+// on the listener's channel. Any failure turns channel 6 off for the boot.
+constexpr uint32_t kAwdlSchedCh6MacId = 3;
+constexpr int kAwdlSchedCh6PhyId = 2;
+constexpr uint8_t kAwdlSchedCh6Channel = 6;
+static bool awdlSchedCh6, awdlSchedCh6Off, awdlSchedCh6Added;
+// -itlschedch6quiet, with -itlschedch6: keep listening on channel 6 but don't advertise it. The
+// channel-6 handle is a listen-only P2P Device context and can't ACK; the iPhone's own statistics (two sysdiagnoses,
+// 2026-11-19) show its unicast to us failing 95% in slot 8, the plan's channel-6 slot (17 OK, 320 no-ACK, against
+// ~0.1% in every other slot). Advertising the slot unavailable (0; the station's channel before 2026-11-28) keeps
+// it from sending us unicast where we can't answer, which in thin plans (AWDL slots 2, 8, 10) was a third of its
+// chances and made TCP setup take 13-30 s.
+static bool awdlSchedCh6Quiet;
+static uint32_t awdlSchedCh6QuietSlots;
+// -itlschedmacchan: the listener's 5 GHz channel is the one macOS chose, as on a
+// real Mac, where the chip follows the host's channel sequence. macOS's userland sets the AWDL secondary master channel
+// (setAWDL_SECONDARY_MASTER_CHANNEL; IO80211 keeps it at +0x4294 and sends it on; 149 here) and its
+// 16-slot plan names it in its AWDL slots. The driver's own picker (the min rule: what nearby phones name) is then
+// only the fallback: when macOS named nothing, or the firmware's channel map doesn't allow macOS's channel here (the
+// firmware's regulatory answer stays final).
+extern volatile uint32_t itlAWDLReqSecondaryMaster;
+static bool awdlSchedMacChan;
+// #101: the follower pauses while macOS's AirDrop channel (awdlSchedMacChanWant) isn't the listener's, e.g. macOS asks for
+// 44 inside a 160 MHz station channel (PR #21's rule keeps the listener out). Following macOS's plan then gave the
+// listener no slots at all, so the Mac and the iPhone never met. Paused, the listener runs as without the scheduler.
+static bool awdlSchedPaused;
+static uint32_t awdlSchedPauses, awdlSchedPausedTicks;
+// -itlsched160 (part of itlawdlsched=1): with the scheduler, the listener may sit inside a 160 MHz (or 80+80)
+// station channel, at 20 MHz, instead of PR #21's rule keeping it out (that rule came from a listener sharing time by
+// quota, not sessions).
+static bool awdlSched160;
+// -itlsched80 (part of itlawdlsched=1): with the scheduler, the listener stays at 80 MHz when the station is at 80 MHz
+// in the same block on another primary (e.g. station 157/80, listener 149), instead of dropping to 20 MHz (#26's rule,
+// seen with quota time-sharing). With -itlsched160 too, the listener inside a 160 MHz station channel gets 80 MHz.
+// Either needs a running scheduler (awdlSchedOverlapReady) for 80 MHz; -itlschedoldoverlap turns both off.
+static bool awdlSched80;
+// Test-only, to recreate #101 without a 160 MHz router: -itlsimsta160 tells the firmware the station's 80 MHz link in
+// 36-64 or 100-128 is 160 MHz wide (the AP still uses 80); itlsimmacchan=N stands in for macOS's AirDrop channel, and
+// the follower runs macOS's AirDrop slots on N; -itlsimunusable treats macOS's channel as unusable.
+static bool awdlSimSta160, awdlSimUnusable;
+static unsigned awdlSimMacChan;
+static unsigned awdlSchedMacChanWant, awdlSchedMacChanPicked;
+// #122: macOS's AirDrop channel can't be used here (passive with nothing heard on it, e.g. 149 under CN), while the
+// listener is on another 5 GHz channel the iPhone's own sequence uses. -itlschedsub (part of itlawdlsched=1, off with
+// -itlschednosub): instead of pausing (#101), macOS's AirDrop entries run on the listener's channel and our frames
+// advertise that channel there, so macOS keeps its timing and only the channel differs. The scheduler then really
+// runs, and the 80 MHz overlap rules apply as for any running scheduler (inside a 160 MHz station channel too).
+// awdlSchedSubst: the substitution in force (ItlAWDL::substitutionUpdate), from 0 when none. It holds for
+// kAwdlSchedSubHoldUS after the iPhone was last seen naming the listener's channel, so a stale sequence doesn't flip it
+// between ticks.
+static bool awdlSchedSub;
+static ItlAWDL::PlanSubstitution awdlSchedSubst;
+static uint32_t awdlSchedSubTicks;
+static constexpr uint64_t kAwdlSchedSubHoldUS = 60000000ULL;
+static uint32_t awdlSchedMacChanFollowed, awdlSchedMacChanUnusable, awdlSchedMacChanNone, awdlSchedMacChanFromPlan;
+// -itlawdlumi: macOS's one-shot unicast MI (AirportItlwmV2.cpp) goes out as the next sync frame, at the
+// start of the peer's AW on our channel (the multicast AW timing), or at once without timing, or anyway after 1.1 s.
+// itlAWDLUmiGo tells the sync builder this frame may carry it.
+extern volatile uint32_t itlAWDLUmiPending, itlAWDLUmiGo;
+extern volatile uint64_t itlAWDLUmiAtUS;
+static bool awdlUmi;
+static uint32_t awdlUmiInAw, awdlUmiUntimed, awdlUmiLate;
+// itlschedlead=N us: how long before each run of macOS's plan the session is
+// requested (default kFollowLeadUS, 7 ms). In testing, the firmware starts a session 0.26-10.1 ms after the request (mean
+// 3.4) and the timer fires up to 2.9 ms late, so with 7 ms some sessions began up to ~6 ms into the AW; an iPhone in
+// AWDL Low Power sends only at its AW start, and its slot-10 unicast to us failed 8 of 10 there. The end stays the
+// run's end. Each session's real start against its run's start is counted (ITLAWDLSchedStartVsRun).
+static uint64_t awdlSchedLeadUS = ItlAWDL::kFollowLeadUS;
+static uint64_t awdlSchedSpRunStartUS;   // the run the session awaited serves (0 = not a plan run)
+static uint64_t awdlSchedFollowArmedRunStartUS;
+static uint32_t awdlSchedStartEarly, awdlSchedStartLate1, awdlSchedStartLate2, awdlSchedStartLate4,
+    awdlSchedStartLate8, awdlSchedStartLateMore, awdlSchedStartMidRun;
+static uint64_t awdlSchedStartEarlySumUS, awdlSchedStartLateMaxUS;
+// -itlschedhandover: one session runs at a time, and the follower picks the next
+// one only after the current one ended, so a run that starts where the last one ends (channel 6 in slot 8, then 149
+// in slot 9; a run split at kFollowMaxEntries) was asked for after it had begun (135 of 1114, 12%). With the
+// flag a session whose next run (either channel) starts within the lead of its end ends that much earlier (never
+// below one AW), and the coex task wakes at the session's planned end instead of on its 2/20 ms period, so the next
+// request goes out on time. ITLAWDLSchedHandover counts the trimmed sessions and wakes.
+static bool awdlSchedHandover;
+static uint64_t awdlSchedSpPlannedEndUS;
+static uint32_t awdlSchedHandoverTrims, awdlSchedHandoverSkipped, awdlSchedHandoverWakes;
+static uint64_t awdlSchedHandoverTrimSumUS;
+// -itlschedsecond (experiment, flag only; #45, mixed-channel step 2): macOS's plan can name a second 5 GHz channel
+// (44, from a nearby device's highest allowed channel) beside its home channel (149); a real Mac's chip switches to it in
+// those slots. The follower serves those runs too: before such a run the listener's own PHY context (1) is retuned
+// to the second channel at 20 MHz, and back to the home channel (and its width) before the next home run, or when
+// the follower stops. Only the PHY changes: the listener's channel, stations and sessions stay as they are. While
+// retuned, our own frames are held (the data pump and sync frames, quietly, not counted as refusals): this step only
+// listens there. Test only: itlsimsecond=N (36-177) moves the entries in itlsimsecondmask (default 0x0c00, entries 10
+// and 11) from the home channel to N, to measure what retuning costs with devices on the home channel only. Any
+// failed retune turns it off for the firmware generation. ITLAWDLSchedSecond shows the counts.
+static bool awdlSchedSecond;
+static unsigned awdlSimSecondChan;
+static uint16_t awdlSimSecondMask = 0x0c00;
+static struct ieee80211_channel *awdlSchedSecondTuned;   // the listener's PHY is retuned here (null: at home)
+static unsigned awdlSchedSecondNow;                      // the second channel of the last plan decision (0 none)
+static int awdlSchedSecondOffGen = -1, awdlSchedSecondLastErr;
+static uint32_t awdlSchedSecondRuns, awdlSchedSecondAway, awdlSchedSecondHome, awdlSchedSecondErrors,
+    awdlSchedSecondRefused, awdlSchedSecondTxHeld;
+static uint32_t awdlSchedSecondRefusedCh, awdlSchedSecondRefusedWhy, awdlSchedSecondRefusedFlags;
+// Test only (itlsecondvar): which difference from the ordinary listener move (awdlCoexRetarget) a retune copies,
+// to find what made the first hardware retune assert the firmware (UMAC 0x20101a28 on PHY_CONTEXT_CMD):
+// 1 wait 30 ms after the last session's end, 2 remove the peer stations first and send the MAC MODIFY after (as
+// the move does). Variant 4 (stay at the home width away) fixed it and is now the rule. A failed retune turns the
+// experiment off for the boot.
+static uint32_t awdlSchedSecondVariant;
+// -itlschedsecondtx (step 2a, needs -itlschedsecond): while the listener is on the second channel, unicast data
+// goes to the peers whose own schedule puts them on that channel now (awdlSchedSecondPass); every other peer's
+// frames stay parked in awdl0's queue, in order. Management frames, Block Ack setup and sync frames still wait for
+// home. Nothing new is submitted in the last kAwdlSchedSecondTxStopUS of the visit, so the queues drain before it
+// ends. Without the flag a visit holds every frame, as before.
+static bool awdlSchedSecondTx;
+static ItlAWDL::TxPassList awdlSchedSecondPass;
+static uint32_t awdlSchedSecondTxSent, awdlSchedSecondTxRefused, awdlSchedSecondTxNearEnd, awdlSchedSecondPassPeak,
+    awdlSchedSecondTxIdle;
+static constexpr uint64_t kAwdlSchedSecondTxStopUS = 4000;
+static bool awdlSchedSecondBootOff;
+static uint64_t awdlSchedSpEndedUS;
+static uint32_t awdlSchedSecondSettleWaits, awdlSchedSecondPeerRemovals, awdlSchedSecondMacErrors;
+static constexpr uint64_t kAwdlSchedSecondSettleUS = 30000;
+static uint64_t awdlSchedSecondTookSumUS, awdlSchedSecondTookMaxUS;
+// A PHY command can sleep with the gate released. Stop every listener submission while draining/switching.
+static bool awdlSchedSecondSwitching, awdlSchedSecondDraining;
+static uint32_t awdlSchedSecondBusy, awdlSchedSecondStale, awdlSchedSecondRx;
+// Step 2b (-itlschedsecondtx): sync frames heard there that kept a schedule; Block Ack pauses lifted because the
+// peer's schedule has it on the visited channel; retunes that passed a paused peer's queue (its station sends
+// nothing, so its frames can't go out on the wrong channel).
+static uint32_t awdlSchedSecondSchedFrames, awdlSchedSecondPeerHere, awdlSchedSecondPausedPass;
+// A paused peer's queue passes a retune only once the pause has stood this long: the DISABLE_TX command is asynchronous
+// and an A-MPDU the firmware already started may still be on the air (a VHT TXOP is at most ~5.5 ms). The 2026-11-24
+// mixed-channel review: a host pause flag alone doesn't prove no old frame can go out.
+static constexpr uint64_t kAwdlSchedSecondPauseSettleUS = 6000;
+static uint32_t awdlSchedSecondPauseUnsettled;
+// -itlschedsecondsync (step 2c, needs -itlschedsecondtx): our TLVs advertise the entries the listener visits on the
+// second channel (instead of the station's channel), and our sync and MI frames go out there during an open visit, as a
+// real Mac sends in its AWs on each channel of its plan. Advertised only while the experiment is on for the generation:
+// a refused or failed retune stops it, so we never keep advertising a channel we don't go to.
+static bool awdlSchedSecondSync;
+static uint32_t awdlSchedSecondSyncSent, awdlSchedSecondAdvertised;
+// Step 2d (with -itlschedsecondsync): Block Ack frames heard during a visit (requests, teardowns, answers); our
+// answers held at home because the peer's schedule has it on the second channel then, and answers sent there.
+static uint32_t awdlSchedSecondBaRx, awdlSchedSecondAnswersHeld, awdlSchedSecondAnswersSent;
+static unsigned awdlSchedFollowArmedChannel;
+static uint32_t awdlSchedFollowArmedToken, awdlSchedFollowArmedPlan;
+static ItlAWDL::Clock awdlSchedFollowArmedClock;
+// -itlschedskew, measurement only: (1) how long our sync frames take from build (when their sync TLV
+// is stamped with the time) to TX completion; (2) while we are our own master, where the schedule peer puts the end
+// of each extended AW in its own sync TLV (its copy of our clock) against where our clock puts it: skew = its end -
+// ours, in us (host RX time, so biased late by RX latency). In testing, the iPhone's Low Power slot-10 unicast to us
+// failed with our sessions 8 ms early and 149 in our slot 10, and it logged "slot 0 start too soon (55ms)".
+static bool awdlSchedSkew;
+static uint64_t awdlSyncBuildUS;   // build time of the sync frame in flight
+static uint32_t awdlSyncTxLatN, awdlSyncTxLat1, awdlSyncTxLat2, awdlSyncTxLat4, awdlSyncTxLat8, awdlSyncTxLatMore;
+static uint64_t awdlSyncTxLatSumUS, awdlSyncTxLatMaxUS;
+// with -itlschedskew, itlawdlsched=3; measurement only: while we follow a master, how well our clock tracks it.
+// Each frame's on-air time comes from its GP2 stamp: host time minus GP2 is tracked, and its minimum over the last two
+// seconds is the fastest receive path, so a frame's excess over it is its receive delay (no register read). For the
+// master's sync frames: that delay, and our plan clock's error against the master's own sync TLV at the on-air time.
+static uint64_t awdlGp2Wraps;
+static uint32_t awdlGp2Last;
+static int64_t awdlGp2OffMinCur, awdlGp2OffMinPrev;
+static uint64_t awdlGp2OffSecondUS;
+static bool awdlGp2OffValid;
+static uint32_t awdlFollowN, awdlFollowNoMatch, awdlFollowLate, awdlFollowEarly, awdlFollowBucket[7], awdlFollowLatBucket[7];
+static int64_t awdlFollowSumUS, awdlFollowMinUS, awdlFollowMaxUS, awdlFollowLastUS;
+static uint64_t awdlFollowLatSumUS, awdlFollowLatMaxUS;
+// The host-time excess of a frame received at host time hostUS with GP2 stamp gp2, over the fastest recent path.
+static int64_t awdlRxDelayUS(uint64_t hostUS, uint32_t gp2)
+{
+    if (awdlGp2OffValid && gp2 < awdlGp2Last && awdlGp2Last - gp2 > 0x80000000U)
+        ++awdlGp2Wraps;
+    awdlGp2Last = gp2;
+    const int64_t off = int64_t(hostUS) - int64_t((awdlGp2Wraps << 32) + gp2);
+    if (!awdlGp2OffValid || hostUS - awdlGp2OffSecondUS >= 1000000ULL) {
+        awdlGp2OffMinPrev = awdlGp2OffValid ? awdlGp2OffMinCur : off;
+        awdlGp2OffMinCur = off;
+        awdlGp2OffSecondUS = hostUS;
+        awdlGp2OffValid = true;
+    }
+    if (off < awdlGp2OffMinCur)
+        awdlGp2OffMinCur = off;
+    const int64_t base = awdlGp2OffMinCur < awdlGp2OffMinPrev ? awdlGp2OffMinCur : awdlGp2OffMinPrev;
+    return off - base;
+}
+// -itlschedonair: every peer's election view and sync TLV is taken at the frame's on-air time
+// (host time minus the receive delay), so following a master no longer shifts our clock late by the receive delay
+// (1.7 ms late on average, 8-17 ms in 5% of samples). A sync TLV from a frame delayed by more than
+// kAwdlOnAirMaxDelayUS isn't used for the clock (its view still counts).
+static bool awdlSchedOnAir;
+static constexpr int64_t kAwdlOnAirMaxDelayUS = 8000;
+static uint32_t awdlOnAirUsed, awdlOnAirRejected;
+static unsigned awdlUsBucket(uint64_t mag)
+{
+    return mag < 250 ? 0 : mag < 500 ? 1 : mag < 1000 ? 2 : mag < 2000 ? 3 : mag < 4000 ? 4 : mag < 8000 ? 5 : 6;
+}
+static uint32_t awdlSkewN, awdlSkewNoMatch, awdlSkewBucket[7];   // |skew| <0.5, <1, <2, <4, <8, <16, >=16 ms
+static int64_t awdlSkewSumUS, awdlSkewMinUS = INT64_MAX, awdlSkewMaxUS = INT64_MIN, awdlSkewLastUS;
+static uint32_t awdlSkewLate, awdlSkewEarly;   // its end after ours / before ours by >= 1 ms
+// -itlschedsyncfirst, with -itlschedsynctx: sync frames ahead of queued data. In testing, 15% of sync
+// frames still waited >= 8 ms (max 329 ms) inside sessions; they share the listener's ring with non-aggregated data
+// (bulk data has its own aggregation queue at the same priority). When a sync frame is due in its window but the
+// ring holds frames, new data is held (the data pump skips) for at most kAwdlSyncFirstMaxHoldUS until the ring is
+// empty, then the sync frame goes. Measured either way (with -itlschedskew): the frames queued ahead in the ring and
+// in the aggregation queue at each submit, and the build->TX delay split by an empty or busy ring.
+static bool awdlSyncFirst;
+static constexpr uint64_t kAwdlSyncFirstMaxHoldUS = 6000;
+static uint64_t awdlSyncFirstHoldSinceUS;
+static uint32_t awdlSyncFirstHolds, awdlSyncFirstHeldTicks, awdlSyncFirstTimeouts, awdlSyncFirstPumpSkips;
+static uint64_t awdlSyncFirstHoldMaxUS;
+// itlschedstartdelay=N s, 0-60: how long the follower waits after its first
+// tick before it binds the handle and starts sessions (and with them the AW-start events). It was a fixed 60 s from E1.
+// In testing, in that minute macOS warns "Did not get AW start event", marks the iPhone absent, and a Companion
+// Link connection opened then dies half-open; the iPhone later reuses it and its first send fails. Without the
+// argument: 60 s, as before.
+static uint64_t awdlSchedStartDelayUS = 60000000ULL;
+static uint64_t awdlSchedSpFirstTickUS, awdlSchedFollowStartedUS;
+// -itlschedsafe: (1) after a firmware restart the follower starts again in the
+// new generation instead of stopping for the rest of the boot (an E1 rule; sync-2, 2026-11-22: after one assert at
+// 40.9 s the follower stayed off and the iPhone no longer saw the Mac); it stops only after restarts in a crash loop (AWDLSchedRestart.hpp: paused twice, then off for the boot). Only a restart after a
+// fault (itlFwFaultRestarts) counts: a new generation from a join, a
+// Wi-Fi toggle or a wake resumes without using up the limit (2026-11-27: two joins and one crash stopped it for the
+// boot, and AirDrop from the Mac stalled until the next reboot). (2) In each generation the follower starts only once macOS has had AWDL on for
+// kAwdlSchedSettleUS, its plan has arrived and the listener has not moved channel for kAwdlSchedSettleUS (sync-2: the
+// firmware asserted in SESSION_PROTECTION_CMD 2.2 s after AWDL enable, while the plan and listener were changing).
+static bool awdlSchedSafe;
+static ItlAWDL::SchedFaultPolicy awdlSchedFaultPolicy;   // faults, window, pauses (AWDLSchedRestart.hpp)
+static uint64_t awdlSchedResumeAtUS;   // while paused after a crash loop: when to try again (0 = not paused)
+// Fallback (the scheduler stopped or paused; AirDrop runs on the firmware's own timing, as in 0.6.0-beta.4): when
+// it began (0 = not in fallback), how many times this boot, and a log line each time so it's never silent.
+static uint64_t awdlSchedFallbackSinceUS;
+static uint32_t awdlSchedFallbacks;
+static constexpr uint64_t kAwdlSchedSettleUS = 3000000ULL;
+static uint32_t awdlSchedRestarts, awdlSchedResumes, awdlSchedSettleWaits, awdlSchedPauseResumes;
+static uint32_t awdlSchedReinits;      // new generations without a fault: resumed, not counted toward the limit
+static uint32_t awdlSchedSpGenFaults;  // itlFwFaultRestarts when the follower took its current generation
+static uint64_t awdlSchedSyncOnSinceUS, awdlSchedSettledAtUS;   // with the existing awdlCoexLastMoveUS
+// -itlrxloss or itlawdlsched=3: where received AWDL data goes, per second, for the last 30 s with traffic:
+// frames the listener heard, handed to awdl0, refused before the hand-off (off-channel, unknown peer, malformed, or not
+// copied: chained or over the copy buffer), and awdl0's own outcome (delivered to macOS, not addressed to our current
+// awdl0 address, pool/prepare/copy/queue failures). Sync-1 05:00: a slow iPhone -> Mac transfer with 36 QUIC PTOs and
+// no radio losses on the iPhone's side.
+extern volatile uint32_t itlAWDLRxParseBad, itlAWDLRxNotOurs, itlAWDLRxSelf, itlAWDLRxAllocFail, itlAWDLRxPrepFail,
+    itlAWDLRxCopyFail, itlAWDLRxQueueFail, itlAWDLRxDelivered, itlAWDLRxDisabled;
+extern volatile uint32_t itlAWDLRxMetaOther, itlAWDLRxMetaLast;
+static bool awdlRxLoss;
+// -itlslotdiag or itlawdlsched=3: per entry of macOS's 16-entry sequence, how much of each planned listener run a
+// confirmed session covered and which frames the listener heard there (AWDLSlotDiag.hpp; ITLAWDLSlotDiag,
+// ITLAWDLSlotRuns). Measurement only.
+static bool awdlSlotDiag;
+static ItlAWDL::SlotDiag awdlSlotDiagState;
+static bool awdlSlotRunOpen;                 // a plan run's session started and its end is still to come
+static uint64_t awdlSlotRunPlanStartUS, awdlSlotRunPlanEndUS, awdlSlotRunReqUS;
+static uint32_t awdlSlotRunActionMark, awdlSlotRunUcastMark, awdlSlotUcastToUs;
+static uint8_t awdlSlotRunChannel, awdlSlotRunFlags;
+static uint64_t awdlSlotNextPublishUS;
+// -itlawdlframedump (opt-in only, never auto-enabled by itlawdlsched=3): our last built AWDL sync frames and the
+// last heard ones, raw, in the registry (AWDLFrameDump.hpp).
+// The rings and the publish buffer take about 217 KB, so they are allocated in iwx_attach only with the flag (they
+// were static, kept in memory on every boot, before beta.2), and awdlFrameDump is set only once they exist.
+static bool awdlFrameDump;
+struct AwdlFrameDumpStore {
+    ItlAWDL::FrameDumpTx tx;   // every frame we build, whole (AWDLFrameDump.hpp)
+    ItlAWDL::FrameDump rx;
+    ItlAWDL::FrameDumpBad bad; // our frames that failed frameTlvProblem
+    uint8_t buffer[ItlAWDL::kFrameDumpTxEntries * (ItlAWDL::kFrameDumpHeader + ItlAWDL::kFrameDumpTxBytes)];
+};
+static AwdlFrameDumpStore *awdlFrameDumpStore;
+static uint32_t awdlFrameBad, awdlFrameBadReason[5];
+static uint64_t awdlFrameDumpNextPublishUS;
+// AirportItlwmV2.cpp's sync frame builder: a frame it built. Stamped with awdlUptimeUS, the clock the heard frames
+// use, so the two dumps line up (the builder's own time is passed for reference only).
+void itlAWDLFrameDumpTx(const uint8_t *frame, size_t length, uint64_t)
+{
+    if (!awdlFrameDump || !ItlAWDL::frameDumpIsSync(frame, length))
+        return;
+    const uint64_t now = awdlUptimeUS();
+    (void)ItlAWDL::frameDumpNote(awdlFrameDumpStore->tx, now, frame, length, 0, 0);
+    const unsigned problem = ItlAWDL::frameTlvProblem(frame, length);
+    if (problem) {
+        ++awdlFrameBad;
+        ++awdlFrameBadReason[problem < 5 ? problem : 0];
+        (void)ItlAWDL::frameDumpNote(awdlFrameDumpStore->bad, now, frame, length, 0, 0);
+    }
+}
+// Just before a sync frame goes to the card: the phy TX time, which a Broadcom card stamps as the frame leaves (the
+// hand-off is as close as the driver gets), and on a channel-6 copy the channel it goes out on in the sync TLV
+// (frame parity report, fixes 2 and 3). The frame dump's copy of the frame gets the same bytes.
+static void awdlSyncFrameStamp(mbuf_t packet, uint8_t channel)
+{
+    const size_t length = packet ? mbuf_len(packet) : 0;
+    if (length < 47)
+        return;
+    auto *frame = static_cast<uint8_t *>(mbuf_data(packet));
+    if (channel)
+        (void)ItlAWDL::setSyncFrameChannel(frame, length, channel);
+    (void)ItlAWDL::setSyncFramePhyTime(frame, length, uint32_t(awdlUptimeUS()));
+    if (awdlFrameDump && awdlFrameDumpStore)
+        (void)ItlAWDL::frameDumpRestampLast(awdlFrameDumpStore->tx, frame, length);
+}
+static void awdlFrameDumpPublish()
+{
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    if (!root || !awdlFrameDumpStore)
+        return;
+    AwdlFrameDumpStore &d = *awdlFrameDumpStore;
+    uint8_t *const buffer = d.buffer;
+    size_t length = ItlAWDL::frameDumpSerialize(d.tx, buffer, sizeof(d.buffer));
+    if (length)
+        root->setProperty("ITLAWDLFrameDumpTx", buffer, unsigned(length));
+    length = ItlAWDL::frameDumpSerialize(d.rx, buffer, sizeof(d.buffer));
+    if (length)
+        root->setProperty("ITLAWDLFrameDumpRx", buffer, unsigned(length));
+    length = ItlAWDL::frameDumpSerialize(d.bad, buffer, sizeof(d.buffer));
+    if (length)
+        root->setProperty("ITLAWDLFrameDumpBad", buffer, unsigned(length));
+    char text[200];
+    snprintf(text, sizeof(text), "on; built kept %u skipped %u; heard kept %u skipped %u; bad TLV structure %u "
+             "(past end %u, left over %u, repeated %u, sequence length %u)", d.tx.next,
+             d.tx.skipped, d.rx.next, d.rx.skipped, awdlFrameBad,
+             awdlFrameBadReason[1], awdlFrameBadReason[2], awdlFrameBadReason[3], awdlFrameBadReason[4]);
+    root->setProperty("ITLAWDLFrameDump", text);
+}
+static uint32_t awdlCoexDataRxNotCopied;
+struct AwdlRxSecond { uint32_t upS, heard, handed, refused, ok, notOurs, fails; };
+static AwdlRxSecond awdlRxSeconds[30];
+static uint32_t awdlRxSecondsNext;
+static uint64_t awdlRxLastSampleUS;
+static uint32_t awdlRxLast[11];
+// -itlschedch6peer, with -itlschedch6: the channel-6 handle also listens in the slots
+// where the schedule peer's own sequence (heard in the last kAwdlSchedCh6PeerFreshUS) is on channel 6 and macOS's plan
+// isn't on our listener channel. In testing, in AWDL Low Power the iPhone is on 6 in slots 0 and 8 (149 only in 2 and 10);
+// we listened on 6 only in slot 8, and none of its mDNS queries for the Mac's address reached macOS for 43 s.
+// Listen-only, so only group frames (no ACK needed) are taken. Also counts group data heard per slot on 6 and on the
+// listener channel (ITLAWDLSchedCh6Peer), to see where the peer's multicast goes.
+static bool awdlSchedCh6Peer;
+static constexpr uint64_t kAwdlSchedCh6PeerFreshUS = 3000000ULL;
+static uint32_t awdlSchedCh6PeerDecisions, awdlSchedCh6PeerSlotsAdded, awdlSchedCh6PeerRuns;
+static uint32_t awdlGroupRxSlotCh6[16], awdlGroupRxSlotListener[16];
+// -itlschedch6tx, with -itlschedch6: our AWDL sync frame also goes out on channel 6,
+// once at the start of each channel-6 session (slot 8 in every macOS schedule and every iPhone mode seen), like a
+// real Mac. In testing, our action frames reached the iPhone only in shared 149 windows, so macOS's service adverts took
+// 0.4-1 s to arrive and the iPhone's AirDrop connection raced its own new datapath. The channel-6 handle (MAC3) gets
+// its own station and queue; a frame is submitted only while its session has >= kAwdlCh6TxMinLeftUS left, so no
+// stale sync timing goes out. Slot 8 stays unadvertised (MAC3 can't ACK for awdl0's address).
+static bool awdlSchedCh6Tx, awdlCh6TxStaAdded, awdlCh6TxOff, awdlCh6TxSending;
+constexpr uint8_t kAwdlCh6TxStaId = 4;
+static_assert(kAwdlCh6TxStaId == ItlAWDL::kChannel6Station, "AWDL peer slots must skip channel 6's station");
+static_assert(kAwdlBaStationId == ItlAWDL::kFirstPeerStation, "slot 0 is the Block Ack station");
+static constexpr uint64_t kAwdlCh6TxMinLeftUS = 8000ULL;
+static int awdlCh6TxQueue = -1, awdlCh6TxGen = -1;
+static uint32_t awdlCh6TxErr, awdlCh6TxSetups, awdlCh6TxSessions, awdlCh6TxNoTime, awdlCh6TxBusy, awdlCh6TxBuilt,
+    awdlCh6TxBuildFail, awdlCh6TxSubmitted, awdlCh6TxSubmitErr, awdlCh6TxOK, awdlCh6TxFailed;
+static uint64_t awdlCh6TxServedSessionUS, awdlCh6TxTplUS;
+static uint32_t awdlCh6TxRefused, awdlCh6TxRefusedN;
+// how long a change to macOS's frame template (its service adverts) takes to go out. The template's change time
+// is noted when the frame carrying it is built, and the delay counted at the first successful completion per channel.
+extern volatile uint64_t itlAWDLTemplateChangeUS;
+extern volatile uint32_t itlAWDLTemplateChanges;
+static uint64_t awdlAdv149PendingTplUS, awdlAdvDone149US, awdlAdvDone6US, awdlAdvDoneAnyUS;
+static uint32_t awdlAdvHist149[7], awdlAdvHist6[7], awdlAdvHistAny[7], awdlAdvFirstOn[2], awdlAdvSlotFirst[16];
+static uint64_t awdlAdvAnySumUS, awdlAdvAnyMaxUS;
+// -itlschedmifirst: the first frame of each AWDL session we run (the 149 handle's and channel 6's)
+// is the MI, in the slots macOS's MI bitmap allows. A real Mac's firmware sends the MI in every allowed slot (IO80211
+// updatePrimaryPayloadMI, 26.7.2); ours alternated MI and PSF on every frame, about 2 MI a second.
+extern volatile uint32_t itlAWDLMiBitmap, itlAWDLMiOffsetUS;
+extern volatile int itlAWDLForceMI, itlAWDLLastBuildMI;
+static bool awdlSchedMiFirst;
+static uint64_t awdlMiFirst149SessionUS;
+static uint32_t awdlMiFirst149, awdlMiFirst6, awdlMiBlocked149, awdlMiBlocked6, awdlMiOut149, awdlMiOut6;
+// -itlschedminow: after macOS changes the MI's content, the next frame we send is the MI, at once
+// in a session, and multicast data waits behind it (up to kAwdlMiDueMaxUS). In testing, the iPhone heard our mDNS announcement
+// (data) 36-280 ms before the MI carrying the same service, resolved through AWDL discovery, found nothing and went ad-hoc;
+// without that Companion Link datapath AirDrop's route check then fails.
+// always on with the follower; from the native-control study, 08-startup: a SESSION_PROTECTION_NOTIF with
+// status 0 is a failed session (if_iwxreg.h: "1 means success"); its start marker no longer opens a window. The session
+// stays "awaiting" until its paired end, so no second request goes out on the same MAC. Also a startup timeline: until the
+// follower starts, the time each prerequisite blocked it, then the first session and the first successful start.
+static uint32_t awdlSchedSpFailedStarts;
+static uint64_t awdlStartBlockUS[9], awdlStartLastTickUS, awdlStartFirstSessionUS, awdlStartFirstOkUS;
+static uint8_t awdlStartLastBlock;
+static void awdlStartNote(unsigned why, uint64_t nowUS, bool followerStarted)
+{
+    if (followerStarted)
+        return;
+    if (awdlStartLastTickUS && why < 9 && nowUS > awdlStartLastTickUS)
+        awdlStartBlockUS[why] += nowUS - awdlStartLastTickUS;
+    awdlStartLastTickUS = nowUS;
+    awdlStartLastBlock = uint8_t(why);
+}
+static bool awdlSchedMiNow;
+static constexpr uint64_t kAwdlMiDueMaxUS = 300000ULL;
+static uint64_t awdlMiDueServedUS;
+static uint32_t awdlMiNowSent149, awdlMiNowSent6, awdlMiNowMcastHeld, awdlMiNowExpired;
+struct AwdlMiChange { uint32_t changeMs, outMs; uint8_t channel; };
+static AwdlMiChange awdlMiChanges[16];
+static uint32_t awdlMiChangeCount;
+// A content change no MI has gone out with yet, still young enough to wait for.
+static bool awdlMiDue(uint64_t nowUS)
+{
+    const uint64_t change = itlAWDLTemplateChangeUS;
+    if (!awdlSchedMiNow || !change || change <= awdlMiDueServedUS)
+        return false;
+    if (nowUS > change && nowUS - change > kAwdlMiDueMaxUS) {
+        awdlMiDueServedUS = change;   // gave up waiting: the alternation carries it
+        ++awdlMiNowExpired;
+        return false;
+    }
+    return true;
+}
+static int awdlSyncSubmitRing = -1, awdlSyncSubmitAgg = -1;   // frames queued ahead at the last submit
+static uint32_t awdlSyncLatEmptyN, awdlSyncLatBusyN, awdlSyncLatAggBusyN;
+static uint64_t awdlSyncLatEmptySumUS, awdlSyncLatBusySumUS, awdlSyncLatAggBusySumUS, awdlSyncLatEmptyMaxUS,
+    awdlSyncLatBusyMaxUS;
+static uint32_t awdlSyncRingAheadSum, awdlSyncRingAheadMax;
+static void awdlSchedSpPublish();
+static void awdlSchedResumeCheck(int gen);
+static int awdlSchedCh6Gen = -1;
+static uint32_t awdlSchedCh6Adds, awdlSchedCh6Err, awdlSchedCh6Sessions, awdlSchedCh6Frames, awdlSchedCh6Dropped;
+static uint32_t awdlSchedSpTargetMac = 1;   // the MAC the next session goes to (kAwdlCoexMacId or a handle)
+static uint32_t awdlSchedFollowArmedMac = 1;
+static void itlFwDiagPublish();
+static uint8_t awdlCoexSettleWidth;
+static uint64_t awdlCoexSettleSinceUS;
+static uint32_t awdlCoexMovesSettleDropped;
+// The listener's last width decision, for ITLAWDLCoexWidth (PR #88: a listener left at 20 MHz). Taken in
+// awdlCoexRetarget: the choice and what decided its width, and what a move to it is waiting for.
+struct AwdlCoexWidthNote {
+    uint8_t want, wantWidth, overlap, blockUsable;   // blockUsable: bit n = block's nth 20 MHz channel usable
+    bool schedReady, sched80, vht80, failed80;
+    const char *wait;
+    uint64_t waitSinceUS;
+};
+static AwdlCoexWidthNote awdlCoexWidthNote = {0, 0, 0, 0, false, false, false, false, "none", 0};
+static uint32_t awdlCoexWidenings;
+static uint64_t awdlCoexLastWidenUS;
+// A move waits for the listener's ring to drain; nothing new is submitted meanwhile (iface129 review, 1).
+static bool awdlCoexMovePending;
+static bool awdlCoexData; // -itlawdlcoexdata
+// -itlawdlcoexbatx: send Block Ack on the listener. Off by default from iface139: on iface138 the phone
+// agreed twice but the firmware reported no Block Ack for the queue, and Mac to iPhone stalled.
+static bool awdlCoexBaTxEnabled, awdlCoexBaPeerPauseEnabled;
+static uint32_t awdlCoexAdvertise80Frames;
+static uint64_t awdlCoexMovePendingUS, awdlCoexCountryRetryUS;
+static uint32_t awdlCoexMoveDrainTimeouts, awdlCoexCountryFailures;
+// Listener TX set up again after a drain timeout's teardown (AWDLListenerWidth.hpp rebuildAfterDrain).
+static uint32_t awdlCoexDrainRebuilds, awdlCoexDrainRebuildsThisGen;
+static int awdlCoexDrainRebuildsGen = -1;
+static int awdlPhyBuildingId = -1;
+// A PHY command for the listener's context that failed without a readable answer leaves it uncertain;
+// the own channel isn't used again until the firmware restarts.
+static int awdlCoexPhyUncertainGen = -1;
+// An add in progress (its generation), and a removal that arrived meanwhile: the add rolls back.
+static int awdlCoexAddingGen = -1;
+static uint32_t awdlCoexAddingOwner, awdlCoexAddingNext;
+static bool awdlCoexRemoveRequested;
+// -itlawdlsamples: raw frame samples in the registry. They can hold addresses and service records, and
+// any local user can read the registry, so they are off unless asked for.
+static bool awdlRawSamples;
+// A queue whose teardown failed, kept so a reset or late completion still knows it is the listener's.
+static int awdlCoexOrphanQueue = -1;
+// Set by setup just before it asks for the queue: TVQM checks them after the firmware's answer, before it
+// adopts a host ring, so a stale answer can't install one.
+static uint32_t awdlReclaimRefused; // Completion boundaries refused by iwx_txq_reclaim_ok.
+static uint32_t awdlCoexSetupToken;
+static int awdlCoexSetupGen = -1;
+// Covers station creation through queue allocation and any cancellation rollback.
+static int awdlCoexTxSettingUpGen = -1;
+static uint32_t awdlCoexTxSettingUpOwner, awdlCoexTxSettingUpNext;
+// Station eligibility is published only after net80211 commits a successful RUN.
+// A failed transition leaves it withdrawn until a later successful RUN/restart.
+static int awdlCoexStationReadyGen = -1, awdlCoexStationTransitionGen = -1;
+static uint32_t awdlCoexStationTransitionOwner, awdlCoexStationTransitionNext;
+static bool awdlCoexSetupCurrent(int generation);
+static bool awdlCoexBaQueueCurrent(int generation, uint32_t listener, uint32_t peer, uint8_t slot = 0);
+// Where its last queue allocation stopped, and the number the firmware gave.
+static const char *awdlCoexQueueStage = "none";
+static int awdlCoexQueueAssigned = -1;
+static uint32_t awdlCoexQueueWritePointer = 0xffffffffU;
+#include <AWDLTxBurst.hpp>
+static void awdlLog(const char *, ...);
+static void awdlTxLog(const char *, ...);
+static void awdlStopTimers();
 #include <crypto/sha1.h>
 
 #include <IOKit/IOInterruptController.h>
@@ -120,6 +1100,7 @@
 #include <sys/_task.h>
 #include <sys/pcireg.h>
 #include <net80211/ieee80211_priv.h>
+#include <pexpert/pexpert.h>
 
 #define super ItlHalService
 OSDefineMetaClassAndStructors(ItlIwx, ItlHalService)
@@ -141,11 +1122,16 @@ int iwx_debug = 1;
 
 bool ItlIwx::attach(IOPCIDevice *device)
 {
+    com.qfullmsk.reset();
     pci.pa_tag = device;
     pci.workloop = getMainWorkLoop();
+#ifdef AIRPORT_VTD
+    if (!prepareDma(device, 36))
+        return false;
+    pci.pa_dmat = dmaArena;
+#endif
     if (!iwx_attach(&com, &pci)) {
-        detach(device);
-        releaseAll();
+        detach(device);     // detach ends with releaseAll() (audit HL04: it ran twice)
         return false;
     }
     return true;
@@ -154,18 +1140,82 @@ bool ItlIwx::attach(IOPCIDevice *device)
 void ItlIwx::
 detach(IOPCIDevice *device)
 {
+    // The AWDL timers and their tasks are global and take the softc: stop them before anything goes. The
+    // flag and all three frees run as one gated action, so no gated task sees the flag clear and then a
+    // freed timer (audit P-H02; each timer call was already gated and a freed timer can't be re-armed).
+
+    // Then quiesce, in every build, before any ring or DMA memory is freed: no interrupt, task or transmit
+    // may touch them afterwards. This used to be VT-d only, so the Sonoma kext (built without AIRPORT_VTD)
+    // freed the rings with the interrupt source and both task queues still live (audit HL01).
+
+    // The gate is looked up once. Without one (a start that failed before the HAL was given its
+    // controller) both steps run directly: nothing else can be running on the device then (audit F02).
+    auto stopTimers = [](OSObject *, void *, void *, void *, void *) -> IOReturn {
+        awdlStopTimers();
+        return kIOReturnSuccess;
+    };
+    auto quiesce = [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+        auto that = static_cast<ItlIwx *>(arg0);
+        auto pci = static_cast<IOPCIDevice *>(arg1);
+        that->dmaDetaching = true;
+        that->dmaEpoch++;
+        that->com.sc_ic.ic_ac.ac_if.if_flags &= ~(IFF_UP | IFF_RUNNING);
+        that->com.sc_ic.ic_state = IEEE80211_S_INIT;
+        timeout_del(&that->com.sc_ic.ic_bgscan_timeout);
+        that->com.sc_flags |= IWX_FLAG_SHUTDOWN;
+        that->com.sc_generation++;
+        // Wake anything waiting on an in-flight listener add or TX setup (PR #12): with the generation
+        // bumped it sees the shutdown and rolls back.
+        if (IOCommandGate *g = that->getMainCommandGate())
+            g->commandWakeup(&awdlCoexAddingGen);
+        if (pci)
+            pci->setBusMasterEnable(false);
+        auto intr = that->com.ih;
+        if (intr && intr->intr)
+            intr->intr->disable();
+        for (unsigned int i = 0; i < nitems(that->com.txq); i++)
+            that->iwx_reset_tx_ring(&that->com, &that->com.txq[i]);
+        return kIOReturnSuccess;
+    };
+    IOCommandGate *gate = getMainCommandGate();
+    if (gate) {
+        gate->runAction(stopTimers);
+        gate->runAction(quiesce, this, device);
+    } else {
+        stopTimers(nullptr, nullptr, nullptr, nullptr, nullptr);
+        quiesce(nullptr, this, device, nullptr, nullptr);
+    }
     struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
     struct iwx_softc *sc = &com;
+    // Interrupt source and task queues go before the rings, in every build (audit HL01).
+    releaseAll();
+    taskq_destroy(systq);
+    taskq_destroy(com.sc_nswq);
     
     for (int txq_i = 0; txq_i < nitems(sc->txq); txq_i++)
         iwx_free_tx_ring(sc, &sc->txq[txq_i]);
     iwx_free_rx_ring(sc, &sc->rxq);
     iwx_dma_contig_free(&sc->ict_dma);
     iwx_dma_contig_free(&com.ctxt_info_dma);
+#ifdef AIRPORT_VTD
+    iwx_ctxt_info_free_fw_img(sc);
+    iwx_ctxt_info_free_paging(sc);
+    iwx_dma_contig_free(&sc->prph_info_dma);
+    iwx_dma_contig_free(&sc->prph_scratch_dma);
+    iwx_dma_contig_free(&sc->iml_dma);
+    iwx_dma_contig_free(&sc->pnvm_dram);
+    iwx_dma_contig_free(&sc->fw_mon);
+    if (sc->sc_dmat)
+        sc->sc_dmat->reclaim();
+#endif
     ieee80211_ifdetach(ifp);
-    taskq_destroy(systq);
-    taskq_destroy(com.sc_nswq);
     releaseAll();
+    // -itlawdlframedump's buffers: with the timers, interrupts and rings gone nothing records into them any more.
+    awdlFrameDump = false;
+    if (awdlFrameDumpStore) {
+        IOFree(awdlFrameDumpStore, sizeof(*awdlFrameDumpStore));
+        awdlFrameDumpStore = nullptr;
+    }
 }
 
 void ItlIwx::
@@ -226,6 +1276,10 @@ IOReturn ItlIwx::enable(IONetworkInterface *netif)
 IOReturn ItlIwx::disable(IONetworkInterface *netif)
 {
     XYLog("%s\n", __FUNCTION__);
+    if (itlFwCrashRec) {
+        ++itlFwDisables;
+        itlFwLastDisableUS = awdlUptimeUS();
+    }
     struct _ifnet *ifp = &com.sc_ic.ic_ac.ac_if;
     if (!(ifp->if_flags & IFF_UP)) {
         XYLog("%s already in diactivating state\n", __FUNCTION__);
@@ -321,6 +1375,9 @@ is5GBandSupport()
 int ItlIwx::
 getTxNSS()
 {
+    if (com.sc_ic.ic_bss && (com.sc_ic.ic_bss->ni_flags & IEEE80211_NODE_HE) &&
+        com.sc_ic.ic_bss->ni_he_tx_nss)
+        return com.sc_ic.ic_bss->ni_he_tx_nss;
     return iwx_mimo_enabled(&com) && 
     (com.sc_ic.ic_bss != NULL && com.sc_ic.ic_bss->ni_rx_nss > 1) ? 2 : 1;
 }
@@ -1382,8 +2439,8 @@ iwx_read_firmware(struct iwx_softc *sc)
     if (fw->fw_status == IWX_FW_STATUS_DONE)
         return 0;
     
-    while (fw->fw_status == IWX_FW_STATUS_INPROGRESS)
-        tsleep_nsec(&sc->sc_fw, 0, "iwxfwp", INFSLP);
+    if (fw->fw_status == IWX_FW_STATUS_INPROGRESS)
+        return EBUSY;
     fw->fw_status = IWX_FW_STATUS_INPROGRESS;
     
     if (fw->fw_rawdata != NULL)
@@ -1772,6 +2829,7 @@ iwx_read_firmware(struct iwx_softc *sc)
                     err = EINVAL;
                     goto parse_out;
                 }
+                awdlFirmwareStations = unsigned(sc->sc_capa_num_stations);
                 break;
                 
                 /* undocumented TLVs found in iwx-cc-a0-48 image */
@@ -2115,6 +3173,7 @@ iwx_load_pnvm(struct iwx_softc *sc)
     };
     
 out:
+    sc->sc_init_complete &= ~IWX_PNVM_COMPLETE;
     /* kick the doorbell */
     if (iwx_nic_lock(sc)) {
         iwx_write_umac_prph(sc, IWX_UREG_DOORBELL_TO_ISR6,
@@ -2122,7 +3181,9 @@ out:
         iwx_nic_unlock(sc);
     }
     
-    err = tsleep_nsec(&sc->sc_init_complete, 0, "iwxinit", SEC_TO_NSEC(2));
+    err = iwx_wait_notification(sc, &sc->sc_init_complete, IWX_PNVM_COMPLETE, 2000);
+    if (err == ENXIO)
+        return err;
     
     iwx_pnvm_free(&sc->sc_fw);
     
@@ -2237,15 +3298,26 @@ iwx_write_mem32(struct iwx_softc *sc, uint32_t addr, uint32_t val)
     return iwx_write_mem(sc, addr, &val, 1);
 }
 
+/*
+ * A register that reads as all ones means the device is not answering on
+ * the bus. That can happen briefly while the PCIe link comes back after
+ * resume, so an all-ones read never counts as success but polling goes on
+ * until the caller's timeout.
+ */
 int ItlIwx::
 iwx_poll_bit(struct iwx_softc *sc, int reg, uint32_t bits, uint32_t mask,
              int timo)
 {
+    uint32_t val;
+    
     for (;;) {
-        if ((IWX_READ(sc, reg) & mask) == (bits & mask)) {
+        val = IWX_READ(sc, reg);
+        if (val != 0xffffffff && (val & mask) == (bits & mask))
             return 1;
-        }
         if (timo < 10) {
+            if (val == 0xffffffff)
+                XYLog("%s: device not responding (reg 0x%x reads 0xffffffff)\n",
+                      DEVNAME(sc), reg);
             return 0;
         }
         timo -= 10;
@@ -2324,8 +3396,17 @@ iwx_clear_bits_prph(struct iwx_softc *sc, uint32_t reg, uint32_t bits)
     iwx_set_bits_mask_prph(sc, reg, 0, ~bits);
 }
 
-bool allocDmaMemory2(struct iwx_dma_info *dma, size_t size, int alignment)
+bool allocDmaMemory2(bus_dma_tag_t tag, struct iwx_dma_info *dma, size_t size, int alignment)
 {
+#ifdef AIRPORT_VTD
+    if (!tag || !dma || size > UINT32_MAX || alignment < 0 ||
+        !tag->allocate(static_cast<uint32_t>(size), alignment, dma->mapping))
+        return false;
+    dma->vaddr = dma->mapping.vaddr;
+    dma->paddr = dma->mapping.address;
+    dma->size = static_cast<bus_size_t>(size);
+    return true;
+#else
     IOBufferMemoryDescriptor *bmd;
     IODMACommand::Segment64 seg;
     UInt64 ofs = 0;
@@ -2369,13 +3450,14 @@ bool allocDmaMemory2(struct iwx_dma_info *dma, size_t size, int alignment)
     dma->cmd = cmd;
     memset(dma->vaddr, 0, dma->size);
     return true;
+#endif
 }
 
 int ItlIwx::
 iwx_dma_contig_alloc(bus_dma_tag_t tag, struct iwx_dma_info *dma,
                      bus_size_t size, bus_size_t alignment)
 {
-    if (!allocDmaMemory2(dma, size, alignment)) {
+    if (!allocDmaMemory2(tag, dma, size, alignment)) {
         return 1;
     }
     
@@ -2385,6 +3467,16 @@ iwx_dma_contig_alloc(bus_dma_tag_t tag, struct iwx_dma_info *dma,
 void ItlIwx::
 iwx_dma_contig_free(struct iwx_dma_info *dma)
 {
+#ifdef AIRPORT_VTD
+    if (!dma)
+        return;
+    if (dma->mapping.arena)
+        dma->mapping.arena->deallocate(dma->mapping);
+    dma->vaddr = nullptr;
+    dma->paddr = 0;
+    dma->size = 0;
+    return;
+#endif
     if (dma == NULL || dma->cmd == NULL)
         return;
     if (dma->vaddr == NULL)
@@ -2481,16 +3573,16 @@ iwx_disable_rx_dma(struct iwx_softc *sc)
         if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
             iwx_write_umac_prph(sc, IWX_RFH_RXF_DMA_CFG_GEN3, 0);
             for (ntries = 0; ntries < 1000; ntries++) {
-                if (iwx_read_umac_prph(sc, IWX_RFH_GEN_STATUS_GEN3) &
-                    IWX_RXF_DMA_IDLE)
+                uint32_t val = iwx_read_umac_prph(sc, IWX_RFH_GEN_STATUS_GEN3);
+                if (val == 0xFFFFFFFF || (val & IWX_RXF_DMA_IDLE))
                     break;
                 DELAY(10);
             }
         } else {
             iwx_write_prph(sc, IWX_RFH_RXF_DMA_CFG, 0);
             for (ntries = 0; ntries < 1000; ntries++) {
-                if (iwx_read_prph(sc, IWX_RFH_GEN_STATUS) &
-                    IWX_RXF_DMA_IDLE)
+                uint32_t val = iwx_read_prph(sc, IWX_RFH_GEN_STATUS);
+                if (val == 0xFFFFFFFF || (val & IWX_RXF_DMA_IDLE))
                     break;
                 DELAY(10);
             }
@@ -2655,7 +3747,38 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     
     for (i = 0; i < ring->ring_count; i++) {
         struct iwx_tx_data *data = &ring->data[i];
+        if (ring->qid == IWX_DQA_CMD_QUEUE) {
+            data->flags = 0;
+            ::free(sc->sc_cmd_resp_pkt[i]);
+            sc->sc_cmd_resp_pkt[i] = NULL;
+            sc->sc_cmd_resp_len[i] = 0;
+            if (ring->desc)
+                getMainCommandGate()->commandWakeup(&ring->desc[i]);
+        }
         
+        if (data == awdlMonitorPending) {
+            // Match normal completion order: release packet storage before the
+            // retained node; the generic reset below then sees a null packet.
+            if (data->m) {
+                mbuf_freem(data->m);
+                data->m = nullptr;
+            }
+            if (data->in) {
+                ieee80211_release_node(&sc->sc_ic, &data->in->in_ni);
+                data->in = nullptr;
+            }
+            awdlMonitorPending = nullptr;
+            awdlTxLog("single-frame pending ownership returned during ring reset\n");
+        }
+        // The listener's frames hold a node reference, released on completion; a reset has to release it too.
+        if (data->m != NULL && data->in &&
+            ((awdlCoexQueue >= 0 && ring->qid == awdlCoexQueue) || (awdlCoexOrphanQueue >= 0 && ring->qid == awdlCoexOrphanQueue) ||
+             (awdlCh6TxQueue >= 0 && ring->qid == awdlCh6TxQueue) ||
+             awdlPeerForTxQueue(ring->qid) ||
+             (awdlCoexBaTxResetting >= 0 && ring->qid == awdlCoexBaTxResetting))) {
+            ieee80211_release_node(&sc->sc_ic, &data->in->in_ni);
+            data->in = nullptr;
+        }
         if (data->m != NULL) {
             //            bus_dmamap_sync(sc->sc_dmat, data->map, 0,
             //                data->map->dm_mapsize, BUS_DMASYNC_POSTWRITE);
@@ -2665,6 +3788,8 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
         }
     }
 
+    if (awdlCoexOrphanQueue >= 0 && ring->qid == awdlCoexOrphanQueue)
+        awdlCoexOrphanQueue = -1;
     if (ring->qid == IWX_INVALID_QUEUE || !ring->desc) {
         return;
     }
@@ -2676,7 +3801,7 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     memset(ring->desc, 0, ring->desc_dma.size);
     //    bus_dmamap_sync(sc->sc_dmat, ring->desc_dma.map, 0,
     //        ring->desc_dma.size, BUS_DMASYNC_PREWRITE);
-    sc->qfullmsk &= ~(1 << ring->qid);
+    sc->qfullmsk.clear(ring->qid);
     ring->queued = 0;
     ring->cur = 0;
     ring->tail = 0;
@@ -2893,7 +4018,11 @@ iwx_prepare_card_hw(struct iwx_softc *sc)
         IWX_SETBITS(sc, IWX_CSR_HW_IF_CONFIG_REG,
                     IWX_CSR_HW_IF_CONFIG_REG_PREPARE);
         
+        t = 0;
         do {
+            uint32_t val = IWX_READ(sc, IWX_CSR_HW_IF_CONFIG_REG);
+            if (val == 0xFFFFFFFF)
+                return ENXIO;
             if (iwx_set_hw_ready(sc))
                 return 0;
             DELAY(200);
@@ -3121,6 +4250,11 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
 int ItlIwx::
 iwx_start_hw(struct iwx_softc *sc)
 {
+#ifdef AIRPORT_VTD
+    if (dmaDetaching)
+        return ENXIO;
+    sc->sc_pcitag->setBusMasterEnable(true);
+#endif
     XYLog("%s\n", __FUNCTION__);
     int err;
     
@@ -3169,6 +4303,19 @@ iwx_start_hw(struct iwx_softc *sc)
 void ItlIwx::
 iwx_stop_device(struct iwx_softc *sc)
 {
+    if (!getMainWorkLoop()->inGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                ItlIwx *that = (ItlIwx *)arg0;
+                that->iwx_stop_device((struct iwx_softc *)arg1);
+                return kIOReturnSuccess;
+            }, this, sc);
+        return;
+    }
+
+#ifdef AIRPORT_VTD
+    dmaEpoch++;
+#endif
     XYLog("%s\n", __FUNCTION__);
     int qid;
     
@@ -3176,9 +4323,11 @@ iwx_stop_device(struct iwx_softc *sc)
     sc->sc_flags &= ~IWX_FLAG_USE_ICT;
     
     iwx_disable_rx_dma(sc);
+#ifndef AIRPORT_VTD
     iwx_reset_rx_ring(sc, &sc->rxq);
     for (qid = 0; qid < nitems(sc->txq); qid++)
         iwx_reset_tx_ring(sc, &sc->txq[qid]);
+#endif
     
     /* Make sure (redundant) we've released our request to stay awake */
     IWX_CLRBITS(sc, IWX_CSR_GP_CNTRL,
@@ -3194,6 +4343,12 @@ iwx_stop_device(struct iwx_softc *sc)
     /* Reset the on-board processor. */
     IWX_SETBITS(sc, IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_SW_RESET);
     DELAY(5000);
+#ifdef AIRPORT_VTD
+    sc->sc_pcitag->setBusMasterEnable(false);
+    iwx_reset_rx_ring(sc, &sc->rxq);
+    for (qid = 0; qid < nitems(sc->txq); qid++)
+        iwx_reset_tx_ring(sc, &sc->txq[qid]);
+#endif
     
     /*
      * Upon stop, the IVAR table gets erased, so msi-x won't
@@ -3222,6 +4377,9 @@ iwx_stop_device(struct iwx_softc *sc)
     iwx_dma_contig_free(&sc->prph_scratch_dma);
     iwx_dma_contig_free(&sc->iml_dma);
     iwx_dma_contig_free(&sc->pnvm_dram);
+#ifdef AIRPORT_VTD
+    sc->sc_dmat->reclaim();
+#endif
 }
 
 void ItlIwx::
@@ -3264,10 +4422,14 @@ iwx_nic_config(struct iwx_softc *sc)
           radio_cfg_step, radio_cfg_dash);
 }
 
+// itlawdlintcoal=N: hold interrupts for at most N times 32 us instead of 0x40 (about 2 ms). With
+// only a few frames in flight, a late completion leaves the firmware with nothing to send.
+static uint8_t awdlIntCoalescing = IWX_HOST_INT_TIMEOUT_DEF;
+
 int ItlIwx::
 iwx_nic_rx_init(struct iwx_softc *sc)
 {
-    IWX_WRITE_1(sc, IWX_CSR_INT_COALESCING, IWX_HOST_INT_TIMEOUT_DEF);
+    IWX_WRITE_1(sc, IWX_CSR_INT_COALESCING, awdlIntCoalescing);
     
     /*
      * We don't configure the RFH; the firmware will do that.
@@ -3375,7 +4537,7 @@ out:
 int ItlIwx::
 iwx_tvqm_alloc_txq(struct iwx_softc *sc, int tid, int ssn)
 {
-    int queue;
+    int queue, generation = sc->sc_generation;
     //TODO: Here is a bug, for gen3 devices which support 256 frame aggregate into 1 A-MPDU like ax210, if the TfDs count larger than 256 than it would trigger system freeze on macOS, don't know why but Linux can do this. Still need to dig deep into the code or optimize the DMA memory allocation, here I just limit the size to 256 as the temporary solution.
 #ifdef notyet
     int size = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 ? IWX_MIN_256_BA_QUEUE_SIZE_GEN3 : IWX_DEFAULT_QUEUE_SIZE;
@@ -3385,6 +4547,12 @@ iwx_tvqm_alloc_txq(struct iwx_softc *sc, int tid, int ssn)
     
     do {
         queue = iwx_tvqm_enable_txq(sc, tid, ssn, size);
+        if (generation != sc->sc_generation)
+            return -ENXIO;
+#ifdef AIRPORT_VTD
+        if (queue < 0 && queue != -ENOMEM)
+            return queue;
+#endif
         if (queue < 0)
             XYLog("Failed allocating TXQ of size %d for sta %d tid %d, ret: %d\n",
                   size, IWX_STATION_ID, tid, queue);
@@ -3398,17 +4566,51 @@ iwx_tvqm_alloc_txq(struct iwx_softc *sc, int tid, int ssn)
 }
 
 int ItlIwx::
-iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size)
+iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int stationId,
+                    const CoexBaQueueOwner *owner)
 {
+#ifdef AIRPORT_VTD
+    if (!getMainWorkLoop()->inGate()) {
+        struct Request {
+            iwx_softc *sc; int tid; int ssn; uint32_t size; int stationId;
+            const CoexBaQueueOwner *owner;
+        } request = {sc, tid, ssn, size, stationId, owner};
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                auto request = static_cast<Request *>(arg1);
+                return static_cast<ItlIwx *>(arg0)->iwx_tvqm_enable_txq(
+                    request->sc, request->tid, request->ssn, request->size, request->stationId, request->owner);
+            }, this, &request);
+    }
+    if (dmaDetaching || !size || size > IWX_MIN_256_BA_QUEUE_SIZE_GEN3 || (size & (size - 1)))
+        return -EINVAL;
+    uint64_t epoch = dmaEpoch;
+#endif
+    if (stationId != IWX_STATION_ID && stationId != IWX_MONITOR_STA_ID && !ItlAWDL::isPeerStation(unsigned(stationId)) &&
+        stationId != kAwdlCh6TxStaId)
+        return -EINVAL;
+    const auto ownerCurrent = [&]() {
+        return !owner || (owner->generation == sc->sc_generation &&
+            awdlCoexBaQueueCurrent(owner->generation, owner->listener, owner->peer, owner->slot));
+    };
+    if (!ownerCurrent())
+        return -ECANCELED;
+    const char *failureStage = "allocation";
     int err = -1;
+#ifdef AIRPORT_VTD
+    bool submitted = false;
+#endif
     int i = 0;
     bus_addr_t paddr;
+    uint8_t auxCommandVersion = IWX_FW_CMD_VER_UNKNOWN;
+    bool spareMonitorAuxSlot = false;
+    bool spareBaSlot = false;
     int fwqid;
     uint32_t wr_idx;
     size_t resp_len;
     struct iwx_tx_queue_cfg_cmd cmd = {
         .flags = htole16(IWX_TX_QUEUE_CFG_ENABLE_QUEUE),
-        .sta_id = IWX_STATION_ID,
+        .sta_id = static_cast<uint8_t>(stationId),
         .tid = (uint8_t)tid,
     };
     struct iwx_rx_packet *pkt;
@@ -3418,9 +4620,16 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size)
         .flags = IWX_CMD_WANT_RESP,
         .resp_pkt_len = sizeof(*pkt) + sizeof(*resp),
     };
+#ifdef AIRPORT_VTD
+    auto ring = new iwx_tx_ring();
+    if (!ring)
+        return -ENOMEM;
+#else
     struct iwx_tx_ring *ring = &sc->sc_tvqm_ring;
+#endif
     
     memset(ring, 0, sizeof(*ring));
+    ring->qid = IWX_INVALID_QUEUE;
     iwx_tx_ring_init(sc, ring, size);
     /* Allocate TX descriptors (256-byte aligned). */
     err = iwx_dma_contig_alloc(sc->sc_dmat, &ring->desc_dma, ring->ring_count * sizeof (struct iwx_tfh_tfd), 256);
@@ -3458,6 +4667,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size)
 
         data->cmd_paddr = paddr;
         paddr += sizeof(struct iwx_device_cmd);
+        failureStage = "packet-map";
         err = bus_dmamap_create(sc->sc_dmat, MCLBYTES,
                                 IWX_TFH_NUM_TBS - 2, MCLBYTES, 0, BUS_DMA_NOWAIT,
                                 &data->map);
@@ -3475,10 +4685,21 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size)
     hcmd.data[0] = &cmd;
     hcmd.len[0] = sizeof(cmd);
 
+#ifdef AIRPORT_VTD
+    submitted = true;
+#endif
+    failureStage = "firmware-command";
     err = iwx_send_cmd(sc, &hcmd);
-    if (err)
-        return err;
+#ifdef AIRPORT_VTD
+    if (epoch != dmaEpoch)
+        err = ENXIO;
+#endif
+    if (err) {
+        err = -err;
+        goto fail;
+    }
 
+    failureStage = "response-status";
     pkt = hcmd.resp_pkt;
     if (!pkt || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)) {
         XYLog("SCD_QUEUE_CFG command failed\n");
@@ -3486,7 +4707,10 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size)
         goto fail;
     }
 
+    failureStage = "response-length";
     resp_len = iwx_rx_packet_payload_len(pkt);
+    if (stationId == IWX_MONITOR_STA_ID)
+        awdlLog("queue response bytes %u expected %u\n", (unsigned)resp_len, (unsigned)sizeof(*resp));
     if (resp_len != sizeof(*resp)) {
         XYLog("SCD_QUEUE_CFG returned %zu bytes, expected %zu bytes\n", resp_len, sizeof(*resp));
         err = -EIO;
@@ -3496,20 +4720,136 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size)
     resp = (struct iwx_tx_queue_cfg_rsp *)pkt->data;
     fwqid = le16toh(resp->queue_number);
     wr_idx = le16toh(resp->write_pointer);
+    // The firmware's own answer, before the host decides anything about it.
+    if (awdlCoexTx && stationId == IWX_MONITOR_STA_ID) {
+        awdlCoexQueueAssigned = fwqid;
+        awdlCoexQueueWritePointer = wr_idx;
+    }
+    failureStage = "queue-index";
+    if (stationId == IWX_MONITOR_STA_ID)
+        awdlLog("queue assigned %d write %u host limit %u reserved-through %u\n",
+                fwqid, wr_idx, (unsigned)ARRAY_SIZE(sc->txq), (unsigned)IWX_QID_MGMT);
     if (fwqid >= ARRAY_SIZE(sc->txq)) {
         XYLog("queue index %d unsupported", fwqid);
         err = -EIO;
         goto fail;
     }
+#ifdef AIRPORT_VTD
+    failureStage = "queue-ownership-or-write-pointer";
+    if (stationId == IWX_MONITOR_STA_ID)
+        awdlLog("queue occupancy %u write-limit %u allocated-slots %u\n",
+                (unsigned)sc->txq[fwqid].queued, (unsigned)getTxQueueSize(), (unsigned)ring->ring_count);
+    // iwx_add_aux_sta creates no auxiliary host queue for known command
+    // versions >=12: firmware uses its internal auxiliary station instead.
+    // Only the single-attempt monitor owner may adopt that unused slot. Keep
+    // queue 0, normal STA allocations, legacy/unknown aux and busy rings blocked.
+    auxCommandVersion = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_ADD_STA);
+    spareMonitorAuxSlot = stationId == IWX_MONITOR_STA_ID &&
+        sc->sc_ic.ic_opmode == IEEE80211_M_MONITOR &&
+        fwqid == IWX_DQA_AUX_QUEUE && fwqid != IWX_DQA_CMD_QUEUE &&
+        auxCommandVersion != IWX_FW_CMD_VER_UNKNOWN && auxCommandVersion >= 12;
+    if (stationId == IWX_MONITOR_STA_ID)
+        awdlLog("queue auxiliary command version %u spare-monitor-slot %u\n",
+                auxCommandVersion, spareMonitorAuxSlot ? 1U : 0U);
+    // Normal Wi-Fi doesn't run in this mode, so its low numbers are free for the peer's queue too,
+    // apart from the command queue and the one the monitor already has.
+    spareBaSlot = stationId == kAwdlBaStationId && sc->sc_ic.ic_opmode == IEEE80211_M_MONITOR &&
+        fwqid > 0 && fwqid != IWX_DQA_CMD_QUEUE && fwqid != awdlMonitorQueue;
+    if (stationId == kAwdlBaStationId)
+        awdlLog("peer queue assigned %d write %u slot allowed %u busy %u\n", fwqid, wr_idx,
+                spareBaSlot ? 1U : 0U, (unsigned)sc->txq[fwqid].queued);
+    // In station mode the station's management queue is the auxiliary slot (1) with this firmware, so the
+    // listener's queue gets the next low number. Whatever number it gets, it must be one no host queue
+    // uses: not the command queue, not the station's management queue, and no TID's.
+    if (awdlCoexTx && stationId == IWX_MONITOR_STA_ID && sc->sc_ic.ic_opmode == IEEE80211_M_STA) {
+        if (!awdlCoexSetupCurrent(sc->sc_generation)) {
+            failureStage = "stale";
+            err = -ECANCELED;
+            goto fail;
+        }
+        bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == sc->first_data_qid ||
+            fwqid == awdlCoexOrphanQueue || (awdlCh6TxQueue >= 0 && fwqid == awdlCh6TxQueue);
+        for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
+            used |= sc->sc_tid_data[t].qid == fwqid;
+        if (used) {
+            failureStage = "queue-owned";
+            err = -EIO;
+            goto fail;
+        }
+        spareBaSlot = true;
+        if (sc->txq[fwqid].queued)
+            failureStage = "queue-busy";
+        else if (wr_idx >= getTxQueueSize())
+            failureStage = "write-pointer";
+    }
+    if (awdlCoexData && ItlAWDL::isPeerStation(unsigned(stationId)) && sc->sc_ic.ic_opmode == IEEE80211_M_STA) {
+        // A listener peer's queue: a number no host queue uses, like the listener's own, nor another peer's.
+        bool used = fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE || fwqid == sc->first_data_qid ||
+            fwqid == awdlCoexOrphanQueue || fwqid == awdlCoexQueue || (awdlCh6TxQueue >= 0 && fwqid == awdlCh6TxQueue) ||
+            awdlPeerForTxQueue(fwqid);
+        for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
+            used |= sc->sc_tid_data[t].qid == fwqid;
+        spareBaSlot = !used;
+        if (used) {
+            err = -EIO;
+            goto fail;
+        }
+    }
+    if (stationId == kAwdlCh6TxStaId) {
+        // channel 6's queue, a number no host queue uses, like the listener's.
+        bool used = sc->sc_ic.ic_opmode != IEEE80211_M_STA || fwqid <= 0 || fwqid == IWX_DQA_CMD_QUEUE ||
+            fwqid == sc->first_data_qid || fwqid == awdlCoexOrphanQueue || fwqid == awdlCoexQueue ||
+            awdlPeerForTxQueue(fwqid) || fwqid == awdlMonitorQueue;   // station mode only, so no monitor-mode BA queue
+        for (int t = 0; t < int(nitems(sc->sc_tid_data)); ++t)
+            used |= sc->sc_tid_data[t].qid == fwqid;
+        spareBaSlot = !used;
+        if (used) {
+            failureStage = "ch6-queue-owned";
+            err = -EIO;
+            goto fail;
+        }
+    }
+    if ((fwqid <= sc->first_data_qid && !spareMonitorAuxSlot && !spareBaSlot) ||
+        sc->txq[fwqid].queued || wr_idx >= getTxQueueSize()) {
+        err = -EIO;
+        goto fail;
+    }
+#endif
+    if (!ownerCurrent()) {
+        failureStage = "stale-peer";
+        err = -ECANCELED;
+        goto fail;
+    }
     ring->cur = wr_idx;
+    ring->tail = IWX_AGG_SSN_TO_TXQ_IDX(wr_idx, ring->ring_count);
     ring->qid = fwqid;
     iwx_reset_tx_ring(sc, &sc->txq[fwqid]);
     iwx_free_tx_ring(sc, &sc->txq[fwqid]);
     memcpy(&sc->txq[fwqid], ring, sizeof(*ring));
+#ifdef AIRPORT_VTD
+    delete ring;
+#endif
+    iwx_free_resp(sc, &hcmd);
+    if (awdlCoexTx && stationId == IWX_MONITOR_STA_ID)
+        awdlCoexQueueStage = "ok";
     return fwqid;
 fail:
+    if (awdlCoexTx && stationId == IWX_MONITOR_STA_ID)
+        awdlCoexQueueStage = failureStage;
+    if (stationId == IWX_MONITOR_STA_ID)
+        awdlLog("queue allocation failure stage %s error %d\n", failureStage, err);
+#ifdef AIRPORT_VTD
+    if (submitted)
+        sc->sc_dmat->deferRecycling();
+#endif
+    iwx_free_resp(sc, &hcmd);
+#ifndef AIRPORT_VTD
     iwx_reset_tx_ring(sc, ring);
+#endif
     iwx_free_tx_ring(sc, ring);
+#ifdef AIRPORT_VTD
+    delete ring;
+#endif
     return err;
 }
 
@@ -3746,6 +5086,10 @@ uint32_t *channel_profile_v4, int nchan_profile)
 
         hw_value = nvm_channels[ch_idx];
         channel = &ic->ic_channels[hw_value];
+        if ((ch_flags & IWX_NVM_CHANNEL_VALID) && (ch_flags & IWX_NVM_CHANNEL_GO_CONCURRENT))
+            setbit(awdlCoexIrConcurrent, hw_value);
+        else
+            clrbit(awdlCoexIrConcurrent, hw_value);
 
         if (!(ch_flags & IWX_NVM_CHANNEL_VALID)) {
             channel->ic_freq = 0;
@@ -3807,6 +5151,11 @@ uint32_t *channel_profile_v4, int nchan_profile)
               channel->ic_flags,
               (!IEEE80211_IS_CHAN_2GHZ(channel)) ? "5.2" : "2.4"));
     }
+    // Which of the listener's candidate channels allow IR-concurrent use (diagnostic, set on every map).
+    char irc[32];
+    snprintf(irc, sizeof(irc), "6=%d 44=%d 149=%d", isset(awdlCoexIrConcurrent, 6) ? 1 : 0,
+             isset(awdlCoexIrConcurrent, 44) ? 1 : 0, isset(awdlCoexIrConcurrent, 149) ? 1 : 0);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLCoexIrConcurrent", irc);
 }
 
 int ItlIwx::
@@ -3875,6 +5224,12 @@ iwx_clear_reorder_buffer(struct iwx_softc *sc, struct iwx_rxba_data *rxba)
     timeout_del(&rxba->session_timer);
     timeout_free(&rxba->session_timer);
     rxba->baid = IWX_RX_REORDER_DATA_INVALID_BAID;
+    // Forget the whole agreement, so a BAID the firmware hands out again (to an AWDL peer, say) never selects it.
+    reorder_buf->buf_size = 0;
+    reorder_buf->valid = 0;
+    reorder_buf->num_stored = 0;
+    rxba->sta_id = IWX_RX_REORDER_DATA_INVALID_BAID;
+    rxba->tid = 0xff;
 }
 
 #define RX_REORDER_BUF_TIMEOUT_MQ_USEC (100000ULL)
@@ -4051,95 +5406,58 @@ void ItlIwx::
 iwx_setup_he_rates(struct iwx_softc *sc)
 {
     struct ieee80211com *ic = &sc->sc_ic;
-    
-    /* enable 11ax support */
-//    ic->ic_flags |= IEEE80211_F_HEON;
-    
-    ic->ic_he_cap_elem = {
-        .mac_cap_info[0] =
-            IEEE80211_HE_MAC_CAP0_HTC_HE |
-            IEEE80211_HE_MAC_CAP0_TWT_REQ,
-        .mac_cap_info[1] =
-            IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US |
-            IEEE80211_HE_MAC_CAP1_MULTI_TID_AGG_RX_QOS_8,
-        .mac_cap_info[2] =
-            IEEE80211_HE_MAC_CAP2_32BIT_BA_BITMAP,
-        .mac_cap_info[3] =
-            IEEE80211_HE_MAC_CAP3_OMI_CONTROL |
-            IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_VHT_2,
-        .mac_cap_info[4] =
-            IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU |
-            IEEE80211_HE_MAC_CAP4_MULTI_TID_AGG_TX_QOS_B39,
-        .mac_cap_info[5] =
-            IEEE80211_HE_MAC_CAP5_MULTI_TID_AGG_TX_QOS_B40 |
-            IEEE80211_HE_MAC_CAP5_MULTI_TID_AGG_TX_QOS_B41 |
-            IEEE80211_HE_MAC_CAP5_UL_2x996_TONE_RU |
-            IEEE80211_HE_MAC_CAP5_HE_DYNAMIC_SM_PS |
-            IEEE80211_HE_MAC_CAP5_HT_VHT_TRIG_FRAME_RX,
-        .phy_cap_info[1] =
-            IEEE80211_HE_PHY_CAP1_PREAMBLE_PUNC_RX_MASK |
-            IEEE80211_HE_PHY_CAP1_DEVICE_CLASS_A |
-            IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD,
-        .phy_cap_info[2] =
-            IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US,
-        .phy_cap_info[3] =
-            IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_TX_NO_DCM |
-            IEEE80211_HE_PHY_CAP3_DCM_MAX_TX_NSS_1 |
-            IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_RX_NO_DCM |
-            IEEE80211_HE_PHY_CAP3_DCM_MAX_RX_NSS_1,
-        .phy_cap_info[4] =
-            IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE |
-            IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_ABOVE_80MHZ_8 |
-            IEEE80211_HE_PHY_CAP4_BEAMFORMEE_MAX_STS_UNDER_80MHZ_8,
-        .phy_cap_info[5] =
-            IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_UNDER_80MHZ_2 |
-            IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_ABOVE_80MHZ_2,
-        .phy_cap_info[6] =
-            IEEE80211_HE_PHY_CAP6_TRIG_SU_BEAMFORMER_FB |
-            IEEE80211_HE_PHY_CAP6_TRIG_MU_BEAMFORMER_FB |
-            IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT,
-        .phy_cap_info[7] =
-            IEEE80211_HE_PHY_CAP7_POWER_BOOST_FACTOR_AR |
-            IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI |
-            IEEE80211_HE_PHY_CAP7_MAX_NC_1,
-        .phy_cap_info[8] =
-            IEEE80211_HE_PHY_CAP8_HE_ER_SU_PPDU_4XLTF_AND_08_US_GI |
-            IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G |
-            IEEE80211_HE_PHY_CAP8_20MHZ_IN_160MHZ_HE_PPDU |
-            IEEE80211_HE_PHY_CAP8_80MHZ_IN_160MHZ_HE_PPDU |
-            IEEE80211_HE_PHY_CAP8_DCM_MAX_RU_2x996,
-        .phy_cap_info[9] =
-            IEEE80211_HE_PHY_CAP9_NON_TRIGGERED_CQI_FEEDBACK |
-            IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB |
-            IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB |
-            IEEE80211_HE_PHY_CAP9_NOMIMAL_PKT_PADDING_RESERVED,
-    };
-    
-    /*
-     * Set default Tx/Rx HE MCS NSS Support field.
-     * Indicate support for up to 2 spatial streams and all
-     * MCS, without any special cases
-     */
-    ic->ic_he_mcs_nss_supp = {
-        .rx_mcs_80 = htole16(0xfffa),
-        .tx_mcs_80 = htole16(0xfffa),
-        .rx_mcs_160 = htole16(0xfffa),
-        .tx_mcs_160 = htole16(0xfffa),
-        .rx_mcs_80p80 = htole16(0xffff),
-        .tx_mcs_80p80 = htole16(0xffff),
-    };
-    
-    /*
-     * Set default PPE thresholds, with PPET16 set to 0,
-     * PPET8 set to 7
-     */
-    uint8_t ppe_thres[] = {0x61, 0x1c, 0xc7, 0x71};
-    memcpy(ic->ic_ppe_thres, ppe_thres, sizeof(ic->ic_ppe_thres));
+    ic->ic_flags &= ~IEEE80211_F_HEON;
+    memset(&ic->ic_he_cap_elem, 0, sizeof(ic->ic_he_cap_elem));
+    memset(&ic->ic_he_mcs_nss_supp, 0xff, sizeof(ic->ic_he_mcs_nss_supp));
+    memset(ic->ic_ppe_thres, 0, sizeof(ic->ic_ppe_thres));
+    uint8_t version = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_STA_HE_CTXT_CMD);
+    /* Preinit builds modecaps before media_init enables HT. Requiring HTON
+     * here would omit 11ax from the initial capability table permanently.
+     * Negotiation still requires HT and QoS on the associated node. */
+    if (!sc->sc_nvm.sku_cap_11ax_enable ||
+        !(ic->ic_userflags & IEEE80211_F_HEON) ||
+        (ic->ic_userflags & IEEE80211_F_NOVHT) ||
+        (version != 1 && version != 2))
+        return;
+    unsigned rx = iwx_num_of_ant(iwx_fw_valid_rx_ant(sc));
+    unsigned tx = iwx_num_of_ant(iwx_fw_valid_tx_ant(sc));
+    if (!rx || !tx)
+        return;
+    if (!iwx_mimo_enabled(sc))
+        rx = tx = 1;
+    /* Conservative station profile: no TWT, OMI, multi-TID or fragmentation. */
+    ic->ic_he_cap_elem.mac_cap_info[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
+    ic->ic_he_cap_elem.mac_cap_info[1] = IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US;
+    ic->ic_he_cap_elem.mac_cap_info[2] = IEEE80211_HE_MAC_CAP2_32BIT_BA_BITMAP;
+    ic->ic_he_cap_elem.mac_cap_info[4] = IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU;
+    if (ic->ic_htcaps & IEEE80211_HTCAP_CBW20_40)
+        ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+    if (sc->sc_nvm.sku_cap_band_52GHz_enable)
+        ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+    ic->ic_he_cap_elem.phy_cap_info[1] = IEEE80211_HE_PHY_CAP1_DEVICE_CLASS_A |
+        IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+    ic->ic_he_cap_elem.phy_cap_info[2] = IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US;
+    ic->ic_he_cap_elem.phy_cap_info[7] = IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI;
+    /* Require 16us padding without advertising an optional PPE field. */
+    ic->ic_he_cap_elem.phy_cap_info[9] = IEEE80211_HE_PHY_CAP9_NOMIMAL_PKT_PADDING_16US |
+        IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB |
+        IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB;
+    ic->ic_he_mcs_nss_supp.rx_mcs_80 = htole16(rx > 1 ? 0xfffa : 0xfffe);
+    ic->ic_he_mcs_nss_supp.tx_mcs_80 = htole16(tx > 1 ? 0xfffa : 0xfffe);
+    if (sc->sc_nvm.vht160_supported) {
+        ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+        ic->ic_he_mcs_nss_supp.rx_mcs_160 = ic->ic_he_mcs_nss_supp.rx_mcs_80;
+        ic->ic_he_mcs_nss_supp.tx_mcs_160 = ic->ic_he_mcs_nss_supp.tx_mcs_80;
+    }
+    ic->ic_flags |= IEEE80211_F_HEON;
+    XYLog("Experimental HE enabled: context-v%u rx80=%04x tx80=%04x width-bits=%02x\n",
+        version, le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
+        le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80), ic->ic_he_cap_elem.phy_cap_info[0]);
 }
 
 #define IWX_MAX_RX_BA_SESSIONS 16
 
-void ItlIwx::
+int ItlIwx::
 iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
                uint16_t ssn, uint16_t winsize, int timeout_val, int start)
 {
@@ -4147,7 +5465,7 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_add_sta_cmd cmd;
     struct iwx_node *in = (struct iwx_node *)ni;
-    int err, s;
+    int err, s, generation = sc->sc_generation;
     uint32_t status;
     struct iwx_rxba_data *rxba = NULL;
     uint8_t baid = 0;
@@ -4157,7 +5475,7 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
     if (start && sc->sc_rx_ba_sessions >= IWX_MAX_RX_BA_SESSIONS) {
         ieee80211_addba_req_refuse(ic, ni, tid);
         splx(s);
-        return;
+        return ENOSPC;
     }
     
     memset(&cmd, 0, sizeof(cmd));
@@ -4181,11 +5499,15 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
     err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd,
                                   &status);
     
+    if (generation != sc->sc_generation) {
+        splx(s);
+        return ENXIO;
+    }
     if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
         if (start)
             ieee80211_addba_req_refuse(ic, ni, tid);
         splx(s);
-        return;
+        return err ? err : EIO;
     }
     
     /* Deaggregation is done in hardware. */
@@ -4193,7 +5515,7 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
         if (!(status & IWX_ADD_STA_BAID_VALID_MASK)) {
             ieee80211_addba_req_refuse(ic, ni, tid);
             splx(s);
-            return;
+            return EIO;
         }
         baid = (status & IWX_ADD_STA_BAID_MASK) >>
         IWX_ADD_STA_BAID_SHIFT;
@@ -4201,13 +5523,13 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
             baid >= nitems(sc->sc_rxba_data)) {
             ieee80211_addba_req_refuse(ic, ni, tid);
             splx(s);
-            return;
+            return EIO;
         }
         rxba = &sc->sc_rxba_data[baid];
         if (rxba->baid != IWX_RX_REORDER_DATA_INVALID_BAID) {
             ieee80211_addba_req_refuse(ic, ni, tid);
             splx(s);
-            return;
+            return EIO;
         }
         rxba->sta_id = IWX_STATION_ID;
         rxba->tid = tid;
@@ -4243,16 +5565,27 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
         ieee80211_addba_req_accept(ic, ni, tid);
     } else if (sc->sc_rx_ba_sessions > 0)
         sc->sc_rx_ba_sessions--;
+    itlStationRxBa = uint32_t(sc->sc_rx_ba_sessions);
 
     splx(s);
+    return 0;
 }
 
 void ItlIwx::
 iwx_mac_ctxt_task(void *arg)
 {
     struct iwx_softc *sc = (struct iwx_softc *)arg;
-    struct ieee80211com *ic = &sc->sc_ic;
     ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_mac_ctxt_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     int err, s = splnet();
     
@@ -4264,9 +5597,18 @@ iwx_mac_ctxt_task(void *arg)
         return;
     }
     
+    err = that->iwx_config_he_sta(sc, &in->in_ni);
+    if (err) {
+        XYLog("HE context update failed: %d\n", err);
+        splx(s);
+        return;
+    }
     err = that->iwx_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY, 1);
-    if (err)
+    if (err) {
         printf("%s: failed to update MAC\n", DEVNAME(sc));
+        splx(s);
+        return;
+    }
     
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
         that->iwx_unprotect_session(sc, in);
@@ -4279,8 +5621,17 @@ void ItlIwx::
 iwx_chan_ctxt_task(void *arg)
 {
     struct iwx_softc *sc = (struct iwx_softc *)arg;
-    struct ieee80211com *ic = &sc->sc_ic;
     ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_chan_ctxt_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     int chains = that->iwx_mimo_enabled(sc) ? 2 : 1;
     int err, s = splnet();
@@ -4373,39 +5724,60 @@ void ItlIwx::
 iwx_ba_task(void *arg)
 {
     struct iwx_softc *sc = (struct iwx_softc *)arg;
-    struct ieee80211com *ic = &sc->sc_ic;
     ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_ba_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+
     struct ieee80211_node *ni = ic->ic_bss;
     struct ieee80211_tx_ba *ba;
     struct iwx_tx_ring *ring;
     int s = splnet();
+    int generation = sc->sc_generation;
     int err = 0;
     int qid = 0;
     int tid;
     
-    if (sc->sc_flags & IWX_FLAG_SHUTDOWN) {
+    if (sc->sc_flags & IWX_FLAG_SHUTDOWN || ic->ic_state != IEEE80211_S_RUN ||
+        sc->ns_nstate != IEEE80211_S_RUN) {
         //        refcnt_rele_wake(&sc->task_refs);
         splx(s);
         return;
     }
 
     for (tid = 0; tid < IWX_MAX_TID_COUNT; tid++) {
-        if (sc->sc_flags & IWX_FLAG_SHUTDOWN)
+        if (sc->sc_flags & IWX_FLAG_SHUTDOWN || ic->ic_state != IEEE80211_S_RUN ||
+            sc->ns_nstate != IEEE80211_S_RUN)
             break;
         if (sc->ba_rx.start_tidmask & (1 << tid)) {
             struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
             XYLog("%s ba_rx_start tid=%d, ssn=%d\n", __FUNCTION__, tid, ba->ba_winstart);
             that->iwx_sta_rx_agg(sc, ni, tid, ba->ba_winstart,
                                  ba->ba_winsize, ba->ba_timeout_val, 1);
+            if (generation != sc->sc_generation) {
+                splx(s);
+                return;
+            }
             sc->ba_rx.start_tidmask &= ~(1 << tid);
         } else if (sc->ba_rx.stop_tidmask & (1 << tid)) {
             that->iwx_sta_rx_agg(sc, ni, tid, 0, 0, 0, 0);
+            if (generation != sc->sc_generation) {
+                splx(s);
+                return;
+            }
             sc->ba_rx.stop_tidmask &= ~(1 << tid);
         }
     }
     
     for (tid = 0; tid < IWX_MAX_TID_COUNT; tid++) {
-        if (sc->sc_flags & IWX_FLAG_SHUTDOWN)
+        if (sc->sc_flags & IWX_FLAG_SHUTDOWN || ic->ic_state != IEEE80211_S_RUN ||
+            sc->ns_nstate != IEEE80211_S_RUN)
             break;
         if (sc->ba_tx.start_tidmask & (1 << tid)) {
             ba = &ni->ni_tx_ba[tid];
@@ -4425,6 +5797,10 @@ iwx_ba_task(void *arg)
             ieee80211_addba_resp_accept(ic, ni, tid);
             XYLog("%s tx queue alloc succeed qid=%d ssn=%d\n", __FUNCTION__, qid, ba->ba_winstart);
         out:
+            if (generation != sc->sc_generation) {
+                splx(s);
+                return;
+            }
             that->iwx_nic_unlock(sc);
             if (err)
                 ieee80211_addba_resp_refuse(ic, ni, tid,
@@ -4668,13 +6044,31 @@ out:
 }
 
 int ItlIwx::
+iwx_wait_notification(struct iwx_softc *sc, int *value, int bits, uint32_t milliseconds)
+{
+    int generation = sc->sc_generation;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(milliseconds, kMillisecondScale,
+        reinterpret_cast<uint64_t *>(&deadline));
+    while (generation == sc->sc_generation && (*value & bits) != bits) {
+        int result = getMainCommandGate()->commandSleep(value, deadline, THREAD_UNINT);
+        if (generation != sc->sc_generation)
+            return ENXIO;
+        if (result != THREAD_AWAKENED && (*value & bits) != bits)
+            return (result == THREAD_TIMED_OUT) ? EWOULDBLOCK : EINTR;
+    }
+    return generation == sc->sc_generation ? 0 : ENXIO;
+}
+
+int ItlIwx::
 iwx_load_firmware(struct iwx_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
     struct iwx_fw_sects *fws;
-    int err/*, w*/;
+    int err;
 
     sc->sc_uc.uc_intr = 0;
+    sc->sc_uc.uc_ok = 0;
     
     fws = &sc->sc_fw.fw_sects[IWX_UCODE_TYPE_REGULAR];
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
@@ -4686,12 +6080,15 @@ iwx_load_firmware(struct iwx_softc *sc)
         return err;
     }
     
-    /* wait for the firmware to load */
-//    for (w = 0; !sc->sc_uc.uc_intr && w < 10; w++) {
-//        err = tsleep_nsec(&sc->sc_uc, 0, "iwxuc", MSEC_TO_NSEC(100));
-//    }
-    err = tsleep_nsec(&sc->sc_uc, 0, "iwxuc", SEC_TO_NSEC(1));
+    err = iwx_wait_notification(sc, &sc->sc_uc.uc_intr, 1, 1000);
+    if (err == ENXIO)
+        return err;
+    if (!err && !sc->sc_uc.uc_ok)
+        err = EIO;
     if (err || !sc->sc_uc.uc_ok) {
+#ifdef AIRPORT_VTD
+        sc->sc_dmat->deferRecycling();
+#endif
         if (iwx_nic_lock(sc)) {
             XYLog("SecBoot CPU1 Status: 0x%x, CPU2 Status: 0x%x\n",
                   iwx_read_umac_prph(sc, IWX_UMAG_SB_CPU_1_STATUS),
@@ -4712,8 +6109,8 @@ iwx_load_firmware(struct iwx_softc *sc)
     
     iwx_dma_contig_free(&sc->iml_dma);
     
-    if (!sc->sc_uc.uc_ok)
-        return EINVAL;
+    if (err)
+        return err;
     
     XYLog("%s: load firmware ok\n", DEVNAME(sc));
     
@@ -4865,17 +6262,10 @@ iwx_run_init_mvm_ucode(struct iwx_softc *sc, int readnvm)
     if (err)
         return err;
 
-    /* Wait for the init complete notification from the firmware. */
-//    while ((sc->sc_init_complete & wait_flags) != wait_flags) {
-//        err = tsleep_nsec(&sc->sc_init_complete, 0, "iwxinit",
-//            SEC_TO_NSEC(2));
-//        if (err)
-//            return err;
-//    }
-    err = tsleep_nsec(&sc->sc_init_complete, 0, "iwxinit", SEC_TO_NSEC(2));
-    if (err) {
+    /* INIT_COMPLETE can arrive before NVM_ACCESS_COMPLETE is acknowledged. */
+    err = iwx_wait_notification(sc, &sc->sc_init_complete, wait_flags, 2000);
+    if (err)
         return err;
-    }
 
     if (readnvm) {
         err = iwx_nvm_get(sc);
@@ -4937,7 +6327,7 @@ iwx_rx_addbuf(struct iwx_softc *sc, int size, int idx)
     //    m = m_gethdr(M_DONTWAIT, MT_DATA);
     //    if (m == NULL)
     //        return ENOBUFS;
-    //
+
     //    if (size <= MCLBYTES) {
     //        MCLGET(m, M_DONTWAIT);
     //    } else {
@@ -4947,12 +6337,12 @@ iwx_rx_addbuf(struct iwx_softc *sc, int size, int idx)
     //        m_freem(m);
     //        return ENOBUFS;
     //    }
-    //
+
     //    if (data->m != NULL) {
     //        bus_dmamap_unload(sc->sc_dmat, data->map);
     //        fatal = 1;
     //    }
-    //
+
     //    m->m_len = m->m_pkthdr.len = m->m_ext.ext_size;
     //    err = bus_dmamap_load_mbuf(sc->sc_dmat, data->map, m,
     //        BUS_DMA_READ|BUS_DMA_NOWAIT);
@@ -4960,7 +6350,7 @@ iwx_rx_addbuf(struct iwx_softc *sc, int size, int idx)
         XYLog("could not allocate RX mbuf\n");
         return ENOMEM;
     }
-    data->map->dm_nsegs = data->map->cursor->getPhysicalSegments(m, &data->map->dm_segs[0], 1);
+    data->map->dm_nsegs = bus_dmamap_packet(data->map, m, &data->map->dm_segs[0], 1, true);
     if (data->map->dm_nsegs == 0) {
         /* XXX */
         if (fatal)
@@ -5046,16 +6436,25 @@ iwx_ccmp_decap(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni,
     
    /* find key for decryption */
    k = ieee80211_get_rxkey(ic, m, ni);
-   if (k == NULL || k->k_cipher != IEEE80211_CIPHER_CCMP)
+   if (k == NULL || k->k_cipher != IEEE80211_CIPHER_CCMP) {
+       ic->ic_stats.is_ccmp_decap_fail++;
        return 1;
+   }
 
    /* Check that ExtIV bit is be set. */
-   if (!(ivp[3] & IEEE80211_WEP_EXTIV))
+   if (!(ivp[3] & IEEE80211_WEP_EXTIV)) {
+       ic->ic_stats.is_ccmp_decap_fail++;
        return 1;
+   }
 
    hasqos = ieee80211_has_qos(wh);
    tid = hasqos ? ieee80211_get_qos(wh) & IEEE80211_QOS_TID : 0;
-   prsc = &k->k_rsc[tid];
+   // Protected management frames (PMF, WPA3) have their own replay counter, as in
+   // ieee80211_ccmp_get_pn(); checking them against TID 0's could drop them as replays.
+   if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT)
+       prsc = &k->k_mgmt_rsc;
+   else
+       prsc = &k->k_rsc[tid];
 
    /* Extract the 48-bit PN from the CCMP header. */
    pn = (uint64_t)ivp[0]       |
@@ -5119,6 +6518,7 @@ iwx_rx_hwdecrypt(struct iwx_softc *sc, mbuf_t m, uint32_t rx_pkt_status,
         if ((rx_pkt_status & IWX_RX_MPDU_RES_STATUS_SEC_ENC_MSK) !=
             IWX_RX_MPDU_RES_STATUS_SEC_CCM_ENC) {
             ic->ic_stats.is_ccmp_dec_errs++;
+            ic->ic_stats.is_ccmp_hw_notccm++;
             ret = 1;
             goto out;
         }
@@ -5129,6 +6529,7 @@ iwx_rx_hwdecrypt(struct iwx_softc *sc, mbuf_t m, uint32_t rx_pkt_status,
             (IWX_RX_MPDU_RES_STATUS_DEC_DONE |
              IWX_RX_MPDU_RES_STATUS_MIC_OK)) {
             ic->ic_stats.is_ccmp_dec_errs++;
+            ic->ic_stats.is_ccmp_hw_micfail++;
             ret = 1;
             goto out;
         }
@@ -5139,6 +6540,5798 @@ out:
         ifp->netStat->inputErrors++;
     ieee80211_release_node(ic, ni);
     return ret;
+}
+
+// -itlawdlrx: AWDL receive test. Runs the card in monitor mode on AWDL's 5 GHz
+// social channels instead of joining a network, and logs what it hears from
+// nearby Apple devices. Also times a burst of channel switches, because AWDL's
+// availability windows last about 16 ms. An AWDL sync frame is a vendor action
+// frame with BSSID 00:25:00:ff:94:73: category 0x7f, OUI 00:17:f2, type 8,
+// version, subtype (0 PSF, 3 MIF), reserved, then phy_tx_time and
+// target_tx_time, little endian, in microseconds of the sender's clock.
+#if defined(ITL_AWDL_NATIVE)
+extern bool itlAWDLBuildAllowed();
+extern IOReturn itlAWDLReceiveAction(IOEthernetController*, mbuf_t, size_t, uint32_t, int32_t);
+extern void itlAWDLObserveData(IOEthernetController*, const uint8_t*, size_t);
+extern IOReturn itlAWDLBuildSyncProbe(IOEthernetController*, mbuf_t*, uint64_t);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController*, mbuf_t*);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController*, mbuf_t*, const uint8_t*);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController*, mbuf_t*, const uint8_t*, bool);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController*, mbuf_t*, const uint8_t*, bool, const ItlAWDL::TxPassList*);
+extern IOReturn itlAWDLBuildTransmit(IOEthernetController*, mbuf_t*, const uint8_t*, bool, const ItlAWDL::TxPassList*,
+                                     const ItlAWDL::TxPassList*);
+extern IOReturn itlAWDLBuildTransmitFor(IOEthernetController*, mbuf_t*, const uint8_t*, size_t);
+extern unsigned itlAWDLTransmitHeldShort(IOEthernetController*);
+extern bool itlAWDLServiceTransmit(IOEthernetController*);
+extern unsigned itlAWDLTransmitQueued(IOEthernetController*);
+#else
+// No AirDrop interface on this macOS target: nothing is ever queued for it.
+static inline unsigned itlAWDLTransmitQueued(IOEthernetController*) { return 0; }
+#endif
+extern bool itlAWDLBuildAllowed();
+static bool awdlRx;
+static bool awdlQueueProbe;
+static bool awdlQueueProbeAttempted;
+bool itlLogOn;
+// Away cap for full scans while associated, from itlwm_scanout (0 = default 120 TU).
+uint32_t itlScanMaxOutTU;
+bool itlLogStartup;
+// Fixed slots, so writers on any thread only need an atomic index. IOLog from
+// this kext does not reach the unified log, and XYLog is kprintf only.
+static char itlLogLines[512][160];
+static volatile uint32_t itlLogNext;
+void itlLogRing(const char *fmt, ...)
+{
+    const uint32_t n = __sync_fetch_and_add(&itlLogNext, 1);
+    char *line = itlLogLines[n % 512];
+    uint64_t t;
+    uint64_t ms;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ms);
+    ms /= 1000000;
+    int off = snprintf(line, 160, "%u.%03u ", (unsigned)(ms / 1000), (unsigned)(ms % 1000));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line + off, 160 - off, fmt, ap);
+    va_end(ap);
+}
+uint32_t itlLogMark(void)
+{
+    return itlLogNext;
+}
+
+OSArray *itlLogCopySince(uint32_t mark)
+{
+    const uint32_t end = itlLogNext;
+    uint32_t count = end - mark;
+    if (count > 512)
+        count = 512;
+    OSArray *lines = OSArray::withCapacity(count ? count : 1);
+    if (!lines)
+        return nullptr;
+    for (uint32_t n = end - count; n != end; ++n) {
+        char copy[160];
+        strlcpy(copy, itlLogLines[n % 512], sizeof(copy));
+        if (OSString *line = OSString::withCString(copy)) {
+            lines->setObject(line);
+            line->release();
+        }
+    }
+    return lines;
+}
+// The test's own results, so the driver's messages cannot push them out.
+static char awdlEventLines[512][160];
+static volatile uint32_t awdlEventNext;
+static void awdlLog(const char *fmt, ...) __printflike(1, 2);
+static void awdlLog(const char *fmt, ...)
+{
+    const uint32_t n = __sync_fetch_and_add(&awdlEventNext, 1);
+    char *line = awdlEventLines[n % 512];
+    uint64_t t;
+    uint64_t ms;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ms);
+    ms /= 1000000;
+    int off = snprintf(line, 160, "%u.%03u ", (unsigned)(ms / 1000), (unsigned)(ms % 1000));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line + off, 160 - off, fmt, ap);
+    va_end(ap);
+}
+static bool itlLogSerialize(void *target, void *, OSSerialize *serializer)
+{
+    static char text[512 * 160];
+    size_t used = 0;
+    const bool events = target != nullptr;
+    const uint32_t end = events ? awdlEventNext : itlLogNext;
+    for (uint32_t i = end > 512 ? end - 512 : 0; i < end && used < sizeof(text) - 2; i++) {
+        const char *line = events ? awdlEventLines[i % 512] : itlLogLines[i % 512];
+        size_t len = strnlen(line, 159);
+        memcpy(text + used, line, len);
+        used += len;
+        if (!len || line[len - 1] != '\n')
+            text[used++] = '\n';
+    }
+    OSData *data = OSData::withBytes(text, (unsigned)used);
+    if (!data)
+        return false;
+    const bool ok = data->serialize(serializer);
+    data->release();
+    return ok;
+}
+// Only bounded probe lifecycle messages enter this ring. Busy RX traffic must
+// not erase the one-shot result before userspace can inspect it after boot.
+static char awdlTxLines[128][160];
+static volatile uint32_t awdlTxNext;
+static void awdlTxLog(const char *fmt, ...) __printflike(1, 2);
+static void awdlTxLog(const char *fmt, ...)
+{
+    const uint32_t n = __sync_fetch_and_add(&awdlTxNext, 1);
+    char *line = awdlTxLines[n % 128];
+    uint64_t t, ns;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    const uint64_t ms = ns / 1000000;
+    const int off = snprintf(line, 160, "%u.%03u ", unsigned(ms / 1000), unsigned(ms % 1000));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line + off, 160 - off, fmt, ap);
+    va_end(ap);
+}
+// Session events only: Block Ack sessions, the filter, the peer's service sets, gaps in hearing it.
+// Rare enough that one ring covers a whole test session (ITLAWDLSessionEvents).
+static char awdlSessLines[256][140];
+static volatile uint32_t awdlSessNext;
+static void awdlSessLog(const char *fmt, ...) __printflike(1, 2);
+static void awdlSessLog(const char *fmt, ...)
+{
+    const uint32_t n = __sync_fetch_and_add(&awdlSessNext, 1);
+    char *line = awdlSessLines[n % 256];
+    uint64_t t, ns;
+    clock_get_uptime(&t);
+    absolutetime_to_nanoseconds(t, &ns);
+    const uint64_t ms = ns / 1000000;
+    const int off = snprintf(line, 140, "%u.%03u ", unsigned(ms / 1000), unsigned(ms % 1000));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line + off, 140 - off, fmt, ap);
+    va_end(ap);
+}
+static bool awdlSessLogSerialize(void *, void *, OSSerialize *serializer)
+{
+    static char text[256 * 140];
+    size_t used = 0;
+    const uint32_t end = awdlSessNext;
+    for (uint32_t i = end > 256 ? end - 256 : 0; i < end && used < sizeof(text) - 2; i++) {
+        const char *line = awdlSessLines[i % 256];
+        size_t len = strnlen(line, 139);
+        memcpy(text + used, line, len);
+        used += len;
+        if (!len || line[len - 1] != '\n')
+            text[used++] = '\n';
+    }
+    OSData *data = OSData::withBytes(text, (unsigned)used);
+    if (!data)
+        return false;
+    const bool ok = data->serialize(serializer);
+    data->release();
+    return ok;
+}
+static bool awdlTxLogSerialize(void *, void *, OSSerialize *serializer)
+{
+    static char text[128 * 160];
+    size_t used = 0;
+    const uint32_t end = awdlTxNext;
+    for (uint32_t i = end > 128 ? end - 128 : 0; i < end && used < sizeof(text) - 2; ++i) {
+        const char *line = awdlTxLines[i % 128];
+        const size_t length = strnlen(line, 159);
+        memcpy(text + used, line, length);
+        used += length;
+        if (!length || line[length - 1] != '\n') text[used++] = '\n';
+    }
+    OSData *data = OSData::withBytes(text, unsigned(used));
+    if (!data) return false;
+    const bool ok = data->serialize(serializer);
+    data->release();
+    return ok;
+}
+static struct task awdlRxTaskEntry;
+static CTimeout *awdlRxTimer;
+static const uint8_t awdlRxChannels[] = {149, 44};
+static bool awdlRxChannel6;
+// The fixed AWDL channel. Channel 149 needs -itlawdlch149 and the firmware's regulatory
+// answer to allow transmit there, normally through a real country in itlawdlcc=.
+static bool awdlWant149;
+static unsigned awdlFixedChannel = 6;
+static char awdlCountry[3] = "ZZ";
+static int awdlBtCoexRequest = -1;
+unsigned itlAWDLFixedChannel() { return awdlFixedChannel; }
+static bool awdlSyncProbe;
+static bool awdlSyncTrain;
+static bool awdlFastProbe;
+static bool awdlPeerTrain;
+static bool awdlAckProbe;
+static ItlAWDL::AckProbe awdlAckPending = ItlAWDL::AckProbe::None;
+static ItlAWDL::AckCounts awdlAcks;
+static uint8_t awdlLastPeer[6];
+static int awdlLastPeerRssi;
+static uint8_t awdlAckTarget[6];
+static int awdlAckTargetRssi;
+static ItlAWDL::PeerProbe awdlPeerProbes[8];
+static unsigned awdlPeerProbeCount;
+static ItlAWDL::AirCounts awdlAir;
+static uint32_t awdlPeerTLVs[256];
+static uint64_t awdlUptimeUS();
+// When TLV 2, services, changes in our frames and in the peer's, to time a lookup.
+static ItlAWDL::ServiceSnapshotLog awdlServiceLog;
+// -itlawdlmcastuc: each group data frame also goes to the last peer heard, as unicast, so it gets an
+// ACK and retries. The phone answers few of our multicast mDNS queries, though it accepts unicast.
+static bool awdlMcastUnicast, awdlNoPeerPsf, awdlServiceMerge;
+// -itlawdlwide80: listen on channel 149 at 80 MHz (149 to 161, centre 155), only if the firmware
+// marks 149 as 80 MHz capable and all four channels as usable for sending. If the firmware refuses,
+// the driver goes back to 20 MHz for the rest of the boot.
+static bool awdlWide80, awdlWide80Refused;
+static uint32_t awdlWide80State, awdlWide80Error;
+// -itlawdladv80: while the firmware is listening at 80 MHz on 149, our channel sequence TLV says
+// so, class 128, as the phone's does. Otherwise it stays class 124, 20 MHz.
+static bool awdlAdvertise80, awdlWide80Live;
+static uint32_t awdlAdvertise80Frames;
+static bool awdlTx80;
+static uint8_t awdlTx80Peer[6];
+static uint64_t awdlTx80PeerUS;
+static int awdlTx80PeerGeneration;
+static ItlAWDL::BaTxBulkState awdlTx80Bulk;
+static uint32_t awdlTx80Requested, awdlTx80Completed, awdlTx80Reported, awdlTx80Acked;
+static unsigned awdlTx80ConsecutiveMisses;
+unsigned itlAWDLChannelClass()
+{
+    // The listener beside Wi-Fi: 80 MHz is advertised only while its own context really is at 80 MHz on 149
+    // and no move is pending.
+    if (awdlCoexMultiActive && awdlCoexOwnWidth == 80 && !awdlCoexMovePending &&
+        awdlCoex80BlockFirst(awdlFixedChannel)) {
+        ++awdlCoexAdvertise80Frames;
+        return 128;
+    }
+    if (!awdlAdvertise80 || !awdlWide80Live || awdlWide80Refused || awdlFixedChannel != 149)
+        return 0;
+    ++awdlAdvertise80Frames;
+    return 128;
+}
+static bool awdlWide80Applies(struct ieee80211com *ic, struct ieee80211_channel *c)
+{
+    if (!awdlWide80 || awdlWide80Refused || !ic || !c || ic->ic_opmode != IEEE80211_M_MONITOR ||
+        ieee80211_chan2ieee(ic, c) != 149 || !(c->ic_flags & IEEE80211_CHAN_VHT80))
+        return false;
+    for (unsigned ch = 149; ch <= 161; ch += 4) {
+        const auto &sub = ic->ic_channels[ch];
+        if (!sub.ic_freq || (sub.ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC)))
+            return false;
+    }
+    return true;
+}
+static ItlAWDL::PeerServiceCache awdlServiceCache;
+static uint32_t awdlCoexServiceCacheToken;
+static uint32_t awdlServiceMergedFrames, awdlServiceMergedRecords, awdlServiceMergeRefused, awdlServiceMergeLastError;
+static uint32_t awdlPeerPsfKept;
+static uint32_t awdlMcastUnicastCopies, awdlMcastUnicastSkipped;
+constexpr uint64_t kAwdlMcastPeerRecentUS = 10000000;
+static void awdlNoteServices(const uint8_t *frame, size_t length, bool fromPeer)
+{
+    awdlServiceLog.note(uint32_t(awdlUptimeUS() / 1000), fromPeer, frame, length);
+}
+static size_t awdlLargestPeer[2];
+static bool awdlMacProbe;
+static bool awdlElicit;
+static bool awdlForeignControl;
+static bool awdlDataTx;
+// What the frame in flight is: 0 not data, 1 multicast, 2 unicast. Unicast status
+// shows whether the peer's radio ACKed it.
+static unsigned awdlDataInFlight;
+static ItlAWDL::DataRateState awdlDataRate;
+static unsigned awdlDataStepInFlight;
+// Per rate step: sent, acknowledged, failed, total retries.
+static uint32_t awdlRateResults[ItlAWDL::kDataRateSteps][4];
+static uint32_t awdlTxKicks;
+static ItlAWDL::ResendState awdlResend;
+static uint8_t awdlResendFrame[1600];
+static size_t awdlResendLength;
+static uint32_t awdlResendSent, awdlResendRecovered, awdlResendGaveUp;
+static bool awdlKickTransmit;
+static bool awdlDataEverActive;
+static uint64_t awdlLastDataUS;
+static ItlAWDL::RxRateEntry awdlRxRates[16];
+static uint32_t awdlRxRatesOverflow;
+static uint64_t awdlLastSyncUS;
+static uint32_t awdlDataSent[2], awdlDataOK[2], awdlDataFailed[2], awdlDataLastFailure;
+// macOS needs the path to stay open as long as it's up. 16384 closed it after about
+// 19 minutes. Sync frames are still gated on a peer being audible.
+static unsigned awdlTrainLimit()
+{
+    return awdlDataTx ? 0x40000000U : ItlAWDL::probeLimit(awdlFastProbe, awdlPeerTrain);
+}
+static uint8_t awdlLearnedPeer[6];
+static uint8_t awdlLearnedPeerIP[16];
+static uint16_t awdlRequestSequence;
+static bool awdlMacTried;
+static uint8_t awdlMacOverride[6];
+// -itlawdlcoexprobe, on a normal Wi-Fi boot: once associated, add a second MAC context (a LISTENER,
+// ID 1, TSF B) to the station's binding, to learn whether this firmware keeps Wi-Fi working with
+// an AWDL-style listener beside it. Counting only; nothing is sent from it.
+constexpr uint32_t kAwdlCoexMacId = 1;
+static bool awdlCoexProbe, awdlCoexAdded;
+// itlawdlcoexfilter=N: the listener's receive filter. 0 promiscuous with a broadcast BSSID (iface108,
+// which stopped the station's unicast traffic); 1, the default, AWDL's BSSID with group frames and no
+// promiscuous mode; 2 a broadcast BSSID with group frames and no promiscuous mode.
+static uint32_t awdlCoexFilter = 1;
+// itlawdlcoexcycle=N: with the probe, the listener goes off and on every N seconds while associated,
+// so Wi-Fi throughput can be compared with and without it on one boot. 0, the default, keeps it on.
+static uint32_t awdlCoexCycleSecs, awdlCoexCycleFlips;
+// -itlawdlcoexrx: with the probe and -itlawdliface, AWDL action frames the listener hears go to
+// macOS's awdl0, as in monitor mode, so peers can be discovered while Wi-Fi stays up. Receive only.
+static bool awdlCoexRx;
+static uint32_t awdlCoexForwarded, awdlCoexForwardRefused, awdlCoexForwardMalformed;
+static uint32_t awdlCoexZeroPadTrimmed;   // listener frames whose trailing zero padding was cut (issue #6)
+// -itlawdlcoextx: macOS's sync frames go out from that context every 110 TU, one at a time, on the
+// station's channel, unless the firmware marks it passive, DFS or no-ad-hoc. No data frames yet.
+constexpr uint32_t kAwdlCoexTxPeriodMS = 113;
+constexpr uint64_t kAwdlCoexTxStuckUS = 1000000;
+constexpr uint32_t kAwdlCoexTxSetupTries = 3;
+static bool awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexSending, awdlCoexAddrKnown;
+static uint8_t awdlCoexAddr[6];
+static uint64_t awdlCoexInFlightUS;
+// Stage 3 (-itlawdlcoexdata): AWDL data through the listener. Received data frames go to awdl0, and
+// macOS's awdl0 packets go out the listener's queue at a fixed OFDM rate.
+static bool awdlCoexSendingData;
+static uint32_t awdlCoexDataRx, awdlCoexDataRxDelivered, awdlCoexDataRxMalformed, awdlCoexDataTx,
+    awdlCoexDataTxErrors, awdlCoexDataOK, awdlCoexDataFailed, awdlCoexDataPumps;
+static uint64_t awdlCoexLastDataUS, awdlCoexLastSyncUS;
+static uint8_t awdlCoexDataBuf[2304 + 4];
+static CTimeout *awdlCoexTxTimer;
+static struct task awdlCoexTxTaskEntry;
+static uint32_t awdlCoexTxSetupTried, awdlCoexStaResult, awdlCoexQueueResult;
+static uint32_t awdlCoexTxBuilt, awdlCoexTxNotReady, awdlCoexTxSubmitted, awdlCoexTxSubmitErrors;
+// Builds the bridge refused for a reason other than "not ready yet", and its last return code.
+static uint32_t awdlCoexTxBuildRejected, awdlCoexLastBuildResult;
+// Why the channel is refused right now, as bits: 1 not in the fixed-schedule list, 2 passive (net80211's
+// flag for a channel the firmware's profile doesn't mark active), 4 DFS, 8 no ad hoc, 16 not active,
+// 32 not the channel our frames name. 0 while it is eligible. The last refusal is kept as one line too.
+static uint32_t awdlCoexRefusedReason, awdlCoexRefusedChannelFlags;
+static char awdlCoexRefusalSnapshot[128];
+// AWDL action frames heard on the listener's own channel and on any other, and the timer's tick count,
+// which drives routine publication.
+static uint32_t awdlCoexActionOnChannel, awdlCoexActionOffChannel;
+static uint64_t awdlCoexLastRoutinePublishUS;
+static uint32_t awdlCoexTxOK, awdlCoexTxFailed, awdlCoexTxStuck, awdlCoexTxRefusedChannel;
+static uint32_t awdlCoexAddrChanges, awdlCoexAddrFailures;
+// The address the firmware context really has, separately from the one wanted: TX waits until they match.
+static bool awdlCoexAddrApplied;
+static uint8_t awdlCoexAddrInFirmware[6];
+// The one frame in flight, by ring slot, so a completion that comes after the watchdog gave up can't retire
+// a newer one. A completion's sequence number is the slot after the last one it frees, so the frame is
+// matched by whether that range covers its slot.
+static int awdlCoexPendingSlot = -1;
+// After a frame never completes, nothing more is sent until the queue is set up again.
+static bool awdlCoexTxHalted;
+static uint32_t awdlCoexSetupAttempts;
+// Changes on every listener add or remove and every firmware restart. Work that waited on the firmware
+// checks it (with the generation and the stop flag) before touching anything again.
+static uint32_t awdlCoexToken;
+// The firmware generation a removal is running in: new TX and setup are already off, and a second add
+// for the same generation waits for it to finish. A restarted firmware isn't held back.
+static int awdlCoexRemovingGen = -1;
+// The last completion fault or halt, as one line.
+static char awdlCoexFaultSnapshot[160];
+static uint32_t awdlCoexLastSsn = 0xffffffffU;
+
+static uint32_t awdlCoexSetupAborts, awdlCoexBadCompletions;
+static int awdlCoexLastSlot = -1, awdlCoexLastBoundary = -1;
+static int awdlCoexPendingGeneration = -1;
+static uint32_t awdlCoexLateCompletions;
+// A failed teardown command leaves the firmware's state unknown, so nothing is re-added until the firmware
+// restarts (the generation changes).
+static int awdlCoexBrokenGeneration = -1;
+static uint32_t awdlCoexTeardownErrors;
+// Set at detach: AWDL timers and tasks stop re-arming.
+static bool awdlStopping;
+static bool awdlCoexSetupCurrent(int generation)
+{
+    return awdlCoexSetupToken == awdlCoexToken && awdlCoexAdded && !awdlStopping && awdlCoexSetupGen == generation;
+}
+static bool awdlCoexWant = true;
+static CTimeout *awdlCoexTimer;
+static struct task awdlCoexTaskEntry;
+static int awdlCoexGeneration = -1;
+static uint32_t awdlCoexAdds, awdlCoexRemoves, awdlCoexMacResult, awdlCoexBindResult, awdlCoexBindStatus;
+// Why the listener was added again (#16): after a normal removal (the station left RUN and came back), or
+// after a firmware restart dropped it without a removal. A rising restart count means the firmware is
+// restarting under the listener, not that the driver re-adds it on purpose.
+static uint32_t awdlCoexAddsAfterRemove, awdlCoexAddsAfterRestart;
+static bool awdlCoexLostToRestart;
+// -itlawdlsameband (#16, test): while the station is on 2.4 GHz, keep the listener on channel 6, in the same
+// band, instead of time-sharing the radio across bands. Off by default until testers confirm it helps.
+static bool awdlCoexSameBand;
+// For the listener's 5 GHz channel (149 or 44): the station's own 80 MHz block (149-161 or 36-48) with another
+// primary (1), or a 160 MHz station channel over it (2). The listener takes that channel at 20 MHz, or skips it
+// (ITLAWDLCoexOverlap, for the channel picked last). -itlawdloverlap80 keeps the old choice, for comparison.
+static uint8_t awdlCoexOverlapState;
+static bool awdlCoexOverlap80;
+// Test (-itlawdlsta44, #68): while the station itself is on 44, the listener shares it instead of following
+// the peer's 149 slots. A peer on the same router names 44 in its Wi-Fi slots and 149 in some AWDL slots, and
+// the min rule then moved the listener between 44 and 149 every few seconds.
+static bool awdlCoexStation44;
+// Block Ack on the shared context (#16, #24): when the listener shares the station's binding (without
+// -itlawdlcoexmulti, or in its fallback), receive and send Block Ack run there as well. Until 0.5.3 they
+// ran only with the listener on its own context, so a shared listener answered no ADDBA request and sent
+// every frame singly (#16: 84 requests, 0 answers, about 1 MB/s). -itlawdlnosharedba restores that, for an A/B.
+static bool awdlCoexNoSharedBa;
+// The usable country the beacon hints were gathered under (#21, and seen on the project machine): the
+// firmware's answer can drop to its world code and come back to the same country, and clearing the hints
+// each time sent the listener back to channel 6. Hints are now cleared only for a different usable country.
+static uint16_t awdlCoexHintCountry;
+static uint32_t awdlCoexCountryUnusableAnswers, awdlCoexHintClears;
+// How many beacon hints the last country change kept (#21).
+static uint32_t awdlCoexHintsKept;
+// The phone's latest 16-slot channel sequence (TLV 18) (#24, #21): which channels it spends its slots on. The
+// listener's channel picker follows the 5 GHz AWDL channel it names (awdlCoexPeerNames).
+static uint8_t awdlCoexPeerSeq[16];
+static uint32_t awdlCoexPeerSeqFrames, awdlCoexPeerSeqChanges;
+// #45 diagnostics (AWDLChannelMix.hpp): the nearby devices' 5 GHz AirDrop channels, from every device's sync
+// frames (ITLAWDLPeerChannels), and, with the scheduler, how often macOS's plan names a second 5 GHz channel
+// (ITLAWDLSchedPlan5G). A device counts as nearby for two minutes after its last sync frame.
+constexpr uint64_t kAwdlPeerChanLifeUS = 120000000ULL;
+// The receive path's duplicate state for transmitters other than the Wi-Fi network's AP (AWDLRxDup.hpp), and
+// frame-release notifications for a cleared or unused reorder entry (dropped, ITLAWDLMultiPeerGuards).
+static ItlAWDL::TransmitterStates<struct iwx_rxq_dup_data, 16> awdlRxDup;
+static uint32_t awdlRxBaReleaseStale;
+static ItlAWDL::PeerChannelMix awdlPeerChanMix;
+static uint32_t awdlPeerChanFrames;
+static ItlAWDL::PlanMix awdlPlanMix;
+static uint32_t awdlPlanMixVersion;
+// Whether the phone's sequence names ch as an AWDL channel. Slots 6, 7, 14 and 15 are the ones Apple gives to the
+// phone's own Wi-Fi network (#24: an iPhone on a router on 36 showed 36 exactly there). An idle phone also spends
+// other slots there (#35: 48 in slots 0, 1, 9 and 11 as well), so a channel that appears in those four slots is
+// the phone's Wi-Fi and doesn't count, unless wifiToo: then it counts if it also appears in another slot.
+// Based on PR #21's min rule (zheznanohana).
+// Whether the phone's sequence puts it on ch in any of its 16 slots, Wi-Fi slots included: it can be met there.
+static bool awdlCoexPeerVisits(const uint8_t seq[16], unsigned ch)
+{
+    for (unsigned n = 0; n < 16; ++n)
+        if (seq[n] == ch)
+            return true;
+    return false;
+}
+static bool awdlCoexPeerNames(const uint8_t seq[16], unsigned ch, bool wifiToo = false)
+{
+    if (!wifiToo && (seq[6] == ch || seq[7] == ch || seq[14] == ch || seq[15] == ch))
+        return false;
+    for (unsigned n = 0; n < 16; ++n)
+        if ((n & 7) < 6 && seq[n] == ch)
+            return true;
+    return false;
+}
+// The 5 GHz AWDL channel the phone uses: 44 or 149, 0 if neither. 44 wins (the min rule). A phone whose Wi-Fi is
+// on 44 counts as using 44 only when its sequence doesn't name 149: in Japan, with the router on 44, AWDL is on
+// 44 too, while a phone elsewhere on a router on 44 still names 149 for AWDL.
+static unsigned awdlCoexPeerChannel(const uint8_t seq[16])
+{
+    const bool names149 = awdlCoexPeerNames(seq, 149);
+    if (awdlCoexPeerNames(seq, 44, !names149))
+        return 44;
+    return names149 ? 149 : 0;
+}
+static bool awdlCoexPeerSequence(const uint8_t *frame, size_t length, uint8_t out[16])
+{
+    if (!frame || length < 40) return false;
+    for (size_t i = 40; i + 3 <= length;) {
+        const size_t value = size_t(frame[i + 1]) | size_t(frame[i + 2]) << 8;
+        if (i + 3 + value > length) return false;
+        if (frame[i] == 18) {
+            if (value < 6 + 32) return false;
+            for (unsigned n = 0; n < 16; ++n) out[n] = frame[i + 3 + 6 + 2 * n];
+            return true;
+        }
+        i += 3 + value;
+    }
+    return false;
+}
+static uint32_t awdlCoexAwdlAction, awdlCoexAwdlData, awdlCoexOther, awdlCoexChannel, awdlCoexPublished;
+// Data is handed to awdl0 only from a source heard sending valid AWDL action frames in the last 60 s
+// (iface129 review, 5). Addresses stay in memory only and are never published.
+// dataRxUS/dataTxUS: its last unicast data to the Mac and from the Mac (uptime, us; 0 = none), station or not, for
+// itlAWDLDataPeers.
+struct AwdlCoexPeer {
+    uint8_t addr[6];
+    uint64_t heardUS;
+    unsigned channel;
+    uint32_t token;
+    uint64_t dataRxUS, dataTxUS;
+};
+// More entries than peer slots (12), and a peer whose station exists is never the one replaced (#45 review RX-8).
+static AwdlCoexPeer awdlCoexPeers[16];
+static uint32_t awdlCoexPeerCacheReplaced;
+static uint32_t awdlCoexDataRxUnknownPeer, awdlCoexDataRxOffChannel;
+// -itlawdlch6group, with -itlschedch6: group-addressed AWDL data heard on channel 6 (the social
+// channel, through the listen-only channel-6 handle) is handed to macOS like data on our channel. Multicast needs no
+// ACK, so the listen-only handle can serve it. In testing the iPhone sent 62 mDNS responses over awdl0 and the
+// Mac received none; all 307 group data frames the listener heard were dropped as off-channel, while unicast was
+// handed off in full (919 021 of 919 021). Those responses carry the SRV record a stuck lookup waits for.
+static bool awdlCoexCh6Group;
+static uint32_t awdlCoexDataRxCh6Group;
+// Why a data source was refused, by count only: 0 never heard, 1 heard over 60 s ago, 2 heard on another
+// channel, 3 heard by an earlier listener (token).
+static uint32_t awdlCoexRejectReasons[4];
+// Stage 4: receive Block Ack on the listener. The phone's ADDBA request gets a peer station (bound to the
+// listener's MAC context) and a firmware session, then an answer from the listener's queue. While a lot
+// of data arrives, promiscuous receive goes off (dedicated mode found that the firmware doesn't
+// acknowledge a session's frames with it on). By default it stays off for as long as the peer's firmware
+// station exists, and comes back when that station goes (see awdlCoexBaHandle).
+static bool awdlCoexBaFilterOff;
+static int awdlCoexBaFailedGen = -1, awdlCoexBaGen = -1;
+// A firmware command for a peer station failed or may not have happened. Slot 0's failure quarantines Block Ack for
+// the generation, as before; another slot's only takes that slot out of use until the firmware restarts.
+static void awdlCoexBaFail(ItlAWDL::PeerSlot &slot, int gen)
+{
+    if (&slot == &awdlPeers[0]) {
+        awdlCoexBaFailedGen = gen;
+    } else {
+        slot.failedGen = gen;
+        ++awdlPeerSlotFailures;
+    }
+}
+static uint32_t awdlCoexBaRequests, awdlCoexBaSessions, awdlCoexBaAnswers, awdlCoexBaAnswerErrors,
+    awdlCoexBaOtherPeer, awdlCoexBaDelbas, awdlCoexBaStatus, awdlCoexBaFilterChanges;
+static uint16_t awdlCoexBaSequence;
+static ItlAWDL::BaFilterState awdlCoexBaFilter;
+// What the phone's data looks like: retries, and modulation (index = rate_n_flags mod type), 80 MHz count.
+static uint32_t awdlCoexDataRxRetry, awdlCoexRxModulation[8], awdlCoexRxWide80;
+// Unicast data rate for our frames: 0 legacy 24 Mbit/s, then HT MCS 4, 5, 7 (20 MHz, one stream). Steps
+// down after a window with over 20% failures, up after one with under 5%.
+// Opt-in handoff; RX only records a validated challenger, the normal task does firmware work.
+static bool awdlCoexPeerHandoffEnabled;
+static bool awdlPeerHandoffEnabled() { return awdlCoexPeerHandoffEnabled; }
+static ItlAWDL::PeerHandoff awdlCoexPeerHandoff;
+static uint32_t awdlCoexPeerHandoffRetired, awdlCoexPeerHandoffErrors;
+static uint32_t awdlCoexPeerHandoffLastSlot; // diagnostic: the slot the last handoff freed
+// Stations that follow macOS's peer cache (AWDLCacheStations.hpp). -itlawdlnocachestations: the old rules only.
+static bool awdlCacheStationsOn;
+static ItlAWDL::CacheStations awdlCacheStations;
+// Changes whenever a usable slot's station is added (each add bumps that slot's epoch): a handoff request is tied
+// to the slots as they were when it was heard.
+static uint32_t awdlPeerTableEpoch()
+{
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < awdlPeerSlotsUsable && i < ItlAWDL::kMaxPeerSlots; ++i)
+        sum += awdlPeers[i].epoch;
+    return sum;
+}
+static unsigned awdlCoexRateStep;
+static uint32_t awdlCoexRateWindowOK, awdlCoexRateWindowFailed, awdlCoexRateUps, awdlCoexRateDowns;
+// Steps 4 and 5 are VHT 80 MHz, two streams, MCS 4 and 7, only while the listener is at 80 MHz.
+static const uint8_t kAwdlCoexRateMcs[6] = {0, 4, 5, 7, 4, 7};
+// Our management frames (ADDBA answers and requests) are tagged so they never count toward the data rate.
+enum { kCoexSlotBaAnswer = 3, kCoexSlotBaAsk, kCoexSlotDelba };
+static uint8_t awdlCoexSendingMgmt, awdlCoexSendingMgmtToken;
+static bool awdlCoexBaQueueCurrent(int generation, uint32_t listener, uint32_t peer, uint8_t slot)
+{
+    const ItlAWDL::PeerSlot &awdlPeer = awdlPeers[slot < ItlAWDL::kMaxPeerSlots ? slot : 0];
+    return awdlCoexAdded && awdlPeer.added &&
+        awdlCoexGeneration == generation && awdlCoexToken == listener && awdlPeer.epoch == peer;
+}
+static uint32_t awdlCoexBaAskOK, awdlCoexBaAskFailed, awdlCoexBaAsksSkippedAway;
+static uint32_t awdlCoexMgmtOK, awdlCoexMgmtFailed;
+// awdlPeer.rxTidTeardown: TIDs whose session the phone ended with a DELBA, removed from the firmware on the next pass.
+// Stage 4 part 2: send Block Ack. A bulk stream of unicast data to one peer gets that peer's station (the
+// same one receive BA uses), a firmware aggregation queue on TID 0 with firmware rate control, and our own
+// ADDBA request. Once the phone agrees, bulk frames to it go out aggregated; short exchanges stay on the
+// listener's single-frame queue, as dedicated mode found works best.
+enum { kCoexBaTxOff, kCoexBaTxAsking, kCoexBaTxAgreed, kCoexBaTxFailed, kCoexBaTxEnabling };
+static uint32_t awdlCoexBaTxAsks, awdlCoexBaTxAskRounds, awdlCoexBaTxAgreements, awdlCoexBaTxRefusals,
+    awdlCoexBaTxFrames, awdlCoexBaTxSubmitErrors, awdlCoexBaTxNotifs, awdlCoexBaTxAcked, awdlCoexBaTxSentAir,
+    awdlCoexBaTxQueueResult, awdlCoexBaTxDelbas, awdlCoexBaTxPeerAdds;
+// Reply-delivery probes opened, slot 0 and the further slots (AWDLBaTxRules.hpp).
+static uint32_t awdlCoexBaProbes, awdlPeerBaProbes;
+// Further slots' asking, counted as slot 0's are (ITLAWDLCoexBaTx*, ITLAWDLCoexBaAsksSkippedAway).
+static uint32_t awdlPeerBaAsksSent, awdlPeerBaAsksSkippedAway, awdlPeerBaAskRounds, awdlPeerBaIdleHolds;
+// Further slots' aggregated sending, as slot 0's ITLAWDLCoexBaTxSentAir/Acked and ITLAWDLCoexBaRefill*: firmware
+// Block Ack reports, completion refills, and pump passes that left a full slot's frames parked in awdl0.
+static uint32_t awdlPeerBaTxSentAir, awdlPeerBaTxAcked, awdlPeerBaRefillKicks, awdlPeerBaRefillFrames,
+    awdlPeerTxParkedFull;
+// The Wi-Fi network's channel and width (MHz) for ITLAWDLPeerTraffic, refreshed by the coex timer (0 = not joined).
+static uint32_t awdlDiagWifiChannel, awdlDiagWifiWidth;
+static uint32_t awdlChwMHz(uint8_t chw)
+{
+    switch (chw) {
+    case IEEE80211_CHAN_WIDTH_40: return 40;
+    case IEEE80211_CHAN_WIDTH_80: return 80;
+    case IEEE80211_CHAN_WIDTH_80P80:
+    case IEEE80211_CHAN_WIDTH_160: return 160;
+    default: return 20;
+    }
+}
+// Asking stops once nothing has gone to or come from the peer for this long and no bulk send runs: after a
+// transfer the rounds went on for minutes (#24). Data to or from it starts a fresh round.
+constexpr uint64_t kAwdlCoexBaIdleAskUS = 30000000;
+static uint32_t awdlCoexBaTxIdleHolds;
+static bool awdlCoexBaSendingAgg;
+// iwlmvm enables aggregation for a TID by clearing its bit in tid_disable_tx (STA_MODIFY_TID_DISABLE_TX);
+// the peer station was added with all bits set. Done once per agreement, from the task.
+static uint32_t awdlCoexBaTxAggEnableStatus;
+// The unicast destination of our data and how many frames went to it, for picking the TX peer.
+static uint8_t awdlCoexTxDest[6];
+static uint32_t awdlCoexTxDestFrames;
+constexpr uint32_t kAwdlCoexBaTxQueuedMax = 128;
+// Block Ack action frames to our AWDL address, by action code (0 request, 1 answer, 2 teardown, 3 other)
+// and by whether they carry AWDL's BSSID (iface135: none of 165 asks got an answer we saw).
+static uint32_t awdlCoexBaActionSeen[4], awdlCoexBaActionAwdlBssid, awdlCoexBaActionOtherBssid;
+static uint32_t awdlCoexRxWhileFilterOff;
+// The listener's queue carries data too now, so a sync frame can wait behind retried data while the radio
+// is on the station's channel (iface136: one wait over 1 s halted TX for good). A stall counts only if no
+// completion at all came for a second, or the sync frame waited 5 s; it pauses sending for 0.5 s, and
+// only three stalls in a row with no completion between them halt TX.
+static uint64_t awdlCoexLastCompletionUS, awdlCoexTxPauseUntilUS;
+static uint32_t awdlCoexStuckStreak, awdlCoexTxPauses, awdlCoexWedgedRebuilds;
+static uint32_t awdlCoexBaTxResponses, awdlCoexBaTxResponseFrames, awdlCoexBaTxAggResponses, awdlCoexVhtFrames;
+static uint32_t awdlCoexBaTxPeakQueued, awdlCoexBaTxSinglesWithBacklog;
+static uint32_t awdlCoexBaTxPausedFullDeferrals;
+static bool awdlCoexBaTraceEnabled, awdlCoexBaRefillEnabled;
+static uint32_t awdlCoexBaRefillKicks, awdlCoexBaRefillFrames;
+// When a Block Ack leaves the aggregate queue empty: did awdl0 have frames waiting (the driver fed too
+// slowly) or none (macOS had nothing to send)? After a refill kick, was it still empty with frames waiting?
+static uint32_t awdlCoexBaEmptyWithReady, awdlCoexBaEmptyNoReady, awdlCoexBaRefillStillEmptyReady;
+// -itlawdlcoexbafilterhyst: the old receive-filter policy (promiscuous back on after quiet seconds) for an
+// A/B test. By default promiscuous receive stays off while the peer's firmware station exists (not only while
+// a receive BA session is open): the firmware doesn't acknowledge a station's frames with it on, and iPhone
+// sysdiagnoses showed a minute-long stall where the phone's frames went unacknowledged after it came back on.
+// A receive session is torn down after 60 s idle, but the station lives up to ten minutes, and a send we start
+// in that gap gets no replies until the phone opens a session itself: two minutes in the 2026-11-15 tests.
+static bool awdlCoexBaFilterHysteresis;
+static bool awdlCoexBaFilterBySession; // -itlawdlfilterbysession: the pre-#57 rule (off only during a receive session).
+// -itlawdlcoexawhold: outside an aggregated bulk send (which has its own station pause), awdl0 output waits
+// in macOS's queue while the active peer's fresh, calibrated schedule says it is away from our channel,
+// for at most the current away run (pauseLimitUS, 450 ms ceiling) per hold. iPhone sysdiagnoses showed an
+// idle phone on 149 for only 2 or 5 of 16 entries, so group frames (never retried) and unicast frames
+// (retried only for milliseconds) sent outside those entries are lost and delay connection setup.
+static bool awdlCoexAwHold;
+// Block Ack event log for the listener (iface151, diagnostic): why does the phone sometimes never answer our
+// ADDBA? Each entry: uptime ms, type, three small values. Published as text, newest last. Types:
+// A ask sent (token, SSN, flags: 1 filter off, 2 schedule usable, 4 RX session open, slot in bits 4-7; slot 0's
+//   away deferrals before it)
+// a ask completion (token, acked)        R answer received (token, status, accepted by the real predicate)
+// P reply-delivery probe opened (token, asks in the dialog, slot)
+// B any BA action frame to us (action, from the BA peer, AWDL BSSID, gate: 1 channel valid + 2 peer known)
+// Q phone ADDBA request (token, tid)     q our answer completion (token, acked)
+// d our DELBA completion (tid, acked)    D phone DELBA (tid, 1 if it was the sender)
+// S send-BA state change (old, new)
+// Fields: a, b and d are 16-bit, c is 8-bit. The first 64 events of the boot are also
+// kept apart, so the first negotiation survives the ring wrapping.
+struct AwdlCoexBaEvent { uint32_t ms; char type; uint16_t a, b; uint8_t c; uint16_t d, id; };
+static AwdlCoexBaEvent awdlCoexBaEvents[256], awdlCoexBaEventsFirst[64];
+static uint32_t awdlCoexBaEventCount;
+static int awdlCoexBaEventLastState = -1;
+static void awdlCoexBaEvent(char type, unsigned a, unsigned b, unsigned c, unsigned d = 0, unsigned id = 0)
+{
+    uint64_t up = 0, ns = 0;
+    clock_get_uptime(&up);
+    absolutetime_to_nanoseconds(up, &ns);
+    const AwdlCoexBaEvent e{uint32_t(ns / 1000000ULL), type, uint16_t(a), uint16_t(b), uint8_t(c), uint16_t(d),
+                            uint16_t(id)};
+    if (awdlCoexBaEventCount < nitems(awdlCoexBaEventsFirst))
+        awdlCoexBaEventsFirst[awdlCoexBaEventCount] = e;
+    awdlCoexBaEvents[awdlCoexBaEventCount++ % nitems(awdlCoexBaEvents)] = e;
+}
+// Away deferrals since the last ask actually sent.
+static uint32_t awdlCoexAskSkipsSinceLast;
+// Per-enqueue identity for listener management frames: each one gets the next id, kept with its slot, so an
+// ask, answer or DELBA pairs with its own completion even when 40 asks share a dialog token.
+static uint16_t awdlCoexMgmtEnqueueId, awdlCoexLastMgmtEnqueueId;
+// TX response attribution (iface153). The response's status is for the descriptor its header index names;
+// the SSN only says how far to reclaim. Slots reclaimed without their own status are counted, not credited.
+static uint32_t awdlCoexStatusIdxHits, awdlCoexStatusIdxMisses, awdlCoexMultiReclaims, awdlCoexReclaimUnknown,
+    awdlCoexSyncReclaimedUnknown;
+// iface149. The phone's station (with the Mac's send BA agreement) is kept between sends: removed after 60 s
+// without hearing the peer, or 10 minutes without data, not after 60 s without data. Payload frames to an
+// agreed peer take the aggregate path (with the away pause) without waiting for the bulk detector, which
+// a slowly starting QUIC stream may never reach. A pause resume is confirmed by the firmware and retried.
+static uint32_t awdlCoexPauseResumeFailures, awdlCoexBaEarlyAggFrames;
+static uint32_t awdlCoexResumeRetirements, awdlCoexBaRxIdleTeardowns, awdlCoexBaDelbasSent;
+// Receive requests declined because the firmware had no room for another session, and requests the peer cancelled
+// while its station was being added (ITLAWDLMultiPeerGuards).
+static uint32_t awdlCoexBaRxDeclined, awdlCoexBaRxCancelled;
+// Idle receive teardown (iface153): the session is removed only after the phone acknowledges our DELBA, or
+// after three failed tries or a 3 s deadline. Keyed by firmware generation, peer epoch and TID.
+static uint32_t awdlCoexDelbaForced, awdlCoexDelbaConfirmed, awdlCoexDelbaFailedTx;
+// awdlPeer.rxTidLastUS: last QoS data from the BA peer per TID; a receive session is idle only when its own TID is.
+// The send agreement's window from the phone's answer is awdlPeer.txWindow (0 until agreed); these count answers
+// not usable.
+static uint32_t awdlCoexBaTxSmallWindows, awdlCoexBaTxPolicyRefusals, awdlCoexBaNonAwdlBssidAccepted,
+    awdlCoexBaNonAwdlBssidApplied, awdlCoexDelbaRxTidRemoved;
+// A phone that answers with a window under 64 gets at most that many frames outstanding on the aggregation
+// queue. Host-side only: whether this firmware learns the answer's window is unverified.
+static uint32_t awdlCoexBaTxQueuedCap()
+{
+    return awdlPeer.txWindow && awdlPeer.txWindow < 64 ? awdlPeer.txWindow : kAwdlCoexBaTxQueuedMax;
+}
+// A further slot's peer can take aggregated frames, and how many may wait on its queue.
+static bool awdlPeerTxReady(const ItlAWDL::PeerSlot &p, const struct iwx_softc *sc)
+{
+    return p.added && p.txState == kCoexBaTxAgreed && p.txQueue >= 0 && p.txQueue < int(nitems(sc->txq));
+}
+static uint32_t awdlPeerTxCap(const ItlAWDL::PeerSlot &p)
+{
+    return p.txWindow && p.txWindow < 64 ? p.txWindow : kAwdlCoexBaTxQueuedMax;
+}
+// Whether a further slot's aggregation queue still has frames in the firmware that it is draining (a Block Ack in
+// the last second, as slot 0's draining rule): while it does, the peer's frames don't start on the single-frame
+// queue, where they would overtake the older aggregated ones. A queue that has reported nothing for a second
+// doesn't hold them (it may be stuck).
+static bool awdlPeerAggInFlight(const ItlAWDL::PeerSlot &p, const struct iwx_softc *sc, uint64_t nowUS)
+{
+    return p.txQueue >= 0 && p.txQueue < int(nitems(sc->txq)) && sc->txq[p.txQueue].queued > 0 &&
+        p.txLastNotifUS && nowUS - p.txLastNotifUS < 1000000ULL;
+}
+// iface160: one path, in order, for everything to the Block Ack peer while its aggregate queue is paused,
+// full or still holds frames. On iface157 to iface159 frames under 1,200 bytes skipped the hold and went out
+// on the listener's single-frame queue, which is never paused, so they overtook the held packets of the
+// same QUIC connection. QUIC declares a packet lost once three later ones are acknowledged ahead of it, and
+// cuts its congestion window. Dedicated mode (iface99 on) held everything. -itlawdlcoexnoorder restores the
+// size rule for an A/B.
+static bool awdlCoexOrder = true;
+static uint32_t awdlCoexOrderViaAgg, awdlCoexOrderHeld, awdlCoexOrderSingleBehindAgg, awdlCoexOrderStalled;
+// awdlPeer.txLastNotifUS: when the aggregate queue last reported a Block Ack. A full queue holds short frames
+// only while it is still draining; a queue that has reported nothing for a second falls back to the old size
+// rule, so a stuck queue can't keep short frames from the peer.
+// Single-frame transmit responses on the aggregate queue, by result. On an aggregation queue such a
+// response is a frame sent on its own or one the firmware gave up on; before iface160 the status was unread.
+static uint32_t awdlCoexBaTxRespOK, awdlCoexBaTxRespFailed, awdlCoexBaTxRespLastFailStatus;
+// -itlawdlcoexawsync0: idle sync frames are timed to the peer's AWs from its first valid sequence, taking
+// offset 0, instead of waiting for 300 data frames to calibrate it.
+static bool awdlCoexAwSyncAssume;
+// -itlawdlcoexlowlat: LOW_LATENCY_CMD (MAC config group, 3) for the listener's MAC context, the way iwlmvm
+// asks dynamic-quota firmware to favour a context. iwlmvm sends it on the DYNAMIC_QUOTA capability alone and
+// never consults the command-version table, which doesn't list it on this firmware; iface149 to iface159
+// required the table entry, so the command was never sent.
+static bool awdlCoexLowLatency;
+static uint32_t awdlCoexLowLatencyResult;
+constexpr uint8_t kIwxLowLatencyCmd = 0x3;
+struct iwx_mac_low_latency_cmd {
+    uint32_t mac_id;
+    uint8_t low_latency_rx;
+    uint8_t low_latency_tx;
+    uint16_t reserved;
+} __packed;
+static uint64_t awdlCoexHoldSinceUS, awdlCoexHoldLimitUS;
+static uint32_t awdlCoexHolds, awdlCoexHoldTicks, awdlCoexHoldForced;
+// iface161 send gate (on unless -itlawdlcoexnogate). Outside an aggregated bulk send, frames for the phone
+// leave the host only while its schedule has it on our channel, and while it is idle only in the first
+// kAwdlGateAwWindowUS of an AW. The iface160 boot showed why: the station pause covered bulk only, so
+// QUIC probes went out at any moment; probe timeouts backed off to 11 s silences, rate control sat at 20 MHz, and
+// the aggregate queue's single frames failed 1,379 of 7,137 times at the retry limit. With the gate, the
+// station pause also covers frames already in the aggregate queue, not only a bulk send.
+static bool awdlCoexGate = true;
+static uint64_t awdlCoexGateSinceUS, awdlCoexGateLimitUS;
+static uint8_t awdlCoexGateKind;
+static uint32_t awdlCoexGateHolds, awdlCoexGateAwayTicks, awdlCoexGateDozeTicks, awdlCoexGateForced;
+static uint32_t awdlCoexGateQueuedPauses;
+// Last data frame from the schedule peer: a peer that sent data in the last 100 ms is awake.
+static uint64_t awdlCoexSchedPeerRxUS;
+constexpr uint64_t kAwdlGateAwWindowUS = 4000, kAwdlGateAwakeUS = 100000;
+// A further slot's schedule is usable: taken under this listener, on our channel.
+static bool awdlPeerScheduleCurrent(const ItlAWDL::PeerSlot &p)
+{
+    return awdlCoexAdded && p.added && p.scheduleToken == awdlCoexToken && p.schedule.ourChannel == awdlCoexChannel;
+}
+static uint32_t awdlPeerGateHolds, awdlPeerGateForced, awdlPeerPauses;
+// The send gate for a further slot's peer, by slot 0's rule (awdlCoexGate): closed while its schedule says it is away
+// (at most the away run, 450 ms), or dozing outside the start of its AW; past that limit it opens rather than starve.
+static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)
+{
+    if (!awdlCoexGate || !awdlPeerScheduleCurrent(p)) {
+        p.gateSinceUS = 0;
+        p.gateKind = 0;
+        return false;
+    }
+    const bool dozing = p.schedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
+        (!p.scheduleRxUS || now - p.scheduleRxUS > kAwdlGateAwakeUS);
+    const auto gate = p.schedule.sendGate(now, dozing, kAwdlGateAwWindowUS);
+    if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
+        p.gateSinceUS = 0;
+        p.gateKind = 0;
+        return false;
+    }
+    const uint8_t kind = uint8_t(gate);
+    if (!p.gateSinceUS || kind != p.gateKind) {
+        if (!p.gateSinceUS)
+            ++awdlPeerGateHolds;
+        p.gateSinceUS = now;
+        p.gateKind = kind;
+        p.gateLimitUS = gate == ItlAWDL::PeerSchedule::SendGate::Away ? p.schedule.pauseLimitUS(now) :
+            p.schedule.awUS() + 2000;
+    }
+    if (now - p.gateSinceUS < p.gateLimitUS)
+        return true;
+    if (p.gateLimitUS) {
+        ++awdlPeerGateForced;
+        p.gateLimitUS = 0;
+    }
+    return false;
+}
+// iface161 (on unless -itlawdlcoexcalwait): the coex schedule assumes offset 0 until refuted
+// (PeerSchedule::assumeZero), so pauses and the gate work from the first sync frame after each anchor.
+static bool awdlCoexAssumeZero = true;
+static ItlAWDL::BaTrace awdlCoexBaTrace;
+static uint32_t awdlCoexBaTracePublished;
+// Sample from the coex timer so silence between Block Acks is represented too.
+// The most recent completion snapshot is valid only for the same queue owner.
+struct CoexBaRefillSample {
+    uint64_t uptimeUS;
+    uint32_t generation, listener, peer;
+    int queue;
+    uint16_t host, reclaimed, refilled;
+};
+static CoexBaRefillSample awdlCoexBaLastRefillSample;
+struct CoexBaTimelineEntry {
+    uint64_t uptimeUS, lastBaUS;
+    uint32_t generation, listener, peer, notifications, acked, refillFrames, emptyReady, emptyNoReady;
+    uint16_t hostQueued, aggregateQueued, hostAtReclaim, aggregateAfterReclaim, aggregateAfterRefill;
+    uint8_t flags, channel;
+    uint32_t refillKicks;
+};
+static_assert(sizeof(CoexBaTimelineEntry) == 64, "coex timeline entry layout");
+struct CoexBaTimeline {
+    static constexpr unsigned capacity = 4096;
+    uint32_t version = 1, count = 0;
+    CoexBaTimelineEntry entries[capacity];
+};
+static CoexBaTimeline awdlCoexBaTimeline;
+static uint64_t awdlCoexBaTimelineLastUS, awdlCoexBaTimelinePublishedUS;
+// The peer whose schedule is tracked, and how sync frames were paced.
+static ItlAWDL::PeerSchedule awdlCoexPeerSchedule;
+static uint32_t awdlCoexBaTxVht80TwoStreamNotifs, awdlCoexBaTxPeakReportedFrames, awdlCoexRxVht80TwoStream;
+static uint32_t awdlCoexBaTxLastRate;
+static uint8_t awdlCoexSchedPeer[6];
+static uint32_t awdlCoexSchedToken;
+
+// -itlawdlmcastaw: multicast on awdl0 (mDNS queries and answers) sent at the start of an AW in which
+// the schedule peer is on our channel. In AWDL every peer listens in its AWs, so that's when group frames are heard;
+// the send gate holds only frames for the schedule peer, so multicast used to leave at any moment (in a
+// stuck lookup the iPhone reacted to none of the Mac's 7 mDNS queries, only to the Bluetooth advert). Up to 8 frames
+// are held (16, each at most 1.1 s, one full sequence), then sent anyway. -itlawdlmcastrepeat sends each once more in
+// a later such AW (multicast has no retries). With -itlsvctiming each multicast frame sent is logged with its place
+// in the peer's AW. Without timing for the peer (no calibrated schedule) frames go at once, as before.
+static bool awdlMcastAw, awdlMcastRepeat;
+static mbuf_t awdlMcastHold[16];   // 16 (a 1.1 s hold can meet a burst of queries and copies)
+static uint64_t awdlMcastHoldUS[16];
+static uint8_t awdlMcastHoldRepeat[16];
+static unsigned awdlMcastHeld;
+static uint32_t awdlMcastInAw, awdlMcastLate, awdlMcastUntimed, awdlMcastRepeats, awdlMcastHoldFull, awdlMcastAsBefore;
+// up to one full 16-slot sequence (22 of ~139 frames hit a 130 ms ceiling while the peer was away).
+static constexpr uint64_t kAwdlMcastWindowUS = 8000, kAwdlMcastMaxHoldUS = 1100000;
+extern bool itlSvcTimingOn();
+static bool awdlCoexScheduleCurrent();
+// Where `t` falls in the schedule peer's AW grid: false when its timing isn't known.
+static bool awdlMcastAwPosition(uint64_t t, uint32_t *intoUS, bool *present)
+{
+    *intoUS = 0;
+    *present = false;
+    if (!awdlCoexScheduleCurrent() || !awdlCoexPeerSchedule.timingUsable(t, awdlCoexAwSyncAssume) ||
+        !awdlCoexPeerSchedule.awUS())
+        return false;
+    uint64_t into = 0;
+    const uint32_t eaw = awdlCoexPeerSchedule.eawAt(t, &into);
+    *present = awdlCoexPeerSchedule.presentForTiming(eaw);
+    *intoUS = uint32_t(into % awdlCoexPeerSchedule.awUS());
+    return true;
+}
+
+static bool awdlCoexScheduleCurrent()
+{
+    return awdlCoexAdded && awdlCoexSchedToken == awdlCoexToken &&
+        awdlCoexPeerSchedule.ourChannel == awdlCoexChannel &&
+        (!awdlPeer.added || ItlAWDL::sameAddress(awdlCoexSchedPeer, awdlPeer.addr));
+}
+
+static const ItlAWDL::PeerSchedule *awdlSlotSchedule(const ItlAWDL::PeerSlot &p)
+{
+    if (&p == &awdlPeers[0])
+        return awdlCoexScheduleCurrent() && ItlAWDL::sameAddress(awdlCoexSchedPeer, p.addr) ? &awdlCoexPeerSchedule :
+            nullptr;
+    return awdlPeerScheduleCurrent(p) ? &p.schedule : nullptr;
+}
+static uint32_t awdlCoexPeerSyncFrames, awdlCoexAwSyncFrames, awdlCoexIdleSyncFrames;
+static uint32_t awdlCoexPeerSequenceRejected;
+static bool awdlCoexScheduleCalibrated;
+// Per ring slot: 1 for a group data frame, 2 for unicast, so completions say whether the peer acknowledged us.
+static uint8_t awdlCoexSlotKind[IWX_MIN_256_BA_QUEUE_SIZE_GEN3];
+static uint32_t awdlCoexSlotBaPeerEpoch[nitems(awdlCoexSlotKind)];
+static uint8_t awdlCoexSlotToken[nitems(awdlCoexSlotKind)]; // Dialog token (ADDBA) or TID (DELBA) per slot.
+static uint8_t awdlCoexSlotPeer[nitems(awdlCoexSlotKind)];  // Which peer slot a management frame is for.
+static uint16_t awdlCoexSlotEnqueueId[nitems(awdlCoexSlotKind)];
+static uint32_t awdlCoexUcastOK, awdlCoexUcastFailed, awdlCoexGroupOK, awdlCoexGroupFailed;
+static uint32_t awdlCoexDataRxUcast, awdlCoexDataRxGroup, awdlCoexPromiscDropped;
+// Beacons and probe responses passed on to a running scan although they came in on channel 6's handle or with the
+// listener's promiscuous receive (ITLAWDLScanFramesPassed).
+static uint32_t awdlScanFramesPassed;
+static bool awdlCoexPromiscLive;      // Applied: the firmware accepted a MAC command that set it.
+static bool awdlCoexPromiscUncertain; // A MAC command failed: the firmware may hold either filter.
+static uint32_t awdlCoexPromiscAmbiguous, awdlCoexMacMaskSeen[4];
+// Every received frame by the channel the firmware reports, while the listener is added: with the station and the
+// listener on different primaries, frames reported on the listener's channel can only have come through its context,
+// so an overlapping listener (same block, or inside a 160 MHz station channel) shows whether it really receives on its
+// own primary or was merged with the station's (#26). The RX MAC mask can't tell: this firmware always reports 0.
+static uint32_t awdlListenerRxChan[200];
+static ItlAWDL::SameChannelProbe awdlCoexSameChannelProbe;
+static bool awdlCoexSameChannelProbeWanted(struct iwx_softc *sc, uint64_t now)
+{
+    if (awdlCoexFilter != 3 || !awdlCoexBaTxEnabled) return false;
+    auto *node = reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss);
+    const auto *station = node && node->in_phyctxt ? node->in_phyctxt->channel : nullptr;
+    const unsigned ownNumber = awdlCoexOwnChan ? ieee80211_chan2ieee(&sc->sc_ic, awdlCoexOwnChan) : 0;
+    const unsigned stationNumber = station ? ieee80211_chan2ieee(&sc->sc_ic, station) : 0;
+    // Any slot's probe, as the filter rule in awdlCoexBaHandle reads them.
+    for (unsigned i = 0; i < awdlPeerSlotsUsable; ++i) {
+        const ItlAWDL::PeerSlot &p = awdlPeers[i];
+        if (awdlCoexSameChannelProbe.wants(ownNumber, stationNumber, p.added && p.rxTids,
+                                           p.txState == kCoexBaTxAsking, awdlCoexBaFilterOff, p.probeUntilUS, now))
+            return true;
+    }
+    return false;
+}
+
+// The RX descriptor's MAC context mask, valid only for the frame being handed to iwx_rx_frame directly
+// (not frames released later from a reorder buffer).
+static bool awdlRxMacMaskValid;
+static uint8_t awdlRxMacMask;
+
+// With promiscuous receive (or a filter state the firmware may hold), a frame is the listener's if the firmware's
+// MAC mask names the listener and not the station, or if it came in on the listener's channel while the station is
+// on another. Such frames go no further than the AWDL hand-off. A present but zero mask names no context (iface132:
+// always 0), so it doesn't count as evidence.
+static bool awdlCoexListenerFrame(struct ieee80211com *ic, bool chanValid, unsigned chan, bool maskValid,
+                                  uint8_t mask)
+{
+    if (!awdlCoexProbe || !(awdlCoexPromiscLive || awdlCoexPromiscUncertain))
+        return false;
+    struct iwx_node *stationNode = (struct iwx_node *)ic->ic_bss;
+    const unsigned stationChannel = stationNode && stationNode->in_phyctxt && stationNode->in_phyctxt->channel ?
+        unsigned(ieee80211_chan2ieee(ic, stationNode->in_phyctxt->channel)) : 0;
+    const bool maskListenerOnly = maskValid && (mask & (1U << kAwdlCoexMacId)) && !(mask & 1U);
+    const bool channelListener = chanValid && stationChannel && chan == awdlCoexChannel &&
+        stationChannel != awdlCoexChannel;
+    return maskListenerOnly || channelListener;
+}
+// Frames the listener heard that never reach the AWDL hand-off, dropped in iwx_rx_mpdu_mq before they're counted
+// as receive errors (ITLAWDLCoexPromiscEarly): other stations' encrypted frames (AWDL frames are never encrypted
+// at the 802.11 layer) and control frames too short for an 802.11 header. A real Mac's en0 doesn't count other
+// stations' traffic as input errors.
+static uint32_t awdlCoexPromiscEarlyProtected, awdlCoexPromiscEarlyShort;
+
+// -itlrxdiag, off by default (opt-in only): which received frames fail hardware decryption (firmware not CCM,
+// decrypt/MIC failed) or are too short to hold an 802.11 header, counted by the descriptor's MAC context mask,
+// channel, modulation, frame type, From/To DS and address class. Published as ITLRxErrDiag with ItlwmRxErrors.
+// Counts only; the frames are dropped as before.
+static bool itlRxDiag;
+struct ItlRxDiag {
+    // [kind]: 0 firmware not CCM, 1 decrypt/MIC failed, 2 too short
+    uint32_t total[3];
+    uint32_t mac[3][5];     // station only, listener only, both, none, mask not reported
+    uint32_t chan[3][3];    // station's channel, listener's channel, other
+    uint32_t mod[3][8];     // CCK, OFDM, HT, VHT, HE, EHT, 6, 7
+    uint32_t type[3][4];    // management, control, data, extension
+    uint32_t ds[3][4];      // data frames: none, To DS, From DS, both
+    uint32_t a1[3][4];      // ours, group, other, unreadable
+    uint32_t a2[3][5];      // router, AWDL (BSSID 00:25:00:ff:94:73), other, unreadable, router's BSSID from another sender
+    uint32_t ctl[16];       // too short control frames by subtype
+};
+static ItlRxDiag itlRxDiagCounts;
+
+static void itlRxDiagNote(unsigned kind, struct ieee80211com *ic, const uint8_t *f, uint32_t len,
+                          bool maskValid, uint8_t mask, uint8_t chan, uint32_t rate)
+{
+    if (!itlRxDiag || kind > 2)
+        return;
+    ItlRxDiag &d = itlRxDiagCounts;
+    ++d.total[kind];
+    const bool sta = mask & 1U, lis = mask & (1U << kAwdlCoexMacId);
+    ++d.mac[kind][!maskValid ? 4 : sta && lis ? 2 : sta ? 0 : lis ? 1 : 3];
+    struct ieee80211_node *bss = ic->ic_bss;
+    const unsigned staChan = bss && bss->ni_chan ? ieee80211_chan2ieee(ic, bss->ni_chan) : 0;
+    const unsigned lisChan = awdlCoexOwnChan ? ieee80211_chan2ieee(ic, awdlCoexOwnChan) : 0;
+    ++d.chan[kind][staChan && chan == staChan ? 0 : lisChan && chan == lisChan ? 1 : 2];
+    // maskValid is the AX210 descriptor, whose rate_n_flags has the version 2 layout; before AX210 it's version 1,
+    // with one bit per kind.
+    const unsigned mod = maskValid ? (rate & IWX_RATE_MCS_MOD_TYPE_MSK) >> IWX_RATE_MCS_MOD_TYPE_POS :
+                         (rate & IWX_RATE_MCS_HE_MSK_V1)  ? 4 :
+                         (rate & IWX_RATE_MCS_VHT_MSK_V1) ? 3 :
+                         (rate & IWX_RATE_MCS_HT_MSK_V1)  ? 2 :
+                         (rate & IWX_RATE_MCS_CCK_MSK_V1) ? 0 : 1;
+    ++d.mod[kind][mod & 7];
+    if (len < 2) {
+        ++d.a1[kind][3];
+        ++d.a2[kind][3];
+        return;
+    }
+    const unsigned type = (f[0] >> 2) & 3;
+    ++d.type[kind][type];
+    if (type == 2)
+        ++d.ds[kind][f[1] & 3];
+    if (kind == 2 && type == 1)
+        ++d.ctl[(f[0] >> 4) & 0xf];
+    if (len < 10) {
+        ++d.a1[kind][3];
+        ++d.a2[kind][3];
+        return;
+    }
+    ++d.a1[kind][IEEE80211_ADDR_EQ(f + 4, ic->ic_myaddr) ? 0 : (f[4] & 1) ? 1 : 2];
+    if (len < 16) {
+        ++d.a2[kind][3];
+        return;
+    }
+    static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    if (bss && IEEE80211_ADDR_EQ(f + 10, bss->ni_macaddr))
+        ++d.a2[kind][0];
+    else if (len >= 22 && !memcmp(f + 16, awdlBssid, 6))
+        ++d.a2[kind][1];
+    else if (bss && len >= 22 && IEEE80211_ADDR_EQ(f + 16, bss->ni_bssid))
+        ++d.a2[kind][4];
+    else
+        ++d.a2[kind][2];
+}
+
+// ITLRxErrDiag text, or false when -itlrxdiag is off.
+bool itlRxDiagText(char *out, size_t size)
+{
+    if (!itlRxDiag || !out || !size)
+        return false;
+    const ItlRxDiag &d = itlRxDiagCounts;
+    static const char *const names[3] = {"not CCM", "MIC", "short"};
+    size_t n = 0;
+    for (unsigned k = 0; k < 3 && n < size; ++k) {
+        int w = snprintf(out + n, size - n,
+            "%s%s %u: mac sta %u lis %u both %u none %u ? %u; chan sta %u lis %u other %u; "
+            "mod cck %u ofdm %u ht %u vht %u he %u eht %u; type mgmt %u ctl %u data %u ext %u; "
+            "ds none %u to %u from %u wds %u; a1 ours %u group %u other %u ? %u; "
+            "a2 router %u awdl %u other %u ? %u routerbssid %u",
+            k ? " | " : "", names[k], d.total[k],
+            d.mac[k][0], d.mac[k][1], d.mac[k][2], d.mac[k][3], d.mac[k][4],
+            d.chan[k][0], d.chan[k][1], d.chan[k][2],
+            d.mod[k][0], d.mod[k][1], d.mod[k][2], d.mod[k][3], d.mod[k][4], d.mod[k][5],
+            d.type[k][0], d.type[k][1], d.type[k][2], d.type[k][3],
+            d.ds[k][0], d.ds[k][1], d.ds[k][2], d.ds[k][3],
+            d.a1[k][0], d.a1[k][1], d.a1[k][2], d.a1[k][3],
+            d.a2[k][0], d.a2[k][1], d.a2[k][2], d.a2[k][3], d.a2[k][4]);
+        if (w < 0)
+            break;
+        n += (size_t)w;
+    }
+    if (n < size) {
+        int w = snprintf(out + n, size - n, " | short ctl subtypes:");
+        if (w > 0)
+            n += (size_t)w;
+        for (unsigned i = 0; i < 16 && n < size; ++i) {
+            if (!d.ctl[i])
+                continue;
+            w = snprintf(out + n, size - n, " %u=%u", i, d.ctl[i]);
+            if (w < 0)
+                break;
+            n += (size_t)w;
+        }
+    }
+    return true;
+}
+static void awdlCoexPeerHeard(const uint8_t *addr, uint64_t nowUS)
+{
+    AwdlCoexPeer *slot = nullptr, *victim = nullptr;
+    for (auto &p : awdlCoexPeers) {
+        if (p.heardUS && !memcmp(p.addr, addr, 6)) { slot = &p; break; }
+        if (!p.heardUS) {
+            if (!victim || victim->heardUS)
+                victim = &p;
+            continue;
+        }
+        // the oldest entry whose peer has no station (or is being given one); there is always one, 16 > 12 slots.
+        if (ItlAWDL::ownedSlotFor(awdlPeers, ItlAWDL::kMaxPeerSlots, p.addr))
+            continue;
+        if (!victim || (victim->heardUS && p.heardUS < victim->heardUS))
+            victim = &p;
+    }
+    if (!slot) {
+        slot = victim ? victim : &awdlCoexPeers[0];
+        if (slot->heardUS)
+            ++awdlCoexPeerCacheReplaced;
+        slot->dataRxUS = slot->dataTxUS = 0;   // a new peer's entry: no data yet
+    }
+    memcpy(slot->addr, addr, 6);
+    slot->heardUS = nowUS;
+    slot->channel = awdlCoexChannel;
+    slot->token = awdlCoexToken;
+}
+// Unicast data from (rx) or to the peer: its entry's time, if this listener heard it (itlAWDLDataPeers).
+static void awdlCoexPeerData(const uint8_t *addr, uint64_t nowUS, bool rx)
+{
+    for (auto &p : awdlCoexPeers) {
+        if (!p.heardUS || memcmp(p.addr, addr, 6) || p.token != awdlCoexToken)
+            continue;
+        (rx ? p.dataRxUS : p.dataTxUS) = nowUS;
+        return;
+    }
+}
+static void awdlCoexNoteRejectReason(const uint8_t *addr, uint64_t nowUS)
+{
+    unsigned reason = 0;
+    for (const auto &p : awdlCoexPeers) {
+        if (!p.heardUS || memcmp(p.addr, addr, 6))
+            continue;
+        reason = nowUS > p.heardUS && nowUS - p.heardUS >= 60000000ULL ? 1 : p.channel != awdlCoexChannel ? 2 : 3;
+        break;
+    }
+    ++awdlCoexRejectReasons[reason];
+}
+static bool awdlCoexPeerKnown(const uint8_t *addr, uint64_t nowUS, bool refresh = false)
+{
+    for (auto &p : awdlCoexPeers) {
+        // Previously discovered on this channel by this listener. Valid directed
+        // traffic from the established BA peer can renew an existing entry.
+        // A time taken before a firmware wait can be older than the entry: that is a fresh entry, not a stale one.
+        if (p.heardUS && !memcmp(p.addr, addr, 6) && (nowUS <= p.heardUS || nowUS - p.heardUS < 60000000ULL) &&
+            p.channel == awdlCoexChannel && p.token == awdlCoexToken) {
+            if (refresh && nowUS > p.heardUS)
+                p.heardUS = nowUS;
+            return true;
+        }
+    }
+    return false;
+}
+// ITLAWDLChainRssi (AWDLChainRssi.hpp): received signal per antenna for AWDL frames and for the AP's, and the
+// antenna every management frame, AWDL's too, goes out on.
+static ItlAWDL::ChainRssi awdlChainAwdl, awdlChainSta;
+static uint8_t awdlMgmtAntIdx, awdlValidTxAnt;
+static uint32_t awdlMgmtAntToggles;
+
+static void awdlChainPublish(IORegistryEntry *root)
+{
+    char text[400];
+    const auto &w = awdlChainAwdl, &s = awdlChainSta;
+    snprintf(text, sizeof(text),
+             "awdl %u: A %d (%d..%d) n %u, B %d (%d..%d) n %u, A >=10 dB ahead %u, B ahead %u, only A %u, only B %u; "
+             "ap %u: A %d n %u, B %d n %u, A ahead %u, B ahead %u; mgmt tx antenna %c (valid 0x%x), toggles %u",
+             w.frames, w.meanA(), w.nA ? w.minA : 0, w.nA ? w.maxA : 0, w.nA, w.meanB(), w.nB ? w.minB : 0,
+             w.nB ? w.maxB : 0, w.nB, w.aAhead10, w.bAhead10, w.onlyA, w.onlyB,
+             s.frames, s.meanA(), s.nA, s.meanB(), s.nB, s.aAhead10, s.bAhead10,
+             awdlMgmtAntIdx == 0 ? 'A' : awdlMgmtAntIdx == 1 ? 'B' : '?', awdlValidTxAnt, awdlMgmtAntToggles);
+    root->setProperty("ITLAWDLChainRssi", text);
+}
+
+// -itlslotdiag: per entry (eN) of the bank, runs that began there (r), planned and session-covered time (p, c, ms),
+// and frames heard on the listener's channel: action (a), unicast data to our address (u), group data (g), each as
+// total/heard-with-no-session. Then the last 16 finished runs, oldest first: first entry x length, channel, bank
+// (S sparse, D dense), how early the session was asked for, firmware start and end against the plan (us, late +),
+// and the action frames / unicast to us heard during it.
+// Clamping append for IORegistry status strings: snprintf returns the length that would have been written, so
+// adding it directly to `used` can exceed `cap` and underflow `cap - used` on the next call.
+static void awdlAppendFmt(char *buf, size_t cap, size_t &used, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static void awdlAppendFmt(char *buf, size_t cap, size_t &used, const char *fmt, ...)
+{
+    if (!buf || !cap)
+        return;
+    if (used >= cap - 1) {
+        buf[cap - 1] = '\0';
+        used = cap - 1;
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    const int r = vsnprintf(buf + used, cap - used, fmt, ap);
+    va_end(ap);
+    if (r < 0)
+        return;
+    const size_t rem = cap - 1 - used;
+    used += size_t(r) < rem ? size_t(r) : rem;
+}
+
+static void awdlSlotDiagPublish()
+{
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    if (!root)
+        return;
+    const ItlAWDL::SlotDiag &d = awdlSlotDiagState;
+    for (unsigned b = 0; b < 2; ++b) {
+        char text[2048] = {};
+        uint32_t runs = 0;
+        for (unsigned e = 0; e < 16; ++e)
+            runs += d.bank[b][e].runs;
+        size_t used = 0;
+        awdlAppendFmt(text, sizeof(text), used, "%s plan entries; runs %u, unplanned sessions %u:",
+                      b ? "dense (5+ listener)" : "sparse (0-4 listener)", runs, d.runsNoPlan);
+        for (unsigned e = 0; e < 16 && used + 1 < sizeof(text); ++e) {
+            const ItlAWDL::SlotStats &x = d.bank[b][e];
+            if (!x.plannedUS && !x.coveredUS && !x.rx[0] && !x.rx[1] && !x.rx[2])
+                continue;
+            awdlAppendFmt(text, sizeof(text), used,
+                          " e%u r%u p%llu c%llu a%u/%u u%u/%u g%u/%u;", e, x.runs,
+                          (unsigned long long)(x.plannedUS / 1000), (unsigned long long)(x.coveredUS / 1000),
+                          x.rx[0], x.rxNoSession[0], x.rx[1], x.rxNoSession[1], x.rx[2], x.rxNoSession[2]);
+        }
+        root->setProperty(b ? "ITLAWDLSlotDiagDense" : "ITLAWDLSlotDiag", text);
+    }
+    char runsText[1200] = {};
+    size_t used = 0;
+    awdlAppendFmt(runsText, sizeof(runsText), used, "recorded %u:", d.runsRecorded);
+    const uint32_t total = d.ringNext < ItlAWDL::kSlotRunRing ? d.ringNext : ItlAWDL::kSlotRunRing;
+    const uint32_t show = total < 16 ? total : 16;
+    for (uint32_t k = 0; k < show && used + 1 < sizeof(runsText); ++k) {
+        const ItlAWDL::SlotRun &r = d.ring[(d.ringNext - show + k) % ItlAWDL::kSlotRunRing];
+        awdlAppendFmt(runsText, sizeof(runsText), used,
+                      " e%ux%u %u%c lead %d start %+d end %+d a%u u%u %c%c%c%c;", r.slot, r.entries,
+                      r.channel, r.bank ? 'D' : 'S', int(r.requestLeadUS), int(r.startOffUS),
+                      int(r.endOffUS), r.action, r.ucastToUs,
+                      (r.flags & ItlAWDL::kSlotFlagPromiscStart) ? 'P' : '-',
+                      (r.flags & ItlAWDL::kSlotFlagPromiscEnd) ? 'P' : '-',
+                      (r.flags & ItlAWDL::kSlotFlagStationStart) ? 'S' : '-',
+                      (r.flags & ItlAWDL::kSlotFlagStationEnd) ? 'S' : '-');
+    }
+    root->setProperty("ITLAWDLSlotRuns", runsText);
+    // Receive filter and stations: unicast to us heard with promiscuous receive live / off, the state now, and the
+    // last 16 changes (uptime ms, kind, slot): P/p promiscuous on/off, S/s station added/removed, X removed because
+    // the peer went unheard, I removed for idleness.
+    char state[700] = {};
+    used = 0;
+    awdlAppendFmt(state, sizeof(state), used, "unicast to us: promiscuous %u, filtered %u; now %s, stations %s; "
+                  "changes %u:", d.ucastPromisc, d.ucastFiltered, awdlCoexPromiscLive ? "promiscuous" :
+                  awdlCoexPromiscUncertain ? "uncertain" : "filtered", awdlPeerAnyAdded() ? "yes" : "none",
+                  d.eventNext);
+    const uint32_t evShow = d.eventNext < ItlAWDL::kSlotEventRing ? d.eventNext : ItlAWDL::kSlotEventRing;
+    for (uint32_t k = 0; k < evShow && used + 1 < sizeof(state); ++k) {
+        const ItlAWDL::SlotEvent &e = d.events[(d.eventNext - evShow + k) % ItlAWDL::kSlotEventRing];
+        awdlAppendFmt(state, sizeof(state), used, " %u %c%u;", e.ms, e.kind, e.arg);
+    }
+    root->setProperty("ITLAWDLSlotState", state);
+}
+
+static void awdlCoexPublish()
+{
+    auto *root = IORegistryEntry::getRegistryRoot();
+    awdlChainPublish(root);
+    root->setProperty("ITLAWDLCoexAdded", awdlCoexAdded);
+    {   // receive Block Ack sessions across the station and the AWDL peers (one firmware pool), and A-MSDU
+        unsigned awdlRx = 0, awdlPeersWithRx = 0;
+        for (unsigned i = 0; i < awdlPeerSlotsUsable; ++i) {
+            const unsigned n = unsigned(__builtin_popcount(awdlPeers[i].rxTids));
+            awdlRx += n;
+            awdlPeersWithRx += n ? 1 : 0;
+        }
+        char ba[160];
+        snprintf(ba, sizeof(ba), "station %u (its limit %u), awdl %u on %u peers, total %u; awdl declined for no room %u",
+                 itlStationRxBa, unsigned(IWX_MAX_RX_BA_SESSIONS), awdlRx, awdlPeersWithRx, itlStationRxBa + awdlRx,
+                 awdlCoexBaRxDeclined);
+        root->setProperty("ITLRxBaSessions", ba);
+        char am[160];
+        snprintf(am, sizeof(am), "%s; requests asked %u, not asked %u; allowed %u; awdl subframes received %u",
+                 awdlAmsduRx ? "on" : "off", awdlAmsduRxAsked, awdlAmsduRxNotAsked, awdlAmsduRxAllowed,
+                 awdlAmsduRxSubframes);
+        root->setProperty("ITLAWDLAmsduRx", am);
+        if (awdlAmsduTx) {
+            char tx[768] = {};
+            size_t n = 0;
+            awdlAppendFmt(tx, sizeof(tx), n, "on; offered %u, agreed %u, refused %u; tlc updates %u (unmatched %u); "
+                          "sent %u (subframes %u); not packed: not ready %u, no room %u, nothing next %u, split %u; "
+                          "last: len %u offload 0x%04x tb1 %u segs %u (%u, %u) queue %u; slots:",
+                          awdlAmsduTxOffers, awdlAmsduTxAgreed, awdlAmsduTxRefused,
+                          awdlAmsduTxTlcUpdates, awdlAmsduTxTlcUnmatched, awdlAmsduTxSent, awdlAmsduTxSubframes,
+                          awdlAmsduTxNotReady, awdlAmsduTxNoRoom, awdlAmsduTxNoNext, awdlAmsduTxSplit,
+                          awdlAmsduTxLastLen, awdlAmsduTxLastOffload, awdlAmsduTxLastTb1, awdlAmsduTxLastSegs,
+                          awdlAmsduTxLastSeg0, awdlAmsduTxLastSeg1, awdlAmsduTxLastQueue);
+            for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots && n + 1 < sizeof(tx); ++i) {
+                const ItlAWDL::PeerSlot &p = awdlPeers[i];
+                if (!p.added)
+                    continue;
+                awdlAppendFmt(tx, sizeof(tx), n, " %u:%s tlc %s size %u tids 0x%02x", i,
+                              p.txAmsduAgreed ? "agreed" : "no", p.amsduTlc.known ? "yes" : "none",
+                              p.amsduTlc.size, p.amsduTlc.tids);
+            }
+            root->setProperty("ITLAWDLAmsduTx", tx);
+        }
+    }
+    if (awdlAirtime) {   // where slot 0's send time went, in ms and per mille of the sampled time
+        static const char *const names[ItlAWDL::kAirtimeStates] = {"no airtime", "peer away", "no demand",
+                                                                     "policy blocked", "empty with ready", "queued"};
+        char at[704] = {};
+        size_t u = 0;
+        const ItlAWDL::AirtimeAccount *accounts[2] = {&awdlAirtimeMeter.bulk, &awdlAirtimeMeter.all};
+        for (unsigned k = 0; k < 2 && u + 1 < sizeof(at); ++k) {
+            const ItlAWDL::AirtimeAccount &a = *accounts[k];
+            awdlAppendFmt(at, sizeof(at), u, "%s%s %llu ms:", k ? "; " : "", k ? "all" : "bulk",
+                          (unsigned long long)(a.totalUS() / 1000));
+            for (unsigned i = 0; i < ItlAWDL::kAirtimeStates && u + 1 < sizeof(at); ++i)
+                awdlAppendFmt(at, sizeof(at), u, " %s %llu (%u.%u%%)%s", names[i],
+                              (unsigned long long)(a.us[i] / 1000), a.share(i) / 10, a.share(i) % 10,
+                              i + 1 < ItlAWDL::kAirtimeStates ? "," : "");
+            awdlAppendFmt(at, sizeof(at), u, "; unsampled %llu ms, samples %u, longest gap %u us",
+                          (unsigned long long)(a.unsampledUS / 1000), a.samples, a.maxGapUS);
+        }
+        awdlAppendFmt(at, sizeof(at), u, "; skipped outside the gate %u; slot %u", awdlAirtimeOutOfGate,
+                      unsigned(awdlAirtimeSlot));
+        root->setProperty("ITLAWDLAirtime", at);
+    }
+    root->setProperty("ITLAWDLCoexSameChannelProbeEnabled", awdlCoexSameChannelProbe.enabled);
+    root->setProperty("ITLAWDLCoexSameChannelProbeLive", awdlCoexSameChannelProbe.applied);
+    root->setProperty("ITLAWDLCoexSameChannelProbeOpens", awdlCoexSameChannelProbe.opens, 32);
+    root->setProperty("ITLAWDLCoexSameChannelProbeCloses", awdlCoexSameChannelProbe.closes, 32);
+    root->setProperty("ITLAWDLCoexSameChannelProbeRestoreFailures", awdlCoexSameChannelProbe.restoreFailures, 32);
+    root->setProperty("ITLAWDLCoexSameChannelProbeLastUS", awdlCoexSameChannelProbe.lastUS, 64);
+    root->setProperty("ITLAWDLCoexSameChannelProbeMaxUS", awdlCoexSameChannelProbe.maxUS, 64);
+
+    root->setProperty("ITLAWDLCoexAdds", awdlCoexAdds, 32);
+    root->setProperty("ITLAWDLCoexRemoves", awdlCoexRemoves, 32);
+    root->setProperty("ITLAWDLCoexAddsAfterRemove", awdlCoexAddsAfterRemove, 32);
+    root->setProperty("ITLAWDLCoexAddsAfterRestart", awdlCoexAddsAfterRestart, 32);
+    root->setProperty("ITLAWDLCoexFirmwareGeneration", uint32_t(awdlCoexGeneration), 32);
+    root->setProperty("ITLAWDLCoexCountryUnusableAnswers", awdlCoexCountryUnusableAnswers, 32);
+    root->setProperty("ITLAWDLCoexHintClears", awdlCoexHintClears, 32);
+    root->setProperty("ITLAWDLCoexHintsKept", awdlCoexHintsKept, 32);
+    root->setProperty("ITLAWDLCoexIrConcurrentUsed", awdlCoexIrConcurrentUsed, 32);
+    root->setProperty("ITLAWDLCoexBaSharedOff", awdlCoexNoSharedBa);
+    root->setProperty("ITLAWDLCoexBaPeerWidth", awdlPeer.width, 32);
+    if (auto *seq = OSData::withBytes(awdlCoexPeerSeq, sizeof(awdlCoexPeerSeq))) {
+        root->setProperty("ITLAWDLCoexPeerSequence", seq);
+        seq->release();
+    }
+    root->setProperty("ITLAWDLCoexPeerSequenceFrames", awdlCoexPeerSeqFrames, 32);
+    root->setProperty("ITLAWDLCoexPeerSequenceUpdates", awdlCoexPeerSeqChanges, 32);
+    root->setProperty("ITLAWDLCoexMacResult", awdlCoexMacResult, 32);
+    root->setProperty("ITLAWDLCoexBindResult", awdlCoexBindResult, 32);
+    root->setProperty("ITLAWDLCoexBindStatus", awdlCoexBindStatus, 32);
+    root->setProperty("ITLAWDLCoexChannel", awdlCoexChannel, 32);
+    root->setProperty("ITLAWDLCoexAwdlAction", awdlCoexAwdlAction, 32);
+    root->setProperty("ITLAWDLCoexAwdlData", awdlCoexAwdlData, 32);
+    root->setProperty("ITLAWDLCoexOther", awdlCoexOther, 32);
+    root->setProperty("ITLAWDLCoexFilter", awdlCoexFilter, 32);
+    if (awdlCoexTx) {
+        root->setProperty("ITLAWDLCoexStaResult", awdlCoexStaResult, 32);
+        root->setProperty("ITLAWDLCoexQueueResult", awdlCoexQueueResult, 32);
+        root->setProperty("ITLAWDLCoexQueueStage", awdlCoexQueueStage);
+        root->setProperty("ITLAWDLCoexQueueAssigned", uint32_t(awdlCoexQueueAssigned), 32);
+        root->setProperty("ITLAWDLCoexQueueWritePointer", awdlCoexQueueWritePointer, 32);
+        root->setProperty("ITLAWDLCoexSetupAttempts", awdlCoexSetupAttempts, 32);
+        root->setProperty("ITLAWDLCoexTxHalted", awdlCoexTxHalted);
+        root->setProperty("ITLAWDLCoexSetupAborts", awdlCoexSetupAborts, 32);
+        root->setProperty("ITLAWDLCoexBadCompletions", awdlCoexBadCompletions, 32);
+        root->setProperty("ITLAWDLCoexLastSlot", uint32_t(awdlCoexLastSlot), 32);
+        root->setProperty("ITLAWDLCoexLastBoundary", uint32_t(awdlCoexLastBoundary), 32);
+        root->setProperty("ITLAWDLCoexLastSsn", awdlCoexLastSsn, 32);
+        if (awdlCoexFaultSnapshot[0])
+            root->setProperty("ITLAWDLCoexFault", awdlCoexFaultSnapshot);
+        root->setProperty("ITLAWDLCoexOrphanQueue", uint32_t(awdlCoexOrphanQueue), 32);
+        root->setProperty("ITLAWDLCoexTxBuilt", awdlCoexTxBuilt, 32);
+        root->setProperty("ITLAWDLCoexTxNotReady", awdlCoexTxNotReady, 32);
+        root->setProperty("ITLAWDLCoexTxBuildRejected", awdlCoexTxBuildRejected, 32);
+        root->setProperty("ITLAWDLCoexRefusedReason", awdlCoexRefusedReason, 32);
+        root->setProperty("ITLAWDLCoexRefusedChannelFlags", awdlCoexRefusedChannelFlags, 32);
+        if (awdlCoexRefusalSnapshot[0])
+            root->setProperty("ITLAWDLCoexLastRefusal", awdlCoexRefusalSnapshot);
+        root->setProperty("ITLAWDLCoexActionOnChannel", awdlCoexActionOnChannel, 32);
+        root->setProperty("ITLAWDLCoexActionOffChannel", awdlCoexActionOffChannel, 32);
+        root->setProperty("ITLAWDLCoexLastBuildResult", awdlCoexLastBuildResult, 32);
+        root->setProperty("ITLAWDLCoexTxSubmitted", awdlCoexTxSubmitted, 32);
+        root->setProperty("ITLAWDLCoexTxSubmitErrors", awdlCoexTxSubmitErrors, 32);
+        root->setProperty("ITLAWDLCoexTxOK", awdlCoexTxOK, 32);
+        root->setProperty("ITLAWDLCoexTxFailed", awdlCoexTxFailed, 32);
+        root->setProperty("ITLAWDLCoexTxStuck", awdlCoexTxStuck, 32);
+        root->setProperty("ITLAWDLCoexTxRefusedChannel", awdlCoexTxRefusedChannel, 32);
+        root->setProperty("ITLAWDLCoexAddrChanges", awdlCoexAddrChanges, 32);
+        root->setProperty("ITLAWDLCoexAddrFailures", awdlCoexAddrFailures, 32);
+        root->setProperty("ITLAWDLCoexAddrApplied", awdlCoexAddrApplied);
+        root->setProperty("ITLAWDLCoexLateCompletions", awdlCoexLateCompletions, 32);
+        root->setProperty("ITLAWDLCoexTeardownErrors", awdlCoexTeardownErrors, 32);
+        if (awdlCoexData) {
+            root->setProperty("ITLAWDLCoexDataRx", awdlCoexDataRx, 32);
+            root->setProperty("ITLAWDLCoexDataRxHandedOff", awdlCoexDataRxDelivered, 32);
+            root->setProperty("ITLAWDLCoexDataRxMalformed", awdlCoexDataRxMalformed, 32);
+            root->setProperty("ITLAWDLCoexDataRxUnknownPeer", awdlCoexDataRxUnknownPeer, 32);
+            root->setProperty("ITLAWDLCoexDataRxOffChannel", awdlCoexDataRxOffChannel, 32);
+            root->setProperty("ITLAWDLCoexDataRxCh6Group", awdlCoexDataRxCh6Group, 32);
+            root->setProperty("ITLAWDLCoexDataRxRetry", awdlCoexDataRxRetry, 32);
+            root->setProperty("ITLAWDLCoexRxWide80", awdlCoexRxWide80, 32);
+            if (auto *mods = OSData::withBytes(awdlCoexRxModulation, sizeof(awdlCoexRxModulation))) {
+                root->setProperty("ITLAWDLCoexRxModulation", mods);
+                mods->release();
+            }
+            root->setProperty("ITLAWDLCoexBaRequests", awdlCoexBaRequests, 32);
+            root->setProperty("ITLAWDLCoexBaSessions", awdlCoexBaSessions, 32);
+            root->setProperty("ITLAWDLCoexBaAnswers", awdlCoexBaAnswers, 32);
+            root->setProperty("ITLAWDLCoexBaAnswerErrors", awdlCoexBaAnswerErrors, 32);
+            root->setProperty("ITLAWDLCoexBaOtherPeer", awdlCoexBaOtherPeer, 32);
+            root->setProperty("ITLAWDLCoexBaDelbas", awdlCoexBaDelbas, 32);
+            root->setProperty("ITLAWDLCoexBaStatus", awdlCoexBaStatus, 32);
+            root->setProperty("ITLAWDLCoexBaPeerAdded", awdlPeer.added);
+            root->setProperty("ITLAWDLCoexBaFilterOff", awdlCoexBaFilterOff);
+            root->setProperty("ITLAWDLCoexBaFilterChanges", awdlCoexBaFilterChanges, 32);
+            root->setProperty("ITLAWDLCoexBaBroken", awdlCoexBaFailedGen >= 0 && awdlCoexBaFailedGen == awdlCoexGeneration);
+            root->setProperty("ITLAWDLCoexPeerHandoffEnabled", awdlPeerHandoffEnabled());
+            if (awdlCoexMultiPeer) {
+                // Each slot's state, no addresses: station, added, receive TIDs (hex), send state (o off, a asking,
+                // e enabling, A agreed, f failed), frames held, seconds since data. Then the send counters.
+                char t[768] = {};
+                const uint64_t nowUS = awdlUptimeUS();
+                size_t u = 0;
+                awdlAppendFmt(t, sizeof(t), u, "slots %u: adds %u removes %u failures %u full %u; send "
+                              "queues %u agreements %u aggregated %u held %u dropped %u single %u "
+                              "promoted %u; pauses %u gate holds %u forced %u;", awdlPeerSlotsUsable,
+                              awdlPeerSlotAdds, awdlPeerSlotRemoves, awdlPeerSlotFailures, awdlPeerSlotFull,
+                              awdlPeerTxQueues, awdlPeerTxAgreements, awdlPeerTxAggFrames, awdlPeerTxHeld,
+                              awdlPeerTxHoldDrops, awdlPeerTxSingles, awdlPeerTxCandidates, awdlPeerPauses,
+                              awdlPeerGateHolds, awdlPeerGateForced);
+                static const char kTxStates[] = "oaAfe";   // kCoexBaTxOff, Asking, Agreed, Failed, Enabling
+                for (unsigned i = 0; i < awdlPeerSlotsUsable && u + 1 < sizeof(t); ++i) {
+                    const ItlAWDL::PeerSlot &ps = awdlPeers[i];
+                    const bool failed = i && ps.failedGen >= 0 && ps.failedGen == awdlCoexGeneration;
+                    awdlAppendFmt(t, sizeof(t), u, " %u:%u %s %02x %c%s%u %llus", i, ps.station,
+                                  failed ? "failed" : ps.added ? "up" : ps.requests.empty() ? "-" : "asking",
+                                  ps.rxTids,
+                                  ps.txState >= 0 && ps.txState < 5 ? kTxStates[ps.txState] : '?',
+                                  ps.pause.paused ? "p" : i && awdlPeerScheduleCurrent(ps) ? "s" : "",
+                                  awdlPeerHold[i].size(),
+                                  ps.added && ps.lastUS && nowUS >= ps.lastUS ?
+                                  (unsigned long long)((nowUS - ps.lastUS) / 1000000ULL) : 0ULL);
+                }
+                root->setProperty("ITLAWDLCoexPeers", t);
+                // Per added slot: bulk frames each way, the channel and width the peer's last bulk frame came in
+                // on, and the width its station was added with; the Wi-Fi network's channel and width first.
+                // airdrop_measure.sh compares two readings to find the slot a transfer used.
+                char tr[768] = {};
+                size_t v = 0;
+                if (awdlDiagWifiChannel)
+                    awdlAppendFmt(tr, sizeof(tr), v, "wifi %u/%u", awdlDiagWifiChannel, awdlDiagWifiWidth);
+                else
+                    awdlAppendFmt(tr, sizeof(tr), v, "wifi -");
+                for (unsigned i = 0; i < awdlPeerSlotsUsable && v + 1 < sizeof(tr); ++i) {
+                    const ItlAWDL::PeerSlot &ps = awdlPeers[i];
+                    if (ps.added)
+                        awdlAppendFmt(tr, sizeof(tr), v, "; slot %u: tx %u rx %u, rx on %u/%u, station %u",
+                                      i, ps.diagTxBulk, ps.diagRxBulk, unsigned(ps.diagRxChannel),
+                                      unsigned(ps.diagRxWidth), ps.width);
+                }
+                root->setProperty("ITLAWDLPeerTraffic", tr);
+            }
+            if (awdlCoexStationTestResult[0])
+                root->setProperty("ITLAWDLStationTest", awdlCoexStationTestResult);
+            root->setProperty("ITLAWDLCoexPeerHandoffPending", awdlCoexPeerHandoff.valid);
+            root->setProperty("ITLAWDLCoexPeerHandoffRetired", awdlCoexPeerHandoffRetired, 32);
+            root->setProperty("ITLAWDLCoexPeerHandoffErrors", awdlCoexPeerHandoffErrors, 32);
+            root->setProperty("ITLAWDLCoexPeerHandoffLastSlot", awdlCoexPeerHandoffLastSlot, 32);
+            {
+                char text[160];
+                const ItlAWDL::CacheStations &c = awdlCacheStations;
+                snprintf(text, sizeof(text), "%s; macOS adds %u deletes %u; stations added %u removed %u; "
+                         "cancelled %u; waiting %u expired %u", awdlCacheStationsOn ? "on" : "off", c.adds, c.deletes,
+                         c.stationAdds, c.stationRemoves, c.cancels, c.wanting(), c.wantsExpired);
+                root->setProperty("ITLAWDLCacheStations", text);
+            }
+            root->setProperty("ITLAWDLCoexRateStep", uint32_t(awdlCoexRateStep), 32);
+            root->setProperty("ITLAWDLCoexRateUps", awdlCoexRateUps, 32);
+            root->setProperty("ITLAWDLCoexRateDowns", awdlCoexRateDowns, 32);
+            root->setProperty("ITLAWDLCoexMgmtOK", awdlCoexMgmtOK, 32);
+            root->setProperty("ITLAWDLCoexMgmtFailed", awdlCoexMgmtFailed, 32);
+            root->setProperty("ITLAWDLCoexBaTxState", uint32_t(awdlPeer.txState), 32);
+            {
+                // The number alone was misread in a report (1 is still asking, not agreed).
+                static const char *const kBaTxStateNames[] = {"off", "asking", "agreed", "failed", "enabling"};
+                root->setProperty("ITLAWDLCoexBaTxStateName",
+                                  awdlPeer.txState >= 0 && awdlPeer.txState < int(nitems(kBaTxStateNames))
+                                      ? kBaTxStateNames[awdlPeer.txState] : "unknown");
+            }
+            root->setProperty("ITLAWDLCoexBaTxQueueResult", awdlCoexBaTxQueueResult, 32);
+            root->setProperty("ITLAWDLCoexBaTxPeerAdds", awdlCoexBaTxPeerAdds, 32);
+            {
+                char probes[64];
+                snprintf(probes, sizeof(probes), "slot 0 %u, further slots %u", awdlCoexBaProbes, awdlPeerBaProbes);
+                root->setProperty("ITLAWDLCoexBaProbes", probes);
+                // The further slots' asking, by the same rules as slot 0's ITLAWDLCoexBaTx* keys.
+                char asks[128];
+                snprintf(asks, sizeof(asks), "asks sent %u, skipped away %u, rounds %u, idle holds %u",
+                         awdlPeerBaAsksSent, awdlPeerBaAsksSkippedAway, awdlPeerBaAskRounds, awdlPeerBaIdleHolds);
+                root->setProperty("ITLAWDLPeerBaAsks", asks);
+                char sending[160];
+                snprintf(sending, sizeof(sending),
+                         "sent air %u, acked %u; refill kicks %u, frames %u; parked while hold full %u",
+                         awdlPeerBaTxSentAir, awdlPeerBaTxAcked, awdlPeerBaRefillKicks, awdlPeerBaRefillFrames,
+                         awdlPeerTxParkedFull);
+                root->setProperty("ITLAWDLPeerBaTx", sending);
+                if (awdlSimSlotSkip)   // test only: say so wherever these keys are read
+                    root->setProperty("ITLAWDLSimSlotSkip", awdlFirstPeerSlot(), 32);
+            }
+            root->setProperty("ITLAWDLCoexBaTxAsks", awdlCoexBaTxAsks, 32);
+            root->setProperty("ITLAWDLCoexBaAskOK", awdlCoexBaAskOK, 32);
+            root->setProperty("ITLAWDLCoexBaAskFailed", awdlCoexBaAskFailed, 32);
+            root->setProperty("ITLAWDLCoexBaAsksSkippedAway", awdlCoexBaAsksSkippedAway, 32);
+            root->setProperty("ITLAWDLCoexBaPeerAccepted", awdlPeer.accepted);
+            root->setProperty("ITLAWDLCoexBaTxAskRounds", awdlCoexBaTxAskRounds, 32);
+            root->setProperty("ITLAWDLCoexBaTxIdleHolds", awdlCoexBaTxIdleHolds, 32);
+            root->setProperty("ITLAWDLCoexBaTxAgreements", awdlCoexBaTxAgreements, 32);
+            root->setProperty("ITLAWDLCoexBaTxRefusals", awdlCoexBaTxRefusals, 32);
+            root->setProperty("ITLAWDLCoexBaTxDelbas", awdlCoexBaTxDelbas, 32);
+            root->setProperty("ITLAWDLCoexBaTxFrames", awdlCoexBaTxFrames, 32);
+            root->setProperty("ITLAWDLCoexBaTxSubmitErrors", awdlCoexBaTxSubmitErrors, 32);
+            root->setProperty("ITLAWDLCoexBaTxNotifs", awdlCoexBaTxNotifs, 32);
+            root->setProperty("ITLAWDLCoexBaTxSentAir", awdlCoexBaTxSentAir, 32);
+            root->setProperty("ITLAWDLCoexBaTxAcked", awdlCoexBaTxAcked, 32);
+            root->setProperty("ITLAWDLCoexBaTxBulk", awdlPeer.txBulk.bulk);
+            root->setProperty("ITLAWDLCoexAdvertise80Frames", awdlCoexAdvertise80Frames, 32);
+            if (auto *seen = OSData::withBytes(awdlCoexBaActionSeen, sizeof(awdlCoexBaActionSeen))) {
+                root->setProperty("ITLAWDLCoexBaActionSeen", seen);
+                seen->release();
+            }
+            root->setProperty("ITLAWDLCoexBaActionAwdlBssid", awdlCoexBaActionAwdlBssid, 32);
+            root->setProperty("ITLAWDLCoexBaActionOtherBssid", awdlCoexBaActionOtherBssid, 32);
+            root->setProperty("ITLAWDLCoexRxWhileFilterOff", awdlCoexRxWhileFilterOff, 32);
+            root->setProperty("ITLAWDLCoexTxPauses", awdlCoexTxPauses, 32);
+            root->setProperty("ITLAWDLCoexWedgedRebuilds", awdlCoexWedgedRebuilds, 32);
+            root->setProperty("ITLAWDLCoexBaTxEnabled", awdlCoexBaTxEnabled);
+            root->setProperty("ITLAWDLCoexPeerPauseEnabled", awdlCoexBaPeerPauseEnabled);
+            root->setProperty("ITLAWDLCoexPeerPaused", awdlPeer.pause.paused);
+            root->setProperty("ITLAWDLCoexPeerPauses", awdlPeer.pause.pauses, 32);
+            root->setProperty("ITLAWDLCoexPeerForcedResumes", awdlPeer.pause.forcedResumes, 32);
+            root->setProperty("ITLAWDLCoexPeerPauseErrors", awdlPeer.pause.commandErrors, 32);
+            root->setProperty("ITLAWDLCoexBaTxLastRate", awdlCoexBaTxLastRate, 32);
+            root->setProperty("ITLAWDLCoexBaTxVht80TwoStreamNotifs", awdlCoexBaTxVht80TwoStreamNotifs, 32);
+            root->setProperty("ITLAWDLCoexBaTxPeakReportedFrames", awdlCoexBaTxPeakReportedFrames, 32);
+            root->setProperty("ITLAWDLCoexRxVht80TwoStream", awdlCoexRxVht80TwoStream, 32);
+            root->setProperty("ITLAWDLCoexBaTxResponses", awdlCoexBaTxResponses, 32);
+            root->setProperty("ITLAWDLCoexBaTxResponseFrames", awdlCoexBaTxResponseFrames, 32);
+            root->setProperty("ITLAWDLCoexBaTxAggResponses", awdlCoexBaTxAggResponses, 32);
+            root->setProperty("ITLAWDLCoexBaTxPeakQueued", awdlCoexBaTxPeakQueued, 32);
+            root->setProperty("ITLAWDLCoexBaTxPausedFullDeferrals", awdlCoexBaTxPausedFullDeferrals, 32);
+            root->setProperty("ITLAWDLCoexBaRefillEnabled", awdlCoexBaRefillEnabled);
+            root->setProperty("ITLAWDLCoexBaRefillKicks", awdlCoexBaRefillKicks, 32);
+            root->setProperty("ITLAWDLCoexBaEmptyWithReady", awdlCoexBaEmptyWithReady, 32);
+            root->setProperty("ITLAWDLCoexBaEmptyNoReady", awdlCoexBaEmptyNoReady, 32);
+            root->setProperty("ITLAWDLCoexBaRefillStillEmptyReady", awdlCoexBaRefillStillEmptyReady, 32);
+            root->setProperty("ITLAWDLCoexBaFilterHysteresis", awdlCoexBaFilterHysteresis);
+            root->setProperty("ITLAWDLCoexAwHold", awdlCoexAwHold);
+            root->setProperty("ITLAWDLCoexOrder", awdlCoexOrder);
+            root->setProperty("ITLAWDLCoexOrderHeld", awdlCoexOrderHeld, 32);
+            root->setProperty("ITLAWDLCoexOrderViaAgg", awdlCoexOrderViaAgg, 32);
+            root->setProperty("ITLAWDLCoexOrderSingleBehindAgg", awdlCoexOrderSingleBehindAgg, 32);
+            root->setProperty("ITLAWDLCoexOrderStalled", awdlCoexOrderStalled, 32);
+            root->setProperty("ITLAWDLCoexBaTxRespOK", awdlCoexBaTxRespOK, 32);
+            root->setProperty("ITLAWDLCoexBaTxRespFailed", awdlCoexBaTxRespFailed, 32);
+            root->setProperty("ITLAWDLCoexBaTxRespLastFailStatus", awdlCoexBaTxRespLastFailStatus, 32);
+            root->setProperty("ITLAWDLCoexAwSyncAssume", awdlCoexAwSyncAssume);
+            root->setProperty("ITLAWDLCoexBaEarlyAggFrames", awdlCoexBaEarlyAggFrames, 32);
+            root->setProperty("ITLAWDLCoexPauseResumeFailures", awdlCoexPauseResumeFailures, 32);
+            root->setProperty("ITLAWDLCoexResumeRetirements", awdlCoexResumeRetirements, 32);
+            root->setProperty("ITLAWDLCoexBaRxIdleTeardowns", awdlCoexBaRxIdleTeardowns, 32);
+            root->setProperty("ITLAWDLCoexBaDelbasSent", awdlCoexBaDelbasSent, 32);
+            {
+                // One row per event: "index ms type a b c d id". The first 64 of the boot and the newest 128; the
+                // reader removes the overlap by index and shows any gap. A row is at most 52 bytes.
+                static char text[128 * 56], first[64 * 56];
+                const uint32_t total = awdlCoexBaEventCount;
+                auto dump = [](char *out, size_t cap, uint32_t from, uint32_t to, const AwdlCoexBaEvent *ring,
+                               uint32_t ringSize) {
+                    if (!cap)
+                        return;
+                    out[0] = '\0';
+                    size_t used = 0;
+                    for (uint32_t i = from; i < to && used + 56 <= cap; ++i) {
+                        const auto &e = ring[i % ringSize];
+                        awdlAppendFmt(out, cap, used, "%u %u %c %u %u %u %u %u\n", i, e.ms, e.type, e.a,
+                                      e.b, e.c, e.d, e.id);
+                    }
+                    out[used < cap ? used : cap - 1] = 0;
+                };
+                dump(text, sizeof(text), total > 128 ? total - 128 : 0, total, awdlCoexBaEvents,
+                     nitems(awdlCoexBaEvents));
+                dump(first, sizeof(first), 0, total < 64 ? total : 64, awdlCoexBaEventsFirst, 64);
+                root->setProperty("ITLAWDLCoexBaEvents", text);
+                root->setProperty("ITLAWDLCoexBaEventsFirst", first);
+                root->setProperty("ITLAWDLCoexBaEventFormat", 154, 32);
+                root->setProperty("ITLAWDLCoexDelbaForced", awdlCoexDelbaForced, 32);
+                root->setProperty("ITLAWDLCoexDelbaConfirmed", awdlCoexDelbaConfirmed, 32);
+                root->setProperty("ITLAWDLCoexDelbaFailedTx", awdlCoexDelbaFailedTx, 32);
+                root->setProperty("ITLAWDLCoexStatusIdxHits", awdlCoexStatusIdxHits, 32);
+                root->setProperty("ITLAWDLCoexStatusIdxMisses", awdlCoexStatusIdxMisses, 32);
+                root->setProperty("ITLAWDLCoexMultiReclaims", awdlCoexMultiReclaims, 32);
+                root->setProperty("ITLAWDLCoexReclaimUnknown", awdlCoexReclaimUnknown, 32);
+                root->setProperty("ITLAWDLCoexSyncReclaimedUnknown", awdlCoexSyncReclaimedUnknown, 32);
+                root->setProperty("ITLAWDLCoexBaTxWindow", awdlPeer.txWindow, 32);
+                root->setProperty("ITLAWDLCoexBaTxSmallWindows", awdlCoexBaTxSmallWindows, 32);
+                root->setProperty("ITLAWDLCoexBaTxPolicyRefusals", awdlCoexBaTxPolicyRefusals, 32);
+                root->setProperty("ITLAWDLCoexBaNonAwdlBssidAccepted", awdlCoexBaNonAwdlBssidAccepted, 32);
+                root->setProperty("ITLAWDLCoexBaNonAwdlBssidApplied", awdlCoexBaNonAwdlBssidApplied, 32);
+                root->setProperty("ITLAWDLCoexDelbaRxTidRemoved", awdlCoexDelbaRxTidRemoved, 32);
+                root->setProperty("ITLAWDLCoexBaEventCount", awdlCoexBaEventCount, 32);
+            }
+            root->setProperty("ITLAWDLCoexLowLatency", awdlCoexLowLatency);
+            root->setProperty("ITLAWDLCoexLowLatencyResult", awdlCoexLowLatencyResult, 32);
+            root->setProperty("ITLAWDLCoexHolds", awdlCoexHolds, 32);
+            root->setProperty("ITLAWDLCoexHoldTicks", awdlCoexHoldTicks, 32);
+            root->setProperty("ITLAWDLCoexHoldForced", awdlCoexHoldForced, 32);
+            root->setProperty("ITLAWDLCoexGate", awdlCoexGate);
+            root->setProperty("ITLAWDLCoexGateHolds", awdlCoexGateHolds, 32);
+            root->setProperty("ITLAWDLCoexGateAwayTicks", awdlCoexGateAwayTicks, 32);
+            root->setProperty("ITLAWDLCoexGateDozeTicks", awdlCoexGateDozeTicks, 32);
+            root->setProperty("ITLAWDLCoexGateForced", awdlCoexGateForced, 32);
+            root->setProperty("ITLAWDLCoexGateQueuedPauses", awdlCoexGateQueuedPauses, 32);
+            root->setProperty("ITLAWDLCoexAssumeZero", awdlCoexAssumeZero);
+            root->setProperty("ITLAWDLCoexScheduleKnown", awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.known() &&
+                              awdlCoexPeerSchedule.fresh(awdlUptimeUS()));
+            root->setProperty("ITLAWDLCoexScheduleRefutations", awdlCoexPeerSchedule.refutations, 32);
+            root->setProperty("ITLAWDLCoexPeerPresentEntries", awdlCoexPeerSchedule.presentEntries(), 32);
+            root->setProperty("ITLAWDLCoexBaRefillFrames", awdlCoexBaRefillFrames, 32);
+            if (awdlCoexBaTraceEnabled && awdlCoexBaTrace.count != awdlCoexBaTracePublished &&
+                (awdlCoexBaTrace.full() || awdlCoexBaTrace.count >= awdlCoexBaTracePublished + 256)) {
+                if (auto *trace = OSData::withBytes(&awdlCoexBaTrace, sizeof(awdlCoexBaTrace))) {
+                    root->setProperty("ITLAWDLBaTrace", trace);
+                    awdlCoexBaTracePublished = awdlCoexBaTrace.count;
+                    trace->release();
+                }
+            }
+            root->setProperty("ITLAWDLCoexBaTxSinglesWithBacklog", awdlCoexBaTxSinglesWithBacklog, 32);
+            root->setProperty("ITLAWDLCoexVhtFrames", awdlCoexVhtFrames, 32);
+            root->setProperty("ITLAWDLCoexBaTxAggEnableStatus", awdlCoexBaTxAggEnableStatus, 32);
+            root->setProperty("ITLAWDLCoexPeerSyncFrames", awdlCoexPeerSyncFrames, 32);
+            root->setProperty("ITLAWDLCoexAwSyncFrames", awdlCoexAwSyncFrames, 32);
+            root->setProperty("ITLAWDLCoexIdleSyncFrames", awdlCoexIdleSyncFrames, 32);
+            root->setProperty("ITLAWDLCoexScheduleCalibrated", awdlCoexScheduleCalibrated);
+            root->setProperty("ITLAWDLCoexPeerSequenceRejected", awdlCoexPeerSequenceRejected, 32);
+            root->setProperty("ITLAWDLCoexPeerSequenceChanges", awdlCoexPeerSchedule.sequenceChanges, 32);
+            root->setProperty("ITLAWDLCoexPeerDecalibrations", awdlCoexPeerSchedule.decalibrations, 32);
+            root->setProperty("ITLAWDLCoexSvcMergedFrames", awdlServiceMergedFrames, 32);
+            root->setProperty("ITLAWDLCoexSvcMergedRecords", awdlServiceMergedRecords, 32);
+            root->setProperty("ITLAWDLCoexSvcMergeRefused", awdlServiceMergeRefused, 32);
+            root->setProperty("ITLAWDLCoexIntCoalescing", uint32_t(awdlIntCoalescing), 32);
+            if (auto *reasons = OSData::withBytes(awdlCoexRejectReasons, sizeof(awdlCoexRejectReasons))) {
+                root->setProperty("ITLAWDLCoexRejectReasons", reasons);
+                reasons->release();
+            }
+            root->setProperty("ITLAWDLCoexDataRxUcast", awdlCoexDataRxUcast, 32);
+            root->setProperty("ITLAWDLCoexDataRxGroup", awdlCoexDataRxGroup, 32);
+            root->setProperty("ITLAWDLCoexUcastOK", awdlCoexUcastOK, 32);
+            root->setProperty("ITLAWDLCoexUcastFailed", awdlCoexUcastFailed, 32);
+            root->setProperty("ITLAWDLCoexGroupOK", awdlCoexGroupOK, 32);
+            {
+                char mc[160];
+                snprintf(mc, sizeof(mc), "%s; in AW %u, late %u, untimed %u, repeats %u, hold full %u, as before %u; "
+                         "held now %u", !awdlMcastAw ? "off" : awdlMcastRepeat ? "on, repeat" : "on", awdlMcastInAw,
+                         awdlMcastLate, awdlMcastUntimed, awdlMcastRepeats, awdlMcastHoldFull, awdlMcastAsBefore,
+                         awdlMcastHeld);
+                root->setProperty("ITLAWDLMcastAw", mc);
+            }
+            root->setProperty("ITLAWDLCoexGroupFailed", awdlCoexGroupFailed, 32);
+            root->setProperty("ITLAWDLCoexPromiscLive", awdlCoexPromiscLive);
+            root->setProperty("ITLAWDLCoexPromiscDropped", awdlCoexPromiscDropped, 32);
+            {
+                char early[96];
+                snprintf(early, sizeof(early), "encrypted %u, too short %u", awdlCoexPromiscEarlyProtected,
+                         awdlCoexPromiscEarlyShort);
+                root->setProperty("ITLAWDLCoexPromiscEarly", early);
+            }
+            root->setProperty("ITLAWDLScanFramesPassed", awdlScanFramesPassed, 32);
+            root->setProperty("ITLAWDLCoexPromiscUncertain", awdlCoexPromiscUncertain);
+            root->setProperty("ITLAWDLCoexPromiscAmbiguous", awdlCoexPromiscAmbiguous, 32);
+            if (auto *masks = OSData::withBytes(awdlCoexMacMaskSeen, sizeof(awdlCoexMacMaskSeen))) {
+                root->setProperty("ITLAWDLCoexMacMaskSeen", masks);
+                masks->release();
+            }
+            root->setProperty("ITLAWDLCoexDataTx", awdlCoexDataTx, 32);
+            root->setProperty("ITLAWDLCoexDataTxErrors", awdlCoexDataTxErrors, 32);
+            root->setProperty("ITLAWDLCoexDataOK", awdlCoexDataOK, 32);
+            root->setProperty("ITLAWDLCoexDataFailed", awdlCoexDataFailed, 32);
+            root->setProperty("ITLAWDLCoexDataPumps", awdlCoexDataPumps, 32);
+        }
+        root->setProperty("ITLAWDLCoexBroken", awdlCoexBrokenGeneration >= 0 && awdlCoexBrokenGeneration == awdlCoexGeneration);
+    }
+    if (awdlCoexRx) {
+        root->setProperty("ITLAWDLCoexForwarded", awdlCoexForwarded, 32);
+        root->setProperty("ITLAWDLCoexZeroPadTrimmed", awdlCoexZeroPadTrimmed, 32);
+        root->setProperty("ITLAWDLCoexMultiState", awdlCoexMultiState);
+        root->setProperty("ITLAWDLCoexPhyResult", awdlCoexPhyResult, 32);
+        root->setProperty("ITLAWDLCoexMultiBindResult", awdlCoexMultiBindResult, 32);
+        root->setProperty("ITLAWDLCoexOwnWidth", uint32_t(awdlCoexOwnWidth), 32);
+        root->setProperty("ITLAWDLCoexMoves", awdlCoexMoves, 32);
+        root->setProperty("ITLAWDLCoexMoveFailures", awdlCoexMoveFailures, 32);
+        root->setProperty("ITLAWDLCoexMovesSettleDropped", awdlCoexMovesSettleDropped, 32);
+        {
+            // PR #88: why the listener has the width it has, and what a move to the current choice waits for.
+            const AwdlCoexWidthNote &n = awdlCoexWidthNote;
+            const uint64_t nowUS = awdlUptimeUS();
+            char wb[320];
+            snprintf(wb, sizeof(wb),
+                     "listener %u/%u, choice %u/%u; overlap %u, scheduler ready %s, same-block 80 %s, "
+                     "block usable 0x%x, VHT80 %s, 80 failed %s; waiting: %s for %llu ms; widenings %u (last %llu ms)",
+                     unsigned(awdlCoexChannel), unsigned(awdlCoexOwnWidth), unsigned(n.want), unsigned(n.wantWidth),
+                     unsigned(n.overlap), n.schedReady ? "yes" : "no", n.sched80 ? "yes" : "no",
+                     unsigned(n.blockUsable), n.vht80 ? "yes" : "no", n.failed80 ? "yes" : "no", n.wait,
+                     (unsigned long long)(n.waitSinceUS && nowUS > n.waitSinceUS ? (nowUS - n.waitSinceUS) / 1000 : 0),
+                     awdlCoexWidenings, (unsigned long long)(awdlCoexLastWidenUS / 1000));
+            root->setProperty("ITLAWDLCoexWidth", wb);
+        }
+        root->setProperty("ITLAWDLCoexSearch6", awdlCoexSearch6Active);
+        root->setProperty("ITLAWDLCoexSearch6Dwells", awdlCoexSearch6Dwells, 32);
+        root->setProperty("ITLAWDLCoexCountryNotices", awdlCoexCountryNotices, 32);
+        root->setProperty("ITLAWDLCoexCountryAnswers", awdlCoexCountryAnswers, 32);
+        root->setProperty("ITLAWDLCoexCountryLastStatus", awdlCoexCountryLastStatus, 32);
+        root->setProperty("ITLAWDLCoexCountryLearned", awdlCoexCountryLearned);
+        root->setProperty("ITLAWDLCoexCountryPolls", awdlCoexCountryPolls, 32);
+        root->setProperty("ITLAWDLCoexCountryPollFinds", awdlCoexCountryPollFinds, 32);
+        root->setProperty("ITLAWDLCoexCountryPollLast", awdlCoexCountryPollLast, 32);
+        root->setProperty("ITLAWDLCoexBeaconHints", awdlCoexBeaconHints, 32);
+        root->setProperty("ITLAWDLCoexOverlap", awdlCoexOverlapState, 8);
+        root->setProperty("ITLAWDLCoexPeer5GHz", awdlCoexPeer5G, 32);
+        root->setProperty("ITLAWDLCoexStation44", awdlCoexStation44);
+        root->setProperty("ITLAWDLCoexPeer5GHzFrames", awdlCoexPeer5GFrames, 32);
+        root->setProperty("ITLAWDLCoexPeer5GHzChanges", awdlCoexPeer5GChanges, 32);
+        {
+            const uint64_t nowUS = awdlUptimeUS();
+            const ItlAWDL::PeerChannelMix::Counts c = awdlPeerChanMix.counts(nowUS, kAwdlPeerChanLifeUS);
+            const uint64_t ago = awdlPeerChanMix.lastMixedUS ? (nowUS - awdlPeerChanMix.lastMixedUS) / 1000000ULL : 0;
+            char text[160];
+            if (awdlPeerChanMix.mixedSeen)
+                snprintf(text, sizeof(text), "nearby now: 149 %u, 44 %u, neither %u; both 44 and 149 seen %u times, "
+                         "last %llu s ago; frames %u", c.on149, c.on44, c.other, awdlPeerChanMix.mixedSeen,
+                         (unsigned long long)ago, awdlPeerChanFrames);
+            else
+                snprintf(text, sizeof(text), "nearby now: 149 %u, 44 %u, neither %u; both 44 and 149 never seen; "
+                         "frames %u", c.on149, c.on44, c.other, awdlPeerChanFrames);
+            root->setProperty("ITLAWDLPeerChannels", text);
+        }
+        {
+            // The multi-peer guards from the alpha.2 review: how often each one acted.
+            char guards[300];
+            snprintf(guards, sizeof(guards), "rx: dup records replaced %u, stale BA releases %u, BA declined (no room) %u, "
+                     "cancelled while adding %u, peer cache replaced %u; tx: aggregate retries %u, order waits %u, "
+                     "agreement retries %u", awdlRxDup.replaced, awdlRxBaReleaseStale, awdlCoexBaRxDeclined,
+                     awdlCoexBaRxCancelled, awdlCoexPeerCacheReplaced, awdlPeerTxAggRetries, awdlPeerTxOrderWaits,
+                     awdlPeerTxRetries);
+            root->setProperty("ITLAWDLMultiPeerGuards", guards);
+        }
+        root->setProperty("ITLAWDLCoexCountryFailures", awdlCoexCountryFailures, 32);
+        root->setProperty("ITLAWDLCoexMoveDrainTimeouts", awdlCoexMoveDrainTimeouts, 32);
+        root->setProperty("ITLAWDLCoexDrainRebuilds", awdlCoexDrainRebuilds, 32);
+        root->setProperty("ITLAWDLCoexMovePending", awdlCoexMovePending);
+        root->setProperty("ITLAWDLCoexForwardRefused", awdlCoexForwardRefused, 32);
+        root->setProperty("ITLAWDLCoexForwardMalformed", awdlCoexForwardMalformed, 32);
+    }
+    root->setProperty("ITLAWDLCoexReclaimRefused", awdlReclaimRefused, 32);
+}
+// The firmware recognises acknowledgements only to the address in its MAC context. If setting our AWDL
+// address there fails, or macOS changes the address, every unicast frame looks unacknowledged: on
+// iface104's second boot the one attempt failed and 7 of 166 frames went through. So it is retried,
+// and applied again when the address changes, at most once a second.
+static uint64_t awdlMacLastTryUS;
+static uint32_t awdlMacApplies, awdlMacApplyFailures, awdlMacAddressChanges;
+static uint8_t awdlOwnAddress[6];
+static bool awdlPeerEverHeard;
+static uint64_t awdlPeerLastHeardUS;
+static ItlAWDL::ObservedCounts awdlSeen;
+// -itlmccprobe: record what the firmware says about its regulatory domain. Read-only.
+// Host-supplied country override (itlwm_cc=<CC> boot-arg or setCOUNTRY_CODE mailbox).
+static uint32_t mccHostCountry;
+static uint16_t mccUserCountry, mccHostApplied;
+static int mccHostAppliedGen = -1;
+static void itlMccScheduleApply();
+void itlMccNoteMacOSCountry(const char *country)
+{
+    if (!country)
+        return;
+    unsigned a = uint8_t(country[0]), b = uint8_t(country[1]);
+    if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
+    if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
+    if (a < 'A' || a > 'Z' || b < 'A' || b > 'Z' ||
+        (a == 'Z' && b == 'Z') || (a == 'X' && b == 'X')) {
+        __atomic_store_n(&mccHostCountry, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&mccHostCountry, (a << 8) | b, __ATOMIC_RELEASE);
+    itlMccScheduleApply();
+}
+static bool mccProbe;
+static CTimeout *mccProbeTimer;
+static bool mccProbeNoticePending;
+// AWDL on channel 149: the firmware's own country notice, answered at startup.
+static bool awdlCountryDiscovery, awdlCountryScanDone, awdlCountryNoticeSeen, awdlCountryAnswerPending;
+static uint16_t awdlCountryNotice, awdlCountryLastAnswered;
+static uint8_t awdlCountryNoticeSource;
+static uint32_t awdlCountryScans, awdlCountryNotices, awdlCountryAnswers, awdlCountryLastStatus, awdlCountryAnswerSeconds;
+static ItlAWDL::BeaconCountry awdlBeaconCountries[32];
+static unsigned awdlBeaconCountryCount;
+static uint32_t awdlBeaconCountryOverflow;
+// -itlawdlpeercctest: read a peer's stated country, ask the firmware once, record the reply.
+static bool awdlPeerCountryTest, awdlPeerCountryAsked;
+static ItlAWDL::PeerCountryState awdlPeerCountry;
+static uint32_t awdlPeerCountryFrames, awdlPeerCountryAskSeconds, awdlPeerCountryReads;
+// How the phone divides its time, and how the Mac's sends spend theirs.
+struct AWDLSlotChange { uint32_t uptimeMs; ItlAWDL::PeerSlots slots; uint16_t reserved; };
+static AWDLSlotChange awdlSlotChanges[128];
+static unsigned awdlSlotChangeCount;
+static ItlAWDL::PeerSlots awdlLastSlots;
+static bool awdlHaveSlots;
+static uint32_t awdlSlots6Frames[17];
+static uint32_t awdlFlightOK[10], awdlFlightFail[10];
+static ItlAWDL::TxServiceStats awdlTxService;
+static uint32_t awdlTxWindowFullExits, awdlTxStackEmptyExits;
+static uint32_t awdlRxFromPeer;  // Every frame whose transmitter is the last peer heard.
+static bool awdlRadioProbe;
+static uint32_t awdlRadioRequests, awdlRadioRequestErrors, awdlRadioUnexpectedLengths;
+static uint32_t awdlRadioReports, awdlRadioTemperature;
+static uint32_t awdlRadioLastCommandLength, awdlRadioLastNotificationLength;
+static uint64_t awdlRadioReportUS, awdlRadioRxTime, awdlRadioTxTime, awdlRadioOnTime;
+static uint32_t awdlRadioBeacons[256], awdlRadioOtherData[256];
+
+template <typename Statistics>
+static void awdlNoteRadioStatistics(const Statistics &stats)
+{
+    ++awdlRadioReports;
+    awdlRadioTemperature = le32toh(stats.radio_temperature);
+    awdlRadioRxTime = le64toh(stats.rx_time);
+    awdlRadioTxTime = le64toh(stats.tx_time);
+    awdlRadioOnTime = le64toh(stats.on_time_rf);
+}
+
+static uint32_t awdlRxAllFrames; // Every frame received, never reset.
+static ItlAWDL::TxTrace awdlTxTrace;
+static uint32_t awdlTxTracePublished;
+static ItlAWDL::BaTrace awdlBaTrace;
+static uint32_t awdlBaTracePublished;
+// The peer's schedule is always tracked (it only counts); -itlawdlpeerpause acts on it.
+static ItlAWDL::PeerSchedule awdlPeerSchedule;
+static ItlAWDL::PeerPauseState awdlPeerPauseState;
+static ItlAWDL::PeerBulkState awdlPeerBulk;
+static bool awdlPeerPause;
+// -itlawdlawsync: also send a sync or service frame at the start of the peer's AWs in its entries on our
+// channel, where an idle peer is awake, so it finds us and our records sooner. At most one per 8 ms.
+static bool awdlAwSync;
+static uint32_t awdlAwSyncFrames;
+constexpr uint64_t kAwdlAwSyncWindowUS = 2000, kAwdlAwSyncMinGapUS = 8000;
+static uint32_t awdlPeerSyncFrames;
+static uint64_t awdlSubmitUS, awdlFlightSumUS, awdlIdleSumUS, awdlLastDoneUS;
+// itlawdlwindow=N: up to N unicast frames in flight. At 1, the single-frame path runs as before.
+static unsigned awdlWindow = 1;
+static ItlAWDL::TxBurst awdlBurst;
+static mbuf_t awdlDeferredMulticast;
+// itlawdlmcastrepeat=N: each group frame goes N times in all, 64 TU apart. Needs a window above 1.
+static unsigned awdlMulticastCopies = 1;
+static ItlAWDL::MulticastRepeats awdlMulticastRepeats;
+static uint32_t awdlMulticastRepeatsSent;
+static bool awdlBurstSending;
+// What the send path looked like when it stopped, so a hang can be read afterwards.
+struct AWDLTxStall {
+    uint32_t uptimeMs, pending, started, attempted, inFlight, burstCount, retryCount, resendHeld, resendPending;
+    uint32_t ringCur, ringTail, ringQueued, lastIndex, lastStatus, submitted;
+};
+static AWDLTxStall awdlTxStalls[4];
+static unsigned awdlTxStallCount;
+static uint64_t awdlTxBusySinceUS, awdlTxLastCompletionUS;
+static uint32_t awdlTxLastIndex, awdlTxLastStatus;
+static bool awdlBackgroundScan, awdlBackgroundScanActive;
+static uint64_t awdlBackgroundScanStartUS;
+static ItlAWDL::ChannelMoveState awdlChannelMove;
+static uint32_t awdlBackgroundScans, awdlMovesUp, awdlMovesDown;
+static unsigned awdlMoveTestSeconds;
+static bool awdlMoveTestDone;
+// -itlawdlba: answer a peer's Block Ack request, only on channel 149. On channel 6 the idle
+// scans run, and the firmware got stuck in one with this station present. A few attempts per
+// boot, because a firmware that faults on it would fault again each time the peer repeats itself.
+constexpr uint32_t kAwdlBaAttemptsMax = 3;
+static bool awdlBaProbe, awdlBaPending, awdlBaPeerKnown, awdlBaStationAdded, awdlBaFailed, awdlBaResponseInFlight;
+static ItlAWDL::AddbaRequest awdlBaRequest;
+static uint8_t awdlBaPeer[6], awdlBaResponse[ItlAWDL::kAddbaResponseLength];
+static size_t awdlBaResponseLength;
+static int awdlBaGeneration;
+static uint16_t awdlBaSequence, awdlRxPhyInfo;
+// awdlBaStep is written before each step, so a firmware fault still shows which one it was.
+static uint32_t awdlBaStep, awdlBaRequests, awdlBaOtherPeer, awdlBaStationStatus, awdlBaSessionStatus, awdlBaTids;
+static uint32_t awdlBaResponsesSent, awdlBaResponsesAcked, awdlBaResponseLastStatus, awdlBaRxAmpdu, awdlBaStale;
+static uint32_t awdlBaAttempts, awdlBaOffChannel, awdlBaResponsesDone, awdlBaResponsesRefused, awdlBaBarReleases;
+static uint32_t awdlBaRxDelba, awdlBaSessionRestarts;
+static uint8_t awdlBaTidToken[8];
+static ItlAWDL::RxSequenceTracker awdlRxSequences;
+// The BSSID in the peer's request. The context otherwise carries the broadcast address.
+static uint8_t awdlBaBssid[6];
+static uint32_t awdlBaBssidResult, awdlRxNoFcs;
+// Experiments on why Block Acks don't reach the peer, only with -itlawdlba:
+// -itlawdlbanopromisc drops the promiscuous filter once a session opens.
+// itlawdlbamac=N starts the card in another MAC type: 5 BSS_STA, 7 P2P_STA or 4 IBSS.
+// If the card keeps restarting, it goes back to LISTENER for the rest of the boot.
+static bool awdlBaNoPromisc;
+// -itlawdlbafilterkeepoff: with -itlawdlbanopromisc, the filter goes off once the peer's session exists
+// and stays off, instead of coming back on when traffic is quiet. While it's on, the firmware sends no
+// Block Acks for the peer's aggregates, and every peer session restart seen on iface102 followed it.
+static bool awdlBaFilterKeepOff;
+// The filter stays on until the peer acknowledges an answer, and after that it's only off while
+// data is arriving. Off before that, a send never starts.
+static bool awdlBaPeerAccepted, awdlBaFilterOff;
+static ItlAWDL::BaFilterState awdlBaFilter;
+static uint32_t awdlBaFilterChanges;
+// -itlawdlbatx: send A-MPDUs to the peer. Its own firmware queue and firmware rate control, an
+// ADDBA request, then file data goes there. Sending stays on the monitor queue until the peer
+// agrees, and goes back there if it stops. Failed frames are the firmware's to retry.
+enum : uint32_t { kBaTxOff, kBaTxAsking, kBaTxAgreed, kBaTxFailed };
+constexpr uint8_t kAwdlBaTxTid = 0;
+constexpr uint32_t kAwdlBaTxAsksMax = 40, kAwdlBaTxDelbaMax = 16;
+// itlawdlbatxagg=0 to 7: the peer's A-MPDU limit, 8 KB doubling up to 1 MB. Above 3 (64 KB) is VHT
+// only, so it applies only to a VHT 80 station (-itlawdlbatx80); an HT station stays at 64 KB at most.
+// itlawdlbatxq=N: frames waiting.
+static uint32_t awdlBaTxAgg = 3, awdlBaTxQueuedMax = 64;
+// -itlawdlbatx80: with -itlawdlbatx, the peer's station and its rate control use VHT at 80 MHz,
+// MCS 4 to 9 on one or two streams, if the firmware is listening at 80 MHz on 149 when the station
+// is added. Otherwise it stays HT at 20 MHz as before. State: 0 not tried, 1 VHT80, 2 not live then.
+static bool awdlBaTx80, awdlBaTx80Active;
+static uint32_t awdlBaTx80State;
+// itlawdlbatxrate=N, 0 to 9: with a VHT 80 station, the Mac's A-MPDU frames use a fixed VHT rate, MCS N,
+// two streams, 80 MHz, long guard interval, instead of the firmware's rate control. Rate control
+// falls back to 20 or 40 MHz, probably on losses while the peer is on another channel, and the
+// narrow widths are where the slow seconds are. -1, the default, leaves rate control in charge.
+static int awdlBaTxFixedMcs = -1;
+// itlawdlbatxminmcs=N, 0 to 9: the lowest VHT MCS rate control may use for a VHT 80 station (default 4).
+// With only MCS 4 to 9, rate control's way down on losses is a narrower width.
+static uint32_t awdlBaTxMinMcs = 4;
+static uint32_t awdlBaTxFixedFrames;
+static bool awdlBaTx, awdlBaTlc;
+static uint8_t awdlBaTlcStation = kAwdlBaStationId;   // the station awdlBaTlc's rate control is for
+static int awdlBaTxQueue = -1;
+static uint32_t awdlBaTxState, awdlBaTxAsks, awdlBaTxAnswerStatus = 0xffffffffU, awdlBaTxQueueResult;
+static uint32_t awdlBaTxFrames, awdlBaTxNotifs, awdlBaTxSentAir, awdlBaTxAcked, awdlBaTxDelba, awdlBaTxRefused, awdlBaTxSingles;
+static uint16_t awdlBaTxSequence;
+static ItlAWDL::BaTxBulkState awdlBaTxBulk;
+static uint32_t awdlBaTxBulkChanges, awdlBaTxBulkSkipped;
+static uint8_t awdlBaTxToken;
+static uint64_t awdlBaTxLastAskUS;
+// After a round of unanswered asks the session rests and then asks again, instead of staying off for
+// the rest of the boot: on iface103 all 40 asks went while the phone was mostly away.
+constexpr uint64_t kAwdlBaTxRestUS = 20000000;
+static uint64_t awdlBaTxRestUntilUS;
+static uint32_t awdlBaTxAskRounds, awdlBaTxAsksSkippedAway;
+static uint32_t awdlBaMacType, awdlBaMacAdds, awdlBaMacFellBack;
+constexpr uint32_t kAwdlBaMacAddsMax = 5;
+static const uint8_t kAwdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+static uint16_t mccBiosCountry;
+static bool mccBiosSent;
+static bool mccEchoAnswered;
+static uint32_t mccEchoLastSeconds, mccNoticeTotal, mccNoticeLastSeconds;
+static uint16_t mccEchoCountry;
+static uint8_t mccEchoSource;
+// Set before attach, from the card's ACPI WRDD method. The laptop maker's value.
+void itlMccSetBiosCountry(uint16_t country) { mccBiosCountry = country; }
+static ItlAWDL::MccSample mccSamples[96];
+static unsigned mccSampleCount;
+static ItlAWDL::MccNotice mccNotices[16];
+static unsigned mccNoticeCount;
+static uint32_t mccUptimeSeconds()
+{
+    uint64_t uptime, ns;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &ns);
+    return uint32_t(ns / 1000000000ULL);
+}
+static void mccProbePublish()
+{
+    auto *root = IORegistryEntry::getRegistryRoot();
+    if (auto *samples = OSData::withBytes(mccSamples, unsigned(mccSampleCount * sizeof(mccSamples[0])))) {
+        root->setProperty("ITLMCCSamples", samples);
+        samples->release();
+    }
+    if (auto *notices = OSData::withBytes(mccNotices, unsigned(mccNoticeCount * sizeof(mccNotices[0])))) {
+        root->setProperty("ITLMCCNotices", notices);
+        notices->release();
+    }
+    root->setProperty("ITLMCCNoticeTotal", mccNoticeTotal, 32);
+    root->setProperty("ITLMCCNoticeLastSeconds", mccNoticeLastSeconds, 32);
+}
+static ItlAWDL::DataSkipCounts awdlDataSkips;
+static unsigned awdlRxIndex;
+static bool awdlRxBurstDone;
+static struct {
+    uint32_t all, mgmt, beacon, psf, mif, other, logged;
+    uint32_t syncValid, syncInvalid, rejectedLogged;
+    uint32_t dataIPv6, dataMalformed, dataUnsupported;
+    int lastChan, lastRssi;
+} awdlRxStat;
+static uint8_t awdlRxPeers[8][6];
+static unsigned awdlRxPeerCount;
+
+static uint64_t awdlUptimeUS()
+{
+    uint64_t uptime, ns;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &ns);
+    return ns / 1000;
+}
+
+static bool awdlPeerAudible()
+{
+    return ItlAWDL::peerRecentlyHeard(awdlPeerEverHeard, awdlUptimeUS(), awdlPeerLastHeardUS);
+}
+
+// Bounded to one short sample per key, kept only in this machine's I/O Registry.
+// The bodies are unencrypted broadcasts and may carry a device or host name.
+static void awdlKeepSample(const char *key, const uint8_t *frame, size_t length)
+{
+    if (!awdlRawSamples)
+        return;
+    auto *root = IORegistryEntry::getRegistryRoot();
+    if (root->getProperty(key))
+        return;
+    if (auto *sample = OSData::withBytes(frame, unsigned(MIN(length, size_t(1024))))) {
+        root->setProperty(key, sample);
+        sample->release();
+    }
+}
+
+void ItlIwx::
+awdlRxObserve(struct iwx_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t timestamp)
+{
+    if (sc->sc_ic.ic_opmode != IEEE80211_M_MONITOR)
+        return;
+    const uint8_t *f = mtod(m, const uint8_t *);
+    const size_t len = mbuf_len(m);
+    
+    awdlRxStat.all++;
+    ++awdlRxAllFrames;
+    if (len >= 16 && ItlAWDL::knownAddress(awdlLastPeer) && ItlAWDL::sameAddress(f + 10, awdlLastPeer)) {
+        ++awdlRxFromPeer;
+        const uint64_t peerNowUS = awdlUptimeUS();
+        awdlTxTrace.notePeerFrame(peerNowUS);
+        awdlPeerSchedule.notePeerFrame(peerNowUS);
+    }
+    if (awdlRadioProbe && len >= 24 && unsigned(chanidx) < nitems(awdlRadioBeacons) && !awdlBaFilterOff) {
+        if (f[0] == 0x80) {
+            ++awdlRadioBeacons[chanidx];
+        } else if ((f[0] & 0x0c) == 0x08 &&
+                   !ItlAWDL::sameAddress(f + 10, awdlLastPeer) &&
+                   !ItlAWDL::sameAddress(f + 10, awdlOwnAddress) &&
+                   !ItlAWDL::sameAddress(f + 10, sc->sc_ic.ic_myaddr)) {
+            ++awdlRadioOtherData[chanidx];
+        }
+    }
+    awdlRxStat.lastChan = chanidx;
+    awdlRxStat.lastRssi = rssi;
+    ItlAWDL::observeAir(awdlAir, f, len, awdlOwnAddress, sc->sc_ic.ic_myaddr);
+    if ((awdlCountryDiscovery || awdlBackgroundScanActive) && !mbuf_next(m)) {
+        uint8_t advertised[2];
+        if (ItlAWDL::beaconCountry(f, len, advertised))
+            ItlAWDL::noteBeaconCountry(awdlBeaconCountries, nitems(awdlBeaconCountries), awdlBeaconCountryCount,
+                                       awdlBeaconCountryOverflow, advertised, uint8_t(chanidx));
+    }
+    // Identify the action frames addressed to us that aren't AWDL's own format.
+    if (len >= 26 && f[0] == 0xd0 && ItlAWDL::knownAddress(awdlOwnAddress) &&
+        ItlAWDL::sameAddress(f + 4, awdlOwnAddress) && f[24] != 0x7f) {
+        awdlKeepSample("ITLAWDLSampleActionToUs", f, len);
+        ItlAWDL::AddbaAnswer answer;
+        if (awdlBaTx && awdlBaTxState == kBaTxAsking && ItlAWDL::parseAddbaAnswer(f, len, awdlOwnAddress, &answer) &&
+            answer.token == awdlBaTxToken && answer.tid == kAwdlBaTxTid && ItlAWDL::sameAddress(f + 10, awdlBaPeer)) {
+            awdlBaTxAnswerStatus = answer.status;
+            awdlBaTxState = answer.status ? kBaTxFailed : kBaTxAgreed;
+            awdlSessLog("mac tx session answer status %u window %u\n", unsigned(answer.status), unsigned(answer.window));
+        }
+        bool delbaPeerWasSender = false;
+        uint8_t delbaTid = 0;
+        if (awdlBaProbe && ItlAWDL::parseDelba(f, len, awdlOwnAddress, &delbaPeerWasSender, &delbaTid) &&
+            ItlAWDL::sameAddress(f + 10, awdlBaPeer)) {
+            awdlSessLog("phone delba tid %u (%s)\n", unsigned(delbaTid), delbaPeerWasSender ? "its sending" : "our sending");
+            if (delbaPeerWasSender) {
+                ++awdlBaRxDelba;
+            } else if (awdlBaTx && awdlBaTxState == kBaTxAgreed && delbaTid == kAwdlBaTxTid) {
+                // Sending goes back to the monitor queue, and the timer asks again.
+                ++awdlBaTxDelba;
+                ++awdlBaTxToken;
+                awdlBaTxAsks = 0;
+                awdlBaTxLastAskUS = 0;
+                awdlBaTxState = awdlBaTxDelba > kAwdlBaTxDelbaMax ? kBaTxFailed : kBaTxAsking;
+            }
+        }
+        ItlAWDL::AddbaRequest request;
+        if (awdlBaProbe && ItlAWDL::parseAddbaRequest(f, len, awdlOwnAddress, &request)) {
+            ++awdlBaRequests;
+            awdlSessLog("phone addba token %u tid %u ssn %u window %u\n", unsigned(request.token), unsigned(request.tid),
+                        unsigned(request.ssn), unsigned(request.window));
+            if (awdlBaPeerKnown && awdlBaGeneration == sc->sc_generation && !ItlAWDL::sameAddress(awdlBaPeer, request.peer)) {
+                ++awdlBaOtherPeer;
+            } else {
+                awdlBaRequest = request;
+                awdlBaPending = true;
+            }
+        }
+    }
+    // Read-only accounting of data frames to us that don't become IPv6 packets.
+    const bool dataToOwn = len >= 28 && (f[0] & 0x0c) == 8 && ItlAWDL::knownAddress(awdlOwnAddress) &&
+        ItlAWDL::sameAddress(f + 4, awdlOwnAddress);
+    if (dataToOwn && mbuf_next(m)) {
+        ItlAWDL::noteDataSkip(awdlDataSkips, ItlAWDL::DataSkip::Chained, f, mbuf_pkthdr_len(m));
+        awdlKeepSample("ITLAWDLSampleSkipChained", f, MIN(len, size_t(48)));
+    }
+    if (len >= 24 && (f[0] & 0x0c) == 8 && !mbuf_next(m)) {
+        ItlAWDL::DataFrameView data;
+        auto parsed = ItlAWDL::parseDataFrame(f, len, true, &data);
+        // With the promiscuous filter off, the firmware may leave off the FCS. The parser never
+        // reads those 4 bytes, so a longer length here only stops it from trimming real data.
+        size_t capture = len;
+        // Trimming 4 bytes reads as Malformed on a plain frame, and as Unsupported on one with
+        // the outer header, whose length field no longer matches. Those carry the file data.
+        if (awdlBaNoPromisc && (parsed == ItlAWDL::ParseResult::Malformed || parsed == ItlAWDL::ParseResult::Unsupported) &&
+            ItlAWDL::parseDataFrame(f, len, false, &data) == ItlAWDL::ParseResult::Valid) {
+            capture = len + 4;
+            parsed = ItlAWDL::ParseResult::Valid;
+            ++awdlRxNoFcs;
+        }
+        if (parsed == ItlAWDL::ParseResult::Malformed)
+            awdlKeepSample("ITLAWDLSampleMalformed", f, MIN(len, size_t(96)));
+        if (dataToOwn) {
+            const auto skip = ItlAWDL::dataSkipReason(f, capture, false, parsed);
+            ItlAWDL::noteDataSkip(awdlDataSkips, skip, f, len);
+            if (skip == ItlAWDL::DataSkip::Bssid)
+                awdlKeepSample("ITLAWDLSampleSkipBssid", f, MIN(len, size_t(48)));
+            else if (skip == ItlAWDL::DataSkip::Llc)
+                awdlKeepSample("ITLAWDLSampleSkipLlc", f, MIN(len, size_t(48)));
+            else if (skip == ItlAWDL::DataSkip::FrameType)
+                awdlKeepSample("ITLAWDLSampleSkipType", f, MIN(len, size_t(48)));
+            else if (parsed == ItlAWDL::ParseResult::Unsupported)
+                awdlKeepSample("ITLAWDLSampleUnsupported", f, MIN(len, size_t(48)));
+            if (parsed == ItlAWDL::ParseResult::Valid) {
+                // A reply will follow, so don't leave it waiting on the idle poll.
+                awdlDataEverActive = true;
+                awdlLastDataUS = awdlUptimeUS();
+                ++awdlDataSkips.parsedLengths[ItlAWDL::dataLengthBin(len)];
+                const size_t header = f[0] == 0x88 ? 26 : 24;
+                if (ItlAWDL::hasOuterDataHeader(f + header, len - header))
+                    ++awdlDataSkips.outerHeader;
+            }
+        }
+        if (parsed == ItlAWDL::ParseResult::Valid) {
+            ++awdlRxStat.dataIPv6;
+            ItlAWDL::observeData(awdlSeen, data, awdlOwnAddress);
+            // Prefer the address a peer actually uses over deriving one from its MAC.
+            if (data.ip.bytes[8] == 0xfe && data.ip.bytes[9] == 0x80) {
+                memcpy(awdlLearnedPeer, data.source, sizeof(awdlLearnedPeer));
+                memcpy(awdlLearnedPeerIP, data.ip.bytes + 8, sizeof(awdlLearnedPeerIP));
+            }
+#if defined(ITL_AWDL_NATIVE)
+            itlAWDLObserveData(container_of(sc, ItlIwx, com)->getController(), f, capture);
+#endif
+        }
+        else if (parsed == ItlAWDL::ParseResult::Malformed) ++awdlRxStat.dataMalformed;
+        else if (parsed == ItlAWDL::ParseResult::Unsupported) ++awdlRxStat.dataUnsupported;
+        // Do not admit peers, deliver data or change the borrowed Intel mbuf.
+    }
+    if (len < 24 || (f[0] & 0x0c) != 0)
+        return;
+    awdlRxStat.mgmt++;
+    if (f[0] == 0x80)
+        awdlRxStat.beacon++;
+    ItlAWDL::ActionFrame decoded;
+    // Monitor MAC context enables IWX_MAC_FILTER_IN_CRC32, so the capture
+    // includes four FCS bytes. Keep the borrowed mbuf intact for normal RX.
+    size_t frameLength = 0;
+    const auto result = ItlAWDL::parseCapturedAction(f, len, true, &decoded, &frameLength);
+    if (result == ItlAWDL::ParseResult::NotAWDL)
+        return;
+    if (result != ItlAWDL::ParseResult::Valid) {
+        ++awdlRxStat.syncInvalid;
+        if (awdlRxStat.rejectedLogged++ < 8)
+            awdlLog("rejected ch %d result %u captured %u flags %02x frag %u version %u subtype %u\n",
+                    chanidx, static_cast<unsigned>(result), static_cast<unsigned>(len),
+                    f[1], f[22] & 0x0f, len > 33 ? f[29] : 0xff, len > 34 ? f[30] : 0xff);
+        return;
+    }
+#if defined(ITL_AWDL_NATIVE)
+    // The borrowed Intel mbuf stays in the normal RX path. The receiver makes
+    // an owned copy into an Apple pool buffer before invoking the peer engine.
+    // rxi_rssi is dBm normalized by IWX_MIN_DBM; the native stack expects dBm.
+    // -itlawdlnopsf: a peer's sync frames carry no services, and handing them up seems to make
+    // the native stack drop the peer's services until its next MIF, so they stay here.
+    const bool fromOwn = ItlAWDL::knownAddress(awdlOwnAddress) && ItlAWDL::sameAddress(f + 10, awdlOwnAddress);
+    if (awdlServiceMerge && !fromOwn) {
+        const uint32_t resetsBefore = awdlServiceCache.resets;
+        const uint16_t suiBefore = awdlServiceCache.sui;
+        const unsigned recordsBefore = awdlServiceCache.records;
+        awdlServiceCache.note(f + 10, f, frameLength);
+        if (awdlServiceCache.resets != resetsBefore)
+            awdlSessLog("phone services %u -> %u (%u records before)\n", unsigned(suiBefore),
+                        unsigned(awdlServiceCache.sui), recordsBefore);
+    }
+    if (awdlNoPeerPsf && decoded.subtype == 0 && !fromOwn) {
+        ++awdlPeerPsfKept;
+    } else {
+        // -itlawdlsvcmerge: hand up the frame with the peer's other records added, if any are missing.
+        bool handed = false;
+        if (awdlServiceMerge && !fromOwn) {
+            unsigned added = 0;
+            mbuf_t merged = nullptr;
+            if (!mbuf_getpacket(MBUF_DONTWAIT, &merged) && merged && mbuf_maxlen(merged) > frameLength + 4) {
+                const size_t room = MIN(size_t(mbuf_maxlen(merged)) - 4, ItlAWDL::kServiceMergeFrameMax);
+                const size_t n = awdlServiceCache.merge(f + 10, f, frameLength, static_cast<uint8_t *>(mbuf_data(merged)), room, &added);
+                if (n) {
+                    // The hand-off expects the 4 FCS bytes after the frame, as from the radio.
+                    memset(static_cast<uint8_t *>(mbuf_data(merged)) + n, 0, 4);
+                    mbuf_setlen(merged, n + 4);
+                    mbuf_pkthdr_setlen(merged, n + 4);
+                    const IOReturn sent = itlAWDLReceiveAction(getController(), merged, n, static_cast<uint32_t>(chanidx), rssi + IWX_MIN_DBM);
+                    if (sent == kIOReturnSuccess) {
+                        handed = true;
+                        ++awdlServiceMergedFrames;
+                        awdlServiceMergedRecords += added;
+                    } else {
+                        ++awdlServiceMergeRefused;
+                        awdlSessLog("merged frame refused 0x%x\n", unsigned(sent));
+                        awdlServiceMergeLastError = uint32_t(sent);
+                    }
+                }
+            }
+            if (merged)
+                mbuf_freem(merged);
+        }
+        if (!handed)
+            itlAWDLReceiveAction(getController(), m, frameLength, static_cast<uint32_t>(chanidx), rssi + IWX_MIN_DBM);
+    }
+#endif
+    if (decoded.hasSync)
+        ++awdlRxStat.syncValid;
+    const uint8_t subtype = decoded.subtype;
+    const bool isOwn = ItlAWDL::knownAddress(awdlOwnAddress) && ItlAWDL::sameAddress(f + 10, awdlOwnAddress);
+    if (ItlAWDL::observeAction(awdlSeen, f, frameLength, awdlOwnAddress)) {
+        awdlKeepSample("ITLAWDLSampleMention", f, frameLength);
+        if (awdlSeen.actionMentions == 1)
+            awdlLog("first peer frame carrying our address: ch %d subtype %u rssi %d\n", chanidx, subtype, rssi);
+    }
+    if (!isOwn) {
+        // Our own echo must never keep the peer-gated train alive.
+        awdlPeerEverHeard = true;
+        const uint64_t heardNowUS = awdlUptimeUS();
+        if (awdlPeerLastHeardUS && heardNowUS - awdlPeerLastHeardUS > 2000000)
+            awdlSessLog("phone heard again after %u ms\n", unsigned((heardNowUS - awdlPeerLastHeardUS) / 1000));
+        awdlPeerLastHeardUS = heardNowUS;
+        memcpy(awdlLastPeer, f + 10, sizeof(awdlLastPeer));
+        awdlLastPeerRssi = rssi;
+        awdlKeepSample(subtype == 0 ? "ITLAWDLSamplePSF" : "ITLAWDLSampleMIF", f, frameLength);
+        ItlAWDL::countActionTLVs(awdlPeerTLVs, f, frameLength);
+        awdlNoteServices(f, frameLength, true);
+        ItlAWDL::PeerSyncInfo peerSync{};
+        if (ItlAWDL::knownAddress(awdlBaPeer) && ItlAWDL::sameAddress(f + 10, awdlBaPeer) &&
+            ItlAWDL::peerSyncFromAction(f, frameLength, &peerSync)) {
+            awdlPeerSchedule.note(peerSync, awdlUptimeUS(), uint8_t(awdlFixedChannel));
+            ++awdlPeerSyncFrames;
+        }
+        ItlAWDL::PeerSlots slots{};
+        if (ItlAWDL::peerSlotsFromAction(f, frameLength, &slots)) {
+            ++awdlSlots6Frames[MIN(slots.channel6, uint8_t(16))];
+            if (!awdlHaveSlots || memcmp(&slots, &awdlLastSlots, sizeof(slots))) {
+                awdlHaveSlots = true;
+                awdlLastSlots = slots;
+                if (awdlSlotChangeCount < nitems(awdlSlotChanges))
+                    awdlSlotChanges[awdlSlotChangeCount++] = AWDLSlotChange{uint32_t(awdlUptimeUS() / 1000), slots, 0};
+            }
+        }
+        uint16_t statedCountry = 0;
+        if (awdlPeerCountryTest && ItlAWDL::peerCountryFromAction(f, frameLength, &statedCountry)) {
+            ++awdlPeerCountryFrames;
+            ItlAWDL::notePeerCountry(awdlPeerCountry, statedCountry);
+        }
+        // The first frame of a kind can be much smaller than the ones carrying services.
+        const unsigned kind = subtype == 0 ? 0 : 1;
+        if (frameLength > awdlLargestPeer[kind]) {
+            awdlLargestPeer[kind] = frameLength;
+            if (!awdlRawSamples) {
+            } else if (auto *largest = OSData::withBytes(f, unsigned(MIN(frameLength, size_t(2048))))) {
+                IORegistryEntry::getRegistryRoot()->setProperty(kind ? "ITLAWDLSampleLargestMIF" : "ITLAWDLSampleLargestPSF", largest);
+                largest->release();
+            }
+        }
+    }
+    if (subtype == 0)
+        awdlRxStat.psf++;
+    else if (subtype == 3)
+        awdlRxStat.mif++;
+    else
+        awdlRxStat.other++;
+    unsigned i;
+    for (i = 0; i < awdlRxPeerCount; i++)
+        if (!memcmp(awdlRxPeers[i], f + 10, 6))
+            break;
+    if (i == awdlRxPeerCount && i < nitems(awdlRxPeers)) {
+        memcpy(awdlRxPeers[i], f + 10, 6);
+        awdlRxPeerCount++;
+        // Random AWDL address, not a hardware address: show only its last bytes.
+        awdlLog("new peer ..:%02x:%02x ch %d rssi %d\n", f[14], f[15], chanidx, rssi);
+    }
+    if (awdlRxStat.logged < 24) {
+        uint32_t phy, target;
+        memcpy(&phy, f + 32, 4);
+        memcpy(&target, f + 36, 4);
+        awdlRxStat.logged++;
+        awdlLog("frame ch %d subtype %u len %u rssi %d gp2 %u phy %u target %u\n",
+              chanidx, subtype, (unsigned)len, rssi, timestamp, phy, target);
+        if (decoded.hasSync)
+            awdlLog("sync AW %u TU AF %u TU remaining %u TU counter %u masterch %u nextch %u\n",
+                    decoded.awPeriod, decoded.afPeriod, decoded.remainingAW,
+                    decoded.txDownCounter, decoded.masterChannel, decoded.nextChannel);
+    }
+}
+
+void ItlIwx::
+awdlRxTimeout(void *arg)
+{
+    if (!awdlStopping)
+        task_add(systq, &awdlRxTaskEntry);
+}
+
+void ItlIwx::
+awdlCoexCycleTimeout(void *arg)
+{
+    if (!awdlStopping)
+        task_add(systq, &awdlCoexTaskEntry);
+}
+
+void ItlIwx::
+awdlCoexCycleTask(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                awdlCoexCycleTask(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (awdlStopping)
+        return;
+    struct ieee80211com *ic = &sc->sc_ic;
+    if ((IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+        !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL))) {
+        awdlCoexWant = !awdlCoexWant;
+        ++awdlCoexCycleFlips;
+        (void)that->awdlCoexListener(sc, awdlCoexWant);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLCoexCycleFlips", awdlCoexCycleFlips, 32);
+    }
+    if (!awdlStopping)
+        timeout_add_sec(&awdlCoexTimer, awdlCoexCycleSecs);
+}
+
+// Passive (no initiating) for the listener: the NVM's passive flag, unless a beaconing AP was heard on that
+// channel (net80211's beacon hint, cleared when the country changes). Radar and no-ad-hoc are checked apart.
+// UNII sub-band of a 5 GHz channel for the IR-concurrent rule (0 = not 5 GHz or not grouped).
+static inline unsigned awdlCoexUnii(unsigned ch)
+{
+    return (ch >= 36 && ch <= 48) ? 1 : (ch >= 52 && ch <= 64) ? 2 : (ch >= 100 && ch <= 144) ? 3 :
+        (ch >= 149 && ch <= 165) ? 4 : 0;
+}
+
+static inline bool awdlCoexNoIr(const struct ieee80211com *ic, unsigned ch)
+{
+    if (ch > IEEE80211_CHAN_MAX || !(ic->ic_channels[ch].ic_flags & IEEE80211_CHAN_PASSIVE) ||
+        isset(ic->ic_beacon_hint, ch))
+        return false;
+    // IR-concurrent: allowed while the station is associated on this channel or in the same UNII sub-band.
+    if (!awdlCoexIrConcurrentOff && isset(awdlCoexIrConcurrent, ch) && ic->ic_state == IEEE80211_S_RUN &&
+        ic->ic_bss && ic->ic_bss->ni_chan && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC) {
+        const unsigned station = ieee80211_chan2ieee(const_cast<struct ieee80211com *>(ic), ic->ic_bss->ni_chan);
+        if (station == ch || (awdlCoexUnii(ch) && awdlCoexUnii(ch) == awdlCoexUnii(station))) {
+            ++awdlCoexIrConcurrentUsed;
+            return false;
+        }
+    }
+    return true;
+}
+
+// The one channel check for the listener's sending, used before building and again just before sending.
+// Records the reason (and clears it when the channel is fine) and publishes when what it would show changes.
+// The listener's own context at 80 MHz covers 149-161: every one of them has to stay allowed, not only the
+// primary, and the move has to be complete (iface129 review, 2).
+static bool awdlCoexBlockIneligible(struct ieee80211com *ic, struct ieee80211_channel *channel)
+{
+    if (awdlCoexMovePending)
+        return true;
+    if (!channel || channel != awdlCoexOwnChan || awdlCoexOwnWidth != 80)
+        return false;
+    // 149-161 or 36-48, whichever block the listener's primary is in.
+    const unsigned primary = ieee80211_chan2ieee(ic, channel);
+    const unsigned first = awdlCoex80BlockFirst(primary);
+    if (!first || !(ic->ic_channels[primary].ic_flags & IEEE80211_CHAN_VHT80))
+        return true;
+    for (unsigned ch = first; ch <= first + 12; ch += 4) {
+        const auto &sub = ic->ic_channels[ch];
+        if (!sub.ic_freq || !isset(ic->ic_chan_active, ch) || awdlCoexNoIr(ic, ch) ||
+            (sub.ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC)))
+            return true;
+    }
+    return false;
+}
+
+// -itlschedsecondtx: the visit is open for sending to the peers on the second channel now.
+static bool awdlSchedSecondAwayTxOpen()
+{
+    return awdlSchedSecond && awdlSchedSecondTx && awdlSchedSecondTuned && !awdlSchedSecondSwitching &&
+        !awdlSchedSecondDraining && awdlCoexPhyUncertainGen != awdlCoexGeneration && awdlSchedSpPlannedEndUS &&
+        awdlUptimeUS() + kAwdlSchedSecondTxStopUS < awdlSchedSpPlannedEndUS;
+}
+
+// Step 2b: during an open visit, whether a peer's schedule has it on the visited channel now. Its Block Ack queue
+// is then not paused for being away from home.
+static bool awdlSchedSecondPeerThere(struct ieee80211com *ic, const ItlAWDL::PeerSchedule &schedule, uint64_t nowUS)
+{
+    if (!awdlSchedSecondAwayTxOpen())
+        return false;
+    const uint8_t ch = schedule.channelAt(nowUS);
+    return ch && ch == uint8_t(ieee80211_chan2ieee(ic, awdlSchedSecondTuned));
+}
+
+// -itlschedsecondsync: the second channel's entries are advertised (this generation, nothing refused).
+static bool awdlSchedSecondSyncOn()
+{
+    return awdlSchedSecond && awdlSchedSecondTx && awdlSchedSecondSync && !awdlSchedSecondBootOff &&
+        awdlSchedSecondOffGen != awdlCoexGeneration && awdlCoexPhyUncertainGen != awdlCoexGeneration;
+}
+
+// Our sync/MI frames may go out on the second channel now: an open visit while its entries are advertised.
+static bool awdlSchedSecondSyncOpen()
+{
+    return awdlSchedSecondSyncOn() && awdlSchedSecondAwayTxOpen();
+}
+
+// Step 2d: the schedule we keep for a slot's peer, or null: slot 0's is the schedule peer's while that is the same
+// peer, a further slot's its own.
+static bool awdlPeerScheduleCurrent(const ItlAWDL::PeerSlot &p);
+static bool awdlCoexScheduleCurrent();
+static const ItlAWDL::PeerSchedule *awdlSlotSchedule(const ItlAWDL::PeerSlot &p);
+
+// Step 2d: at home, whether a frame for this peer should wait for the next visit: with -itlschedsecondsync, its
+// fresh schedule has it on the second channel we visit now (a frame sent here would go to an empty channel). A
+// peer with no known schedule, or anywhere else, is served at home as before.
+static bool awdlSchedSecondHoldAtHome(const ItlAWDL::PeerSlot &p, uint64_t nowUS)
+{
+    if (!awdlSchedSecondSyncOn() || awdlSchedSecondTuned || !awdlSchedSecondNow)
+        return false;
+    const ItlAWDL::PeerSchedule *where = awdlSlotSchedule(p);
+    const uint8_t ch = where ? where->channelAt(nowUS) : 0;
+    return ch && ch != awdlCoexChannel && ch == awdlSchedSecondNow;
+}
+
+// Home-channel traffic must never enter a firmware queue during a retune or a listen-only visit. With
+// -itlschedsecondtx an open visit lets the pass list's peers' data through (awdlSchedSecondTxAllowed).
+static bool awdlSchedSecondTxBlocked()
+{
+    return awdlSchedSecond && (awdlSchedSecondSwitching || awdlSchedSecondDraining ||
+        (awdlSchedSecondTuned && !awdlSchedSecondAwayTxOpen()) || awdlCoexPhyUncertainGen == awdlCoexGeneration);
+}
+
+// Whether a frame to `dest` may enter a firmware queue now (iwx_tx's last check). Home: unless blocked. On the
+// second channel: only unicast to a peer on the pass list.
+static bool awdlSchedSecondTxAllowed(const uint8_t *dest, bool syncFrame = false)
+{
+    if (awdlSchedSecondTxBlocked())
+        return false;
+    if (!awdlSchedSecond || !awdlSchedSecondTuned)
+        return true;
+    if (syncFrame)   // -itlschedsecondsync: our own sync/MI frame (group-addressed), during an open visit
+        return awdlSchedSecondSyncOpen();
+    return dest && !(dest[0] & 1) && awdlSchedSecondPass.contains(dest);
+}
+
+// The ordinary home-channel mover must not dismantle a scheduled excursion or an armed departure.
+static bool awdlSchedSecondOwnsPhy()
+{
+    return awdlSchedSecond && (awdlSchedSecondSwitching || awdlSchedSecondDraining || awdlSchedSecondTuned ||
+        awdlSchedSpActive || awdlSchedSpAwaitStart || awdlSchedFollowArmed);
+}
+
+// An executed second-channel visit, not simply a channel that appeared in an old plan.
+static bool awdlSchedSecondReceiveChannel(struct ieee80211com *ic, unsigned channel)
+{
+    return awdlSchedSecond && awdlCoexAdded && awdlCoexMultiActive && !awdlSchedSecondSwitching &&
+        !awdlCoexTxHalted && awdlCoexGeneration == awdlSchedSpGen &&
+        awdlCoexPhyUncertainGen != awdlCoexGeneration && awdlSchedSecondTuned &&
+        channel < nitems(ic->ic_channels) && awdlSchedSecondTuned == &ic->ic_channels[channel];
+}
+
+static bool awdlCoexChannelEligible(struct ieee80211com *ic, struct ieee80211_channel *channel, const char *phase,
+                                    int generation)
+{
+    // -itlschedsecond: the listener's PHY is on the second channel for a run; our frames wait for the home channel,
+    // except (-itlschedsecondtx) the data pump's frames to the peers there during an open visit.
+    if (awdlSchedSecond && awdlSchedSecondTuned) {
+        if (awdlSchedSecondAwayTxOpen() && channel == awdlSchedSecondTuned && phase && !strcmp(phase, "data"))
+            return true;
+        if (awdlSchedSecondSyncOpen() && channel == awdlSchedSecondTuned && phase &&
+            (!strcmp(phase, "before-build") || !strcmp(phase, "before-send")))
+            return true;   // -itlschedsecondsync: our sync/MI frame in a visited AW
+        ++awdlSchedSecondTxHeld;
+        return false;
+    }
+    if (awdlSchedSecondTxBlocked()) {
+        ++awdlSchedSecondTxHeld;
+        return false;
+    }
+    const unsigned number = channel ? ieee80211_chan2ieee(ic, channel) : 0;
+    const uint32_t flags = channel ? channel->ic_flags : 0;
+    const uint32_t reason = (!channel || number > 255 || !ItlAWDL::fixedScheduleChannel(uint8_t(number)) ? 1U : 0U) |
+        ((channel && awdlCoexNoIr(ic, number)) ? 2U : 0U) | ((flags & IEEE80211_CHAN_DFS) ? 4U : 0U) |
+        ((flags & IEEE80211_CHAN_NOADHOC) ? 8U : 0U) |
+        (!channel || number > 255 || !isset(ic->ic_chan_active, number) ? 16U : 0U) |
+        (number != awdlFixedChannel ? 32U : 0U) |
+        (awdlCoexBlockIneligible(ic, channel) ? 64U : 0U);
+    const bool changed = reason != awdlCoexRefusedReason || (reason && flags != awdlCoexRefusedChannelFlags);
+    awdlCoexRefusedReason = reason;
+    if (reason) {
+        awdlCoexRefusedChannelFlags = flags;
+        ++awdlCoexTxRefusedChannel;
+        snprintf(awdlCoexRefusalSnapshot, sizeof(awdlCoexRefusalSnapshot),
+                 "%s channel %u expected %u flags 0x%x reason 0x%x generation %d", phase, number, awdlFixedChannel,
+                 flags, reason, generation);
+    }
+    if (changed)
+        awdlCoexPublish();
+    return !reason;
+}
+
+// -itlschedsynctx: the same window for the handle design. In testing,
+// sync frames submitted at any time waited for the listener's airtime and reached the air 22 ms (mean, max 257 ms)
+// after their sync TLV was stamped; the iPhone's copy of our clock was late by 2-64 ms. Only inside a session of the
+// 149 handle (not channel 6's), with at least 5 ms left, as a real Mac sends inside its AWs on its channel.
+static bool awdlSchedSyncTx;
+static uint32_t awdlSchedSyncTxHeld, awdlSchedSyncTxInSession;
+// the station and the listener on the same channel (a router on the AirDrop channel). The radio is already on that
+// channel for both, so the follower runs only macOS's channel-6 entries, and sync frames aren't held to sessions.
+static bool awdlSchedSharedChannel;
+static uint32_t awdlSchedSharedTicks;
+static bool awdlSchedSyncTxGated()
+{
+    return awdlSchedSyncTx && awdlSchedHandle && !awdlSchedHandleOff && awdlSchedHandleAdded &&
+        awdlSchedSp && !awdlSchedSpOff && !awdlSchedSharedChannel && !awdlSchedPaused;
+}
+
+// whether macOS's MI bitmap allows the slot we are in (one bit per slot, either of the two 16-slot sequences).
+static bool awdlMiSlotAllowed(uint64_t nowUS)
+{
+    const uint32_t bitmap = itlAWDLMiBitmap;
+    const uint32_t slot = ItlAWDL::clockEawAt(awdlSchedPlanClockNow, nowUS, nullptr) % 16;
+    return ((bitmap >> slot) | (bitmap >> (slot + 16))) & 1;
+}
+
+// a frame carrying the template from tplUS went out on 149 (which 0) or 6 (which 1).
+static void awdlAdvNote(unsigned which, uint64_t tplUS, uint64_t nowUS)
+{
+    if (!tplUS || nowUS < tplUS)
+        return;
+    const uint64_t ms = (nowUS - tplUS) / 1000;
+    const unsigned b = ms < 50 ? 0 : ms < 100 ? 1 : ms < 200 ? 2 : ms < 400 ? 3 : ms < 800 ? 4 : ms < 1600 ? 5 : 6;
+    uint64_t &done = which ? awdlAdvDone6US : awdlAdvDone149US;
+    if (tplUS > done) {
+        done = tplUS;
+        ++(which ? awdlAdvHist6 : awdlAdvHist149)[b];
+    }
+    if (tplUS > awdlAdvDoneAnyUS) {
+        awdlAdvDoneAnyUS = tplUS;
+        ++awdlAdvHistAny[b];
+        ++awdlAdvFirstOn[which ? 1 : 0];
+        awdlAdvAnySumUS += nowUS - tplUS;
+        if (nowUS - tplUS > awdlAdvAnyMaxUS)
+            awdlAdvAnyMaxUS = nowUS - tplUS;
+        ++awdlAdvSlotFirst[ItlAWDL::clockEawAt(awdlSchedPlanClockNow, nowUS, nullptr) % 16];
+        awdlMiChanges[awdlMiChangeCount++ % 16] = {uint32_t(tplUS / 1000), uint32_t(nowUS / 1000),
+                                                   uint8_t(which ? 6 : 149)};
+    }
+}
+
+static bool awdlSchedFollowTxWindow(uint64_t nowUS)
+{
+    if (awdlSchedSyncTxGated()) {
+        const bool open = awdlSchedSpActive && awdlSchedSpStartUS && awdlSchedSpMacId == kAwdlSchedHandleMacId &&
+            awdlSchedSpStartUS + uint64_t(awdlSchedSpCurDurTU) * 1024 > nowUS + 5000;
+        if (!open)
+            ++awdlSchedSyncTxHeld;
+        return open;
+    }
+    return true;
+}
+
+// the schedule the radio follows, for our frames' TLV 18 and sync TLV (AirportItlwmV2.cpp). Only
+// while the follower runs with -itlschedadvertise, the
+// listener on its own channel and the station on another: each of macOS's entries on the listener's channel,
+// and the station's channel everywhere else (the station's slots, and slots on a channel the radio doesn't
+// visit yet, such as 6, which the quota gives to the station). False otherwise: frames then advertise the
+// fixed channel as before.
+bool itlAWDLExecPlan(uint8_t *out)
+{
+    const bool scheduled =
+        (awdlSchedHandle && !awdlSchedHandleOff && awdlSchedHandleAdded && awdlSchedHandleGen == awdlCoexGeneration &&
+         awdlSchedSp && !awdlSchedSpOff);
+    if (!out || !awdlSchedAdvertise || !scheduled || awdlSchedAwdlOff() || awdlSchedPaused ||
+        !awdlCoexMultiActive || !awdlSchedSpStation || awdlSchedSpStation == awdlCoexChannel ||
+        awdlCoexChannel > 0xff || awdlSchedSpStation > 0xff) {
+        ++awdlSchedAdvertiseRefused;
+        return false;
+    }
+    uint8_t plan[16];
+    const uint32_t before = itlAWDLPlanVersion;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!before || (before & 1) || before != itlAWDLPlanVersion) {
+        ++awdlSchedAdvertiseRefused;
+        return false;
+    }
+    // #122 (awdlSchedSub): the entries the follower runs on the listener's channel are advertised as it.
+    if (!awdlSimMacChan)
+        (void)ItlAWDL::substitutePlan(plan, awdlSchedSubst, awdlCoexChannel);
+    const bool ch6 = ItlAWDL::ch6SessionAllowed(
+        awdlSchedCh6 && !awdlSchedCh6Off && awdlSchedCh6Added && awdlSchedCh6Gen == awdlCoexGeneration,
+        uint8_t(awdlSchedSpStation), kAwdlSchedCh6Channel);
+    // A simulated excursion replaces home slots too. Do not tell the peer we remain home in those slots.
+    // -itlschedsecondsync: the second channel's entries (macOS's, or the simulated ones) are advertised as that
+    // channel, the ones the listener visits; without it they stay unadvertised (0, not available).
+    unsigned advertisedSecond = 0;
+    uint8_t secondPlan[16] = {};
+    if (awdlSchedSecondSyncOn()) {
+        advertisedSecond = ItlAWDL::secondChannelPlan(plan, awdlCoexChannel, awdlSchedSpStation, awdlPlanMix.now.second,
+                                                      awdlSimSecondChan, awdlSimSecondMask, secondPlan);
+        if (advertisedSecond && !ItlAWDL::fixedScheduleChannel(uint8_t(advertisedSecond)))
+            advertisedSecond = 0;   // can't be encoded: those entries stay unavailable (0)
+        if (advertisedSecond)
+            ++awdlSchedSecondAdvertised;   // frames built with the second channel's entries
+    } else if (awdlSchedSecond && awdlSimSecondChan && awdlSchedSecondOffGen != awdlCoexGeneration) {
+        (void)ItlAWDL::secondChannelPlan(plan, awdlCoexChannel, awdlSchedSpStation, 0,
+                                       awdlSimSecondChan, awdlSimSecondMask, secondPlan);
+    }
+    // while the AW extension is active, the extended plan (macOS's entries plus the 0 entries the
+    // listener takes); the extension only turns 0 entries into ours, so channel 6 and the station's stay as they are.
+    if (awdlSchedExtend && awdlSchedExtPlanUS && awdlUptimeUS() - awdlSchedExtPlanUS < kAwdlSchedExtHoldUS) {
+        for (unsigned i = 0; i < 16; ++i)
+            if (!plan[i] && awdlSchedExtPlan[i] == awdlCoexChannel)
+                plan[i] = uint8_t(awdlCoexChannel);
+        ++awdlSchedExtAdvertised;
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        const bool advertise6 = ch6 && plan[i] == kAwdlSchedCh6Channel;
+        if (advertise6 && awdlSchedCh6Quiet)
+            ++awdlSchedCh6QuietSlots;   // listened on, not advertised
+        out[i] = ItlAWDL::advertisedEntry(plan[i], secondPlan[i], awdlCoexChannel, advertisedSecond,
+                                          advertise6 && !awdlSchedCh6Quiet, kAwdlSchedCh6Channel,
+                                          awdlSchedAdvStation ? awdlSchedSpStation : 0);
+        if (!i && !out[0]) {
+            out[0] = ItlAWDL::advertisedEntryZero(0, plan[0], awdlCoexChannel);   // never 0 (an iPhone drops it)
+            if (out[0])
+                ++awdlSchedEntryZeroAdvertised;
+        }
+        if (!out[i])
+            ++awdlSchedAdvertiseUnavailable;
+    }
+    ++awdlSchedAdvertiseServed;
+    return true;
+}
+
+// the AW-start event for the current extended AW, and the time to the next one. Layout as read by
+// IO80211AWDLPeerManager (26.7.2: reportDataPathEvents case 0x29, monitorTimeline, logAWStart, sanityCheckAWStart;
+// field names from monitorTimeline's log text): +0x00 u16 AwNumber (16 TU AWs), +0x08 Master (the node we sync to),
+// +0x0e TopMaster (the election root), +0x14 u32 big-endian FwAwStartTime in us (+16 384 per AW), +0x18
+// apple80211_channel of the slot as macOS's own sequence has it (sanityCheckAWStart compares channel and the band
+// bits 0x2018 with its sequence entry). +0x02..+0x07 zero (not read on this path).
+// false = nothing to post now (not running, macOS has AWDL off, or this extended AW was posted already).
+// itlAWDLAwStartFollowing: 1 when the last AW start synced to a peer, 0 when the driver was its own master
+// (AirportItlwmV2.cpp posts the role as event 46).
+volatile uint32_t itlAWDLAwStartFollowing;
+bool itlAWDLAwStart(uint8_t *out, uint64_t *nextInUS)
+{
+    if (nextInUS)
+        *nextInUS = 100000;
+    const bool scheduled = awdlSchedHandle && !awdlSchedHandleOff && awdlSchedHandleAdded &&
+        awdlSchedHandleGen == awdlCoexGeneration && awdlSchedSp && !awdlSchedSpOff;
+    if (!out || !nextInUS || !awdlSchedAwStart || !scheduled ||
+        !itlAWDLSyncOn || !awdlCoexMultiActive || !awdlCoexAddrKnown || !awdlSchedSpStation ||
+        awdlCoexChannel > 0xff || awdlSchedSpStation > 0xff) {
+        ++awdlSchedAwStartRefused;
+        return false;
+    }
+    const ItlAWDL::Clock c = awdlSchedPlanClockNow;
+    const uint64_t now = awdlUptimeUS();
+    const uint32_t eaw = ItlAWDL::clockEawAt(c, now, nullptr);
+    const uint64_t start = ItlAWDL::clockEawStart(c, eaw);
+    const uint64_t next = ItlAWDL::clockEawStart(c, eaw + 1);
+    *nextInUS = next > now ? next - now : 1000;
+    if (awdlSchedAwStartHaveLast && eaw == awdlSchedAwStartLastEaw) {
+        ++awdlSchedAwStartRepeat;   // an early timer: wait for the next boundary
+        return false;
+    }
+    awdlSchedAwStartHaveLast = true;
+    awdlSchedAwStartLastEaw = eaw;
+    memset(out, 0, 36);
+    const uint16_t seq = uint16_t(eaw * 4);
+    out[0] = uint8_t(seq);
+    out[1] = uint8_t(seq >> 8);
+    const bool following = awdlSchedClock && awdlSchedElectionNow.following;
+    itlAWDLAwStartFollowing = following ? 1 : 0;
+    memcpy(out + 0x08, following ? awdlSchedElectionNow.sync : awdlCoexAddr, 6);     // Master
+    memcpy(out + 0x0e, following ? awdlSchedElectionNow.master : awdlCoexAddr, 6);   // TopMaster
+    const uint32_t ts = uint32_t(start);
+    out[0x14] = uint8_t(ts >> 24);
+    out[0x15] = uint8_t(ts >> 16);
+    out[0x16] = uint8_t(ts >> 8);
+    out[0x17] = uint8_t(ts);
+    // macOS's own entry for this slot (0 stays 0), with its band bit, as sanityCheckAWStart expects; not the
+    // channel the radio is on (the station's in 0 and Wi-Fi slots).
+    const uint32_t ch = awdlSchedPlanLast[eaw % 16];
+    const uint32_t flags = !ch ? 0 : 0x2 /* 20 MHz */ | (ch <= 14 ? 0x8u /* 2.4 GHz */ : 0x10u /* 5 GHz */);
+    const uint32_t version = 1;
+    memcpy(out + 0x18, &version, 4);
+    memcpy(out + 0x1c, &ch, 4);
+    memcpy(out + 0x20, &flags, 4);
+    ++awdlSchedAwStartServed;
+    if (awdlSchedAwEnd) {
+        awdlSchedAwOpen = true;
+        awdlSchedAwOpenEaw = eaw;
+        awdlSchedAwOpenClock = c;
+    }
+    return true;
+}
+
+// the AW-end event for the extended AW the last AW start opened, once that AW is over. Layout as read
+// by IO80211AWDLPeerManager (26.7.2; struct apple80211_availability_window_extensions_end, shared with the extension
+// event 42): +0x04 u32 big-endian end time in us, same clock as the start's +0x14 (logAWEnd stores it; sanityCheckAWEnd
+// wants end - start within 11 TU of presence mode x AW period); +0x0c u32 infra beacon count (reportDataPathEvents
+// stores it for monitorInfraBeacon, which warns after 1 s without a change while it is armed). Intel firmware keeps
+// beacon tracking to itself, so the count is an estimate: one per 102.4 ms while the station has a channel, held
+// otherwise. +0x10 u16 stays 0, so IO80211 skips the per-AW MI statistics block (+0x18..+0x24). Everything else 0.
+// false = nothing to close yet (no open AW, or it hasn't ended). Called just before itlAWDLAwStart at each boundary.
+bool itlAWDLAwEnd(uint8_t *out, size_t length)
+{
+    if (!out || length < 40 || !awdlSchedAwEnd || !awdlSchedAwOpen)
+        return false;
+    const uint64_t now = awdlUptimeUS();
+    const ItlAWDL::Clock c = awdlSchedAwOpenClock;
+    const uint64_t end = ItlAWDL::clockEawStart(c, awdlSchedAwOpenEaw + 1);
+    if (now < end)
+        return false;
+    if (now - end > 20000)
+        ++awdlSchedAwEndLate;               // the timer fired more than 20 ms after the AW ended
+    const ItlAWDL::Clock cur = awdlSchedPlanClockNow;
+    if (c.anchorEndUS != cur.anchorEndUS || c.anchorEaw != cur.anchorEaw || c.eawUS != cur.eawUS)
+        ++awdlSchedAwEndClockMoved;         // the follower changed clocks while this AW was open
+    if (awdlSchedSpStation) {
+        if (!awdlSchedAwEndBcnSince)
+            awdlSchedAwEndBcnSince = now;
+    } else {
+        awdlSchedAwEndBcnSince = 0;
+    }
+    static uint32_t beacons;
+    if (awdlSchedAwEndBcnSince) {
+        const uint32_t estimate = uint32_t((now - awdlSchedAwEndBcnSince) / 102400);
+        if (estimate > beacons)
+            beacons = estimate;
+    }
+    memset(out, 0, length);
+    const uint32_t ts = uint32_t(end);
+    out[0x04] = uint8_t(ts >> 24);
+    out[0x05] = uint8_t(ts >> 16);
+    out[0x06] = uint8_t(ts >> 8);
+    out[0x07] = uint8_t(ts);
+    memcpy(out + 0x0c, &beacons, 4);
+    awdlSchedAwOpen = false;
+    ++awdlSchedAwEndServed;
+    return true;
+}
+
+// AirportItlwmV2.cpp, -itlawdlstats: the AWDL data frames the listener received and sent so far
+// (cumulative), for IO80211's AWDL data-mode monitor (IO80211PeerManager::updateLocalCounters: stats +0x18 RX
+// packets, +0x08 TX packets). false when the listener isn't up.
+bool itlAWDLDataCounts(uint32_t *rxPkts, uint32_t *txPkts)
+{
+    if (!rxPkts || !txPkts || !awdlCoexMultiActive)
+        return false;
+    *rxPkts = awdlCoexAwdlData;
+    *txPkts = awdlCoexDataTx;
+    return true;
+}
+
+// AirportItlwmV2.cpp's getPEER_CACHE_MAXIMUM_SIZE: how many peers get their own firmware station (one without
+// -itlawdlmultipeer), at most IO80211's 8. Known from the firmware file, before the listener starts.
+unsigned itlAWDLPeerCacheMaximum()
+{
+    return ItlAWDL::PeerCacheRequests::cacheMaximum(ItlAWDL::usablePeerSlots(awdlCoexMultiPeer, awdlFirmwareStations));
+}
+
+// AirportItlwmV2.cpp, -itlpeercache (AWDLPeerCache.hpp): the AWDL peers that data went to or came from within
+// `withinUS`, at most `max`: first the ones with a firmware station, then the ones this listener exchanged unicast
+// data with that have none yet (the HELLO and ASK before a transfer, or a short exchange that never asks for Block
+// Ack). IO80211 caches such a peer on its first unicast packet on a real Mac; this driver's data doesn't pass
+// through that code. 0 when the listener isn't up.
+// Also the times of each one's last unicast data received and sent (driver uptime, us; 0 = none), which IO80211's
+// data path would have recorded on the peer; *nowUS is the driver's uptime they are measured against.
+unsigned itlAWDLDataPeers(ItlAWDL::DataPeer *out, unsigned max, uint64_t withinUS, uint64_t *nowUS)
+{
+    if (!out || !max || !nowUS || !awdlCoexMultiActive)
+        return 0;
+    const uint64_t now = awdlUptimeUS();
+    *nowUS = now;
+    unsigned n = 0;
+    for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots && n < max; ++i) {
+        const ItlAWDL::PeerSlot &s = awdlPeers[i];
+        if (!s.added || !s.lastUS || now < s.lastUS || now - s.lastUS > withinUS)
+            continue;
+        n = ItlAWDL::addDataPeer(out, n, max, s.addr, s.dataRxUS <= now ? s.dataRxUS : 0,
+                                 s.dataTxUS <= now ? s.dataTxUS : 0);
+    }
+    // Even with every entry taken, newer times for a peer already listed are merged (addDataPeer adds no entry then).
+    for (const auto &p : awdlCoexPeers) {
+        if (!p.heardUS || p.token != awdlCoexToken || !ItlAWDL::recentData(p.dataRxUS, p.dataTxUS, now, withinUS))
+            continue;
+        n = ItlAWDL::addDataPeer(out, n, max, p.addr, p.dataRxUS <= now ? p.dataRxUS : 0,
+                                 p.dataTxUS <= now ? p.dataTxUS : 0);
+    }
+    return n;
+}
+
+// AirportItlwmV2.cpp's setPEER_CACHE_CONTROL, for each add (0), update (6) or delete (2) it accepted: the stations
+// follow macOS's cache (AWDLCacheStations.hpp). Bookkeeping only; the Block Ack task does the firmware work.
+void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac)
+{
+    // On the listener's own channel and when it shares the station's (awdlCoexBaHandle runs both ways).
+    if (!awdlCacheStationsOn || !awdlCoexAdded || !mac)
+        return;
+    const uint64_t now = awdlUptimeUS();
+    if (opcode == ItlAWDL::PeerCacheRequests::kOpAdd || opcode == ItlAWDL::PeerCacheRequests::kOpUpdate)
+        awdlCacheStations.cached(awdlPeers, awdlPeerSlotsUsable, mac, now);
+    else if (opcode == ItlAWDL::PeerCacheRequests::kOpDelete)
+        awdlCacheStations.uncached(awdlPeers, awdlPeerSlotsUsable, mac, now);
+}
+
+// the election result and clock for our frames (AirportItlwmV2.cpp), while the follower runs with
+// -itlschedclock and the election ran in the last second. Following a peer: its master, our sync node, the
+// distance, the master's metric and counter, and the master's clock when its sync TLV is recent (else our
+// own). Our own master: ourselves and our own clock. False otherwise (frames as before).
+bool itlAWDLClockState(ItlAWDL::ElectionAdvert *advert, ItlAWDL::Clock *clock)
+{
+    if (!advert || !clock || !awdlSchedClock || !awdlSchedElectionRunUS || !awdlSchedSp || awdlSchedSpOff ||
+        awdlUptimeUS() - awdlSchedElectionRunUS > 1000000ULL)
+        return false;
+    const ItlAWDL::ElectionResult &r = awdlSchedElectionNow;
+    memcpy(advert->master, r.master, 6);
+    memcpy(advert->sync, r.sync, 6);
+    advert->height = r.height;
+    advert->masterMetric = r.masterMetric;
+    advert->masterCounter = r.masterCounter;
+    *clock = r.clockValid ? r.clock : ItlAWDL::ownClock();
+    return true;
+}
+
+static void awdlStopTimers()
+{
+    // Set first; every arm site checks it inside the command gate, and the frees below run in the gate,
+    // so work that was already past its check finishes, and its timer is freed after it.
+    awdlStopping = true;
+    timeout_free(&awdlCoexTxTimer);
+    timeout_free(&awdlCoexTimer);
+    timeout_free(&awdlRxTimer);
+    timeout_free(&awdlSchedFollowTimer);
+    timeout_free(&mccProbeTimer);
+    task_del(systq, &awdlSchedFollowTaskEntry);
+    task_del(systq, &awdlCoexTxTaskEntry);
+    task_del(systq, &awdlCoexTaskEntry);
+    task_del(systq, &awdlRxTaskEntry);
+}
+
+void ItlIwx::
+awdlCoexTxTimeout(void *arg)
+{
+    if (!awdlStopping)
+        task_add(systq, &awdlCoexTxTaskEntry);
+}
+
+void ItlIwx::
+awdlCoexTxTask(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (awdlStopping)
+        return;
+    if (!that->getMainWorkLoop() || !that->getMainCommandGate()) {
+        // Too early in startup: try again later.
+        timeout_add_msec(&awdlCoexTxTimer, kAwdlCoexTxPeriodMS);
+        return;
+    }
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                awdlCoexTxTask(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (awdlStopping)
+        return;
+    struct ieee80211com *ic = &sc->sc_ic;
+    const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
+        ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+    // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
+    // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
+    // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
+    // the firmware's current domain ("ZZ" with MCC_SOURCE_GET_CURRENT, iwl_mvm_get_current_regdomain). The same
+    // read here, every 30 s while associated and no country is learned; it changes nothing by itself. A country the
+    // firmware learned from Wi-Fi then goes through the notice's own path, as if its notice had arrived.
+    if (running && !awdlCoexCountryLearned && !awdlCoexCountryPending && awdlCoexAdded &&
+        awdlCoexGeneration == sc->sc_generation) {
+        const uint64_t pollNow = awdlUptimeUS();
+        if (!awdlCoexCountryPollUS || pollNow - awdlCoexCountryPollUS >= 30000000ULL) {
+            awdlCoexCountryPollUS = pollNow;
+            ++awdlCoexCountryPolls;
+            const int pollGen = sc->sc_generation;
+            ItlAWDL::MccSample current{};
+            if (that->iwx_mcc_request(sc, uint16_t('Z' << 8 | 'Z'), IWX_MCC_SOURCE_GET_CURRENT, &current, false) == 0 &&
+                pollGen == sc->sc_generation) {
+                awdlCoexCountryPollLast = uint32_t(current.mcc) << 8 | current.source;
+                if (ItlAWDL::countryNoticeUsable(current.mcc, current.source) && !awdlCoexCountryPending) {
+                    if (awdlCoexCountryGen != sc->sc_generation) {
+                        awdlCoexCountryGen = sc->sc_generation;
+                        awdlCoexCountryAnswered = 0;
+                        awdlCoexCountrySourceAnswered = 0;
+                        awdlCoexCountryRetryUS = 0;
+                    }
+                    awdlCoexCountryNotice = current.mcc;
+                    awdlCoexCountrySource = current.source;
+                    awdlCoexCountryPending = true;
+                    ++awdlCoexCountryPollFinds;
+                }
+            }
+            awdlCoexPublish();
+        }
+    }
+    if (running && awdlCoexCountryPending && awdlCoexCountryGen == sc->sc_generation &&
+        (!awdlCoexCountryRetryUS || awdlUptimeUS() >= awdlCoexCountryRetryUS) &&
+        (!ItlAWDL::countryNoticeUsable(awdlCoexCountryNotice, awdlCoexCountrySource) ||
+         ItlAWDL::mccEchoDue(awdlCoexCountryAnswers != 0, mccUptimeSeconds(), awdlCoexCountryAnswerSeconds)))
+        that->awdlCoexCountryAnswer(sc);
+    if (running && !awdlStopping && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation)
+        that->awdlCoexRetarget(sc);
+    if (awdlSchedSp && awdlSchedSpOff && awdlSchedResumeAtUS && running && !awdlStopping && awdlCoexAdded &&
+        awdlCoexGeneration == sc->sc_generation)
+        awdlSchedResumeCheck(sc->sc_generation);
+    {   // the Wi-Fi network's channel and width for ITLAWDLPeerTraffic
+        const struct ieee80211_node *bss = ic->ic_bss;
+        const bool joined = running && bss && bss->ni_chan && bss->ni_chan != IEEE80211_CHAN_ANYC;
+        awdlDiagWifiChannel = joined ? ieee80211_chan2ieee(ic, bss->ni_chan) : 0;
+        awdlDiagWifiWidth = joined ? awdlChwMHz(bss->ni_chw) : 0;
+    }
+    if (awdlSchedSp && !awdlSchedSpOff && running && !awdlStopping && awdlCoexAdded &&
+        awdlCoexGeneration == sc->sc_generation)
+        that->awdlSchedSpTick(sc);
+    if (itlFwCrashRec)
+        itlFwDiagPublish();
+    if (running && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation) {
+        if (!awdlCoexTxStaAdded && awdlCoexTxSetupTried < kAwdlCoexTxSetupTries &&
+            awdlCoexBrokenGeneration != sc->sc_generation) {
+            ++awdlCoexTxSetupTried;
+            (void)that->awdlCoexTxSetup(sc);
+        }
+        const uint64_t watchNowUS = awdlUptimeUS();
+        if (awdlCoexTxStaAdded && awdlCoexInFlight &&
+            watchNowUS - awdlCoexInFlightUS > (awdlSchedSyncTxGated() ? 3000000ULL :
+                                                kAwdlCoexTxStuckUS) &&
+            (!awdlCoexLastCompletionUS || watchNowUS - awdlCoexLastCompletionUS > 1000000ULL ||
+             watchNowUS - awdlCoexInFlightUS > 5000000ULL)) {
+            // A late completion for this frame no longer matches the pending one.
+            awdlCoexInFlight = false;
+            awdlCoexPendingSlot = -1;
+            ++awdlCoexTxStuck;
+            const bool halt = ++awdlCoexStuckStreak >= 3;
+            if (halt) {
+                awdlCoexTxHalted = true;
+                // Three stalls with no completion: the queue may be wedged. Flush and remove the listener's
+                // station and queue (descriptors included); setup then rebuilds them, within its try limit.
+                // If the firmware doesn't confirm, quarantine until it restarts.
+                const int wedgedGen = sc->sc_generation;
+                const uint32_t wedgedTok = awdlCoexToken;
+                const int teardownErr = that->awdlCoexTxTeardown(sc);
+                if (wedgedGen == sc->sc_generation) {
+                    if (teardownErr)
+                        awdlCoexBrokenGeneration = wedgedGen;
+                    else if (wedgedTok == awdlCoexToken)
+                        ++awdlCoexWedgedRebuilds;
+                    awdlCoexStuckStreak = 0;
+                }
+            } else {
+                ++awdlCoexTxPauses;
+                awdlCoexTxPauseUntilUS = watchNowUS + 500000ULL;
+            }
+            {
+                const auto &haltRing = sc->txq[awdlCoexQueue >= 0 ? awdlCoexQueue : 0];
+                snprintf(awdlCoexFaultSnapshot, sizeof(awdlCoexFaultSnapshot),
+                         "%s queue %d token %u gen %d last-ssn %u tail %d queued %d last-slot %d streak %u "
+                         "pending-ms %u last-completion-ms %u",
+                         halt ? "halt" : "pause", awdlCoexQueue, awdlCoexToken, sc->sc_generation, awdlCoexLastSsn,
+                         haltRing.tail, haltRing.queued, awdlCoexLastSlot, awdlCoexStuckStreak,
+                         unsigned((watchNowUS - awdlCoexInFlightUS) / 1000),
+                         awdlCoexLastCompletionUS ? unsigned((watchNowUS - awdlCoexLastCompletionUS) / 1000) : 0xffffffffU);
+            }
+            awdlCoexPublish();
+        }
+        // Setup waits on the firmware; detach or a RUN exit may have come meanwhile.
+        // With the data pump the task runs every few milliseconds; sync frames keep their own pace.
+        const uint64_t taskNowUS = awdlUptimeUS();
+        // Sync pacing. While data moves, every 100 ms. While idle, every 45 ms as dedicated mode did
+        // (kSyncIdleIntervalUS), and with -itlawdlawsync also at the start of the phone's AWs on our channel,
+        // at most one per 8 ms (iface106): an idle phone is reliably awake only then.
+        const bool coexDataActive = awdlCoexLastDataUS && taskNowUS - awdlCoexLastDataUS < 1000000ULL;
+        awdlCoexScheduleCalibrated = awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.calibrated &&
+            awdlCoexPeerSchedule.fresh(taskNowUS);
+        const uint64_t sinceSync = taskNowUS - awdlCoexLastSyncUS;
+        const bool awTimingUsable = (awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.known() &&
+                                     awdlCoexPeerSchedule.fresh(taskNowUS)) ||
+            (awdlCoexAwSyncAssume && awdlCoexScheduleCurrent() &&
+             awdlCoexPeerSchedule.timingUsable(taskNowUS, true));
+        const bool awTimed = awdlCoexData && awdlAwSync && !coexDataActive && sinceSync >= kAwdlAwSyncMinGapUS &&
+            awTimingUsable &&
+            awdlCoexPeerSchedule.inPresentAwStart(taskNowUS, kAwdlAwSyncWindowUS, awdlCoexAwSyncAssume);
+        // a waiting unicast MI makes a sync frame due in the peer's AW (see awdlUmi).
+        int umiKind = 0;   // 1 in the peer's AW, 2 untimed, 3 held too long
+        if (awdlUmi && itlAWDLUmiPending && sinceSync >= kAwdlAwSyncMinGapUS) {
+            uint32_t into = 0;
+            bool present = false;
+            const bool timed = awdlMcastAwPosition(taskNowUS, &into, &present);
+            const uint64_t at = itlAWDLUmiAtUS;
+            if (!timed)
+                umiKind = 2;
+            else if (present && into < kAwdlMcastWindowUS)
+                umiKind = 1;
+            else if (at && taskNowUS > at && taskNowUS - at > kAwdlMcastMaxHoldUS)
+                umiKind = 3;
+        }
+        const bool miDueNow = awdlMiDue(taskNowUS) && sinceSync >= 2000;   // the MI at once
+        const bool syncDue = !awdlCoexData || awTimed || umiKind || miDueNow ||
+            sinceSync >= (coexDataActive ? 100000ULL : ItlAWDL::kSyncIdleIntervalUS);
+        bool syncHold = false;
+        if (awdlSyncFirst && awdlCoexTxStaAdded && !awdlCoexInFlight && !awdlCoexTxHalted && !awdlStopping &&
+            awdlCoexAdded && taskNowUS >= awdlCoexTxPauseUntilUS && syncDue && awdlCoexQueue >= 0 &&
+            awdlCoexQueue < int(nitems(sc->txq)) && sc->txq[awdlCoexQueue].queued > 0 &&
+            awdlSchedFollowTxWindow(taskNowUS)) {
+            if (!awdlSyncFirstHoldSinceUS) {
+                awdlSyncFirstHoldSinceUS = taskNowUS;
+                ++awdlSyncFirstHolds;
+            }
+            if (taskNowUS - awdlSyncFirstHoldSinceUS < kAwdlSyncFirstMaxHoldUS) {
+                syncHold = true;
+                ++awdlSyncFirstHeldTicks;
+            } else {
+                ++awdlSyncFirstTimeouts;
+            }
+        }
+        if (!syncHold && awdlSyncFirstHoldSinceUS) {
+            const uint64_t held = taskNowUS - awdlSyncFirstHoldSinceUS;
+            if (held > awdlSyncFirstHoldMaxUS)
+                awdlSyncFirstHoldMaxUS = held;
+            awdlSyncFirstHoldSinceUS = 0;
+        }
+        if (!syncHold && awdlCoexTxStaAdded && !awdlCoexInFlight && !awdlCoexTxHalted && !awdlStopping && awdlCoexAdded &&
+            taskNowUS >= awdlCoexTxPauseUntilUS && syncDue && awdlSchedFollowTxWindow(taskNowUS)) {
+            awdlCoexLastSyncUS = taskNowUS;
+            if (awdlSchedSyncTxGated())
+                ++awdlSchedSyncTxInSession;
+            if (awTimed)
+                ++awdlCoexAwSyncFrames;
+            else if (awdlCoexData && !coexDataActive)
+                ++awdlCoexIdleSyncFrames;
+            if (umiKind) {
+                ++(umiKind == 1 ? awdlUmiInAw : umiKind == 2 ? awdlUmiUntimed : awdlUmiLate);
+                itlAWDLUmiGo = 1;
+            }
+            that->awdlCoexTxSend(sc);
+            itlAWDLUmiGo = 0;
+            if (umiKind)
+                awdlSchedSpPublish();
+        }
+        if (awdlSchedCh6Tx)
+            that->awdlCh6TxSend(sc, awdlUptimeUS());
+        if (awdlCoexData && !awdlStopping && awdlCoexAdded) {
+            that->awdlCoexBaHandle(sc);
+            that->awdlCoexBaPauseStep(sc);
+            for (unsigned i = 1; i < awdlPeerSlotsUsable; ++i)
+                that->awdlCoexPeerPauseStep(sc, awdlPeers[i]);
+            that->awdlCoexDataPump(sc);
+            that->awdlSchedSecondMgmtStep(sc);   // step 2d: held Block Ack answers, on the second channel
+        }
+        that->awdlAirtimeSample(sc);
+        if (awdlCoexBaTraceEnabled && !awdlStopping && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation) {
+            const uint64_t now = awdlUptimeUS();
+            if (now - awdlCoexBaTimelineLastUS >= 50000ULL) {
+                awdlCoexBaTimelineLastUS = now;
+                const int queue = awdlPeer.txQueue;
+                const bool hasQueue = queue >= 0 && queue < int(nitems(sc->txq));
+                const bool scheduleUsable = awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.known() &&
+                    awdlCoexPeerSchedule.eawUS && awdlCoexPeerSchedule.fresh(now);
+                const auto &last = awdlCoexBaLastRefillSample;
+                const bool sameQueue = hasQueue && last.queue == queue && last.generation == uint32_t(sc->sc_generation) &&
+                    last.listener == awdlCoexToken && last.peer == awdlPeer.epoch;
+                const uint8_t flags = (hasQueue ? 1U : 0U) | (awdlPeer.txBulk.bulk ? 2U : 0U) |
+                    (awdlPeer.pause.paused ? 4U : 0U) | (scheduleUsable ? 8U : 0U) |
+                    (scheduleUsable && awdlCoexPeerSchedule.shouldPause(now) ? 16U : 0U) |
+                    (awdlCoexTxHalted ? 32U : 0U) | (awdlCoexMovePending ? 64U : 0U) |
+                    (awdlCoexBaRefillEnabled ? 128U : 0U);
+                auto &timeline = awdlCoexBaTimeline;
+                timeline.entries[timeline.count++ % CoexBaTimeline::capacity] = {
+                    now, sameQueue ? last.uptimeUS : 0, uint32_t(sc->sc_generation), awdlCoexToken,
+                    awdlPeer.epoch, awdlCoexBaTxNotifs, awdlCoexBaTxAcked, awdlCoexBaRefillFrames,
+                    awdlCoexBaEmptyWithReady, awdlCoexBaEmptyNoReady,
+                    uint16_t(itlAWDLTransmitQueued(that->getController())),
+                    uint16_t(hasQueue ? sc->txq[queue].queued : 0),
+                    uint16_t(sameQueue ? last.host : 0), uint16_t(sameQueue ? last.reclaimed : 0),
+                    uint16_t(sameQueue ? last.refilled : 0), flags, uint8_t(awdlCoexChannel), awdlCoexBaRefillKicks
+                };
+                if (now - awdlCoexBaTimelinePublishedUS >= 1000000ULL) {
+                    const size_t size = offsetof(CoexBaTimeline, entries) +
+                        MIN(timeline.count, CoexBaTimeline::capacity) * sizeof(CoexBaTimelineEntry);
+                    if (auto *data = OSData::withBytes(&timeline, size)) {
+                        if (IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLCoexBaTimeline", data))
+                            awdlCoexBaTimelinePublishedUS = now;
+                        data->release();
+                    }
+                }
+            }
+        }
+        const uint64_t publishNow = awdlUptimeUS();
+        if (!awdlStopping && publishNow - awdlCoexLastRoutinePublishUS >= 1000000ULL) {
+            awdlCoexLastRoutinePublishUS = publishNow;
+            awdlCoexPublish();
+        }
+    }
+    if (!awdlStopping) {
+        // Every 2 ms while data moved in the last second, otherwise the sync period.
+        const uint64_t timerNowUS = awdlUptimeUS();
+        const bool dataActive = awdlCoexData && awdlCoexLastDataUS && timerNowUS - awdlCoexLastDataUS < 1000000ULL;
+        unsigned nextMS = dataActive ? 2 : (awdlCoexData ? 20 : unsigned(kAwdlCoexTxPeriodMS));
+        if (awdlCoexBaPeerPauseEnabled && running && awdlCoexGeneration == sc->sc_generation &&
+            (awdlPeer.pause.paused || (awdlPeer.bulk.active && awdlCoexScheduleCurrent())))
+            nextMS = 1;
+        if (awdlCoexGate && awdlCoexGateSinceUS && running && awdlCoexGeneration == sc->sc_generation)
+            nextMS = 1;  // Holding for the phone: look again as soon as it may be back.
+        if (running && awdlCoexGeneration == sc->sc_generation && awdlCoexData && awdlAwSync &&
+            !dataActive && awdlCoexScheduleCurrent()) {
+            // Wake for the phone's next AW on our channel, not just every 20 ms.
+            const uint64_t untilAW = awdlCoexPeerSchedule.usUntilPresentAw(timerNowUS, awdlCoexAwSyncAssume);
+            if (untilAW)
+                nextMS = MIN(nextMS, MAX(1U, unsigned(untilAW / 1000)));
+        }
+        if (awdlSlotDiag && timerNowUS >= awdlSlotNextPublishUS) {
+            awdlSlotNextPublishUS = timerNowUS + 2000000ULL;
+            awdlSlotDiagPublish();
+        }
+        if (awdlFrameDump && timerNowUS >= awdlFrameDumpNextPublishUS) {
+            awdlFrameDumpNextPublishUS = timerNowUS + 1000000ULL;
+            awdlFrameDumpPublish();
+        }
+        // one RX-outcome sample per second while running.
+        if (awdlRxLoss && (!awdlRxLastSampleUS || timerNowUS - awdlRxLastSampleUS >= 1000000ULL)) {
+            const uint32_t now[11] = {awdlCoexAwdlData, awdlCoexDataRxDelivered,
+                awdlCoexDataRxOffChannel + awdlCoexDataRxUnknownPeer + awdlCoexDataRxMalformed + awdlCoexDataRxNotCopied,
+                itlAWDLRxDelivered, itlAWDLRxNotOurs,
+                itlAWDLRxAllocFail + itlAWDLRxPrepFail + itlAWDLRxCopyFail + itlAWDLRxQueueFail,
+                itlAWDLRxParseBad, itlAWDLRxSelf, itlAWDLRxDisabled, awdlCoexDataRxNotCopied, 0};
+            if (awdlRxLastSampleUS) {
+                const AwdlRxSecond sec{uint32_t(timerNowUS / 1000000ULL), now[0] - awdlRxLast[0], now[1] - awdlRxLast[1],
+                                       now[2] - awdlRxLast[2], now[3] - awdlRxLast[3], now[4] - awdlRxLast[4],
+                                       now[5] - awdlRxLast[5]};
+                if (sec.heard || sec.ok || sec.notOurs || sec.fails) {
+                    awdlRxSeconds[awdlRxSecondsNext++ % 30] = sec;
+                    char t[1200] = {};
+                    size_t u = 0;
+                    awdlAppendFmt(t, sizeof(t), u, "totals: handed %u refused %u (not copied %u); awdl0 ok %u "
+                        "not ours %u fails %u (alloc %u prep %u copy %u queue %u) parse %u self %u off %u; other ext/presence %u "
+                        "(last %u/%u); last s [up s: heard/handed/refused -> ok/notours/fails]:", now[1], now[2], now[9],
+                        now[3], now[4], now[5], itlAWDLRxAllocFail, itlAWDLRxPrepFail, itlAWDLRxCopyFail, itlAWDLRxQueueFail,
+                        now[6], now[7], now[8], itlAWDLRxMetaOther, itlAWDLRxMetaLast >> 8, itlAWDLRxMetaLast & 255);
+                    const uint32_t count = awdlRxSecondsNext < 30 ? awdlRxSecondsNext : 30;
+                    for (uint32_t k = 0; k < count && u + 1 < sizeof(t); ++k) {
+                        const AwdlRxSecond &e = awdlRxSeconds[(awdlRxSecondsNext - count + k) % 30];
+                        awdlAppendFmt(t, sizeof(t), u, " %u: %u/%u/%u -> %u/%u/%u", e.upS, e.heard, e.handed,
+                                      e.refused, e.ok, e.notOurs, e.fails);
+                    }
+                    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLRxLoss", t);
+                }
+            }
+            memcpy(awdlRxLast, now, sizeof(awdlRxLast));
+            awdlRxLastSampleUS = timerNowUS;
+        }
+        // wake at the follower's session end, then every 1 ms for up to 10 ms until the next one is asked for.
+        if (awdlSchedHandover && awdlSchedSpPlannedEndUS && running && awdlCoexGeneration == sc->sc_generation) {
+            const uint64_t end = awdlSchedSpPlannedEndUS;
+            if (timerNowUS < end) {
+                const unsigned untilEnd = MAX(1U, unsigned((end - timerNowUS) / 1000));
+                if (untilEnd < nextMS) {
+                    nextMS = untilEnd;
+                    ++awdlSchedHandoverWakes;
+                }
+            } else if (timerNowUS - end < 10000) {
+                nextMS = 1;
+            }
+        }
+        timeout_add_msec(&awdlCoexTxTimer, nextMS);
+    }
+}
+
+// Sends what macOS queued on awdl0 out the listener's queue, keeping room in the ring for sync frames.
+// One airtime sample for slot 0's peer (see AWDLAirtime.hpp for the states). awdl0's queue can only be read in the
+// gate, so a call outside it is counted and skipped.
+void ItlIwx::
+awdlAirtimeSample(struct iwx_softc *sc)
+{
+#if defined(ITL_AWDL_NATIVE)
+    if (!awdlAirtime)
+        return;
+    if (!getMainWorkLoop() || !getMainWorkLoop()->inGate()) {
+        ++awdlAirtimeOutOfGate;
+        return;
+    }
+    // The slot measured: slot 0's peer, else the first further slot with a station (-itlawdlmultipeer), so a
+    // phone in a later slot is measured by the same rules.
+    ItlAWDL::PeerSlot *m = awdlPeer.added ? &awdlPeer : nullptr;
+    for (unsigned i = 1; !m && i < awdlPeerSlotsUsable; ++i)
+        if (awdlPeers[i].added)
+            m = &awdlPeers[i];
+    if (!awdlCoexAdded || !m || awdlCoexGeneration != sc->sc_generation || awdlStopping) {
+        awdlAirtimeMeter.restart();
+        return;
+    }
+    if (awdlAirtimeGen != sc->sc_generation || !ItlAWDL::sameAddress(awdlAirtimePeer, m->addr)) {
+        awdlAirtimeMeter.restart();
+        awdlAirtimeGen = sc->sc_generation;
+        memcpy(awdlAirtimePeer, m->addr, sizeof(awdlAirtimePeer));
+    }
+    awdlAirtimeSlot = uint8_t(m - awdlPeers);
+    const uint64_t now = awdlUptimeUS();
+    ItlAWDL::AirtimeSample s;
+    // On the AWDL channel: inside the follower's session when sessions decide it, else always.
+    s.localWindow = !awdlSchedSyncTxGated() ||
+        (awdlSchedSpActive && awdlSchedSpStartUS && awdlSchedSpMacId == kAwdlSchedHandleMacId &&
+         awdlSchedSpStartUS <= now && awdlSchedSpStartUS + uint64_t(awdlSchedSpCurDurTU) * 1024 > now);
+    const ItlAWDL::PeerSchedule *schedule = awdlSlotSchedule(*m);
+    s.peerAvailable = !schedule || !schedule->shouldPause(now);
+    s.hostReady = itlAWDLTransmitQueued(getController()) > 0 || (m != &awdlPeer && !awdlPeerHold[m - awdlPeers].empty());
+    const bool aggQueue = m->txQueue >= 0 && m->txQueue < int(nitems(sc->txq));
+    const bool listenQueue = awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq));
+    s.firmwareQueued = (aggQueue && sc->txq[m->txQueue].queued > 0) ||
+        (listenQueue && sc->txq[awdlCoexQueue].queued > 0);
+    const bool gateHeld = m == &awdlPeer ?
+        awdlCoexGateSinceUS && awdlCoexGateLimitUS && now - awdlCoexGateSinceUS < awdlCoexGateLimitUS :
+        m->gateSinceUS && m->gateLimitUS && now - m->gateSinceUS < m->gateLimitUS;
+    s.policyAllows = now >= awdlCoexTxPauseUntilUS && !m->pause.paused && !awdlCoexTxHalted &&
+        !awdlCoexMovePending && !gateHeld;
+    (void)awdlAirtimeMeter.sample(now, s, m->txBulk.bulk);
+#endif
+}
+
+void ItlIwx::
+awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
+{
+    awdlAirtimeSample(sc);
+#if defined(ITL_AWDL_NATIVE)
+    struct ieee80211com *ic = &sc->sc_ic;
+    const int gen = sc->sc_generation;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    if (!awdlCoexData || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != gen || awdlCoexTxHalted ||
+        awdlStopping || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) || !in || !in->in_phyctxt ||
+        ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_STA)
+        return;
+    if (awdlUptimeUS() < awdlCoexTxPauseUntilUS) {
+        (void)itlAWDLServiceTransmit(getController());
+        return;
+    }
+    if (awdlSyncFirst && awdlSyncFirstHoldSinceUS) {   // a sync frame waits for the ring to drain
+        ++awdlSyncFirstPumpSkips;
+        return;
+    }
+    ++awdlCoexDataPumps;
+    // The firmware's regulatory decision stands: nothing starts on a channel it doesn't allow.
+    struct ieee80211_channel *listen = awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
+        in->in_phyctxt->channel;
+    if (!awdlCoexChannelEligible(ic, listen, "data", gen)) {
+        if (awdlSchedSecond && awdlSchedSecondTuned && awdlSchedSecondTx && !awdlSchedSecondSwitching &&
+            !awdlSchedSecondDraining)
+            ++awdlSchedSecondTxNearEnd;   // a visit, but in its last few ms (or not yet sent for)
+        (void)itlAWDLServiceTransmit(getController());
+        return;
+    }
+    // -itlschedsecondtx: on the second channel, the peers whose own schedule has them there now. Everyone else's
+    // frames, group frames included, stay parked in awdl0's queue until the listener is back.
+    const bool away = awdlSchedSecond && awdlSchedSecondTuned;
+    if (away) {
+        const uint64_t passNowUS = awdlUptimeUS();
+        const uint8_t tuned = uint8_t(ieee80211_chan2ieee(ic, awdlSchedSecondTuned));
+        awdlSchedSecondPass.clear();
+        awdlSchedSecondPass.active = true;
+        if (awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.channelAt(passNowUS) == tuned)
+            (void)awdlSchedSecondPass.add(awdlCoexSchedPeer);
+        for (unsigned i = 1; i < awdlPeerSlotsUsable; ++i)
+            if (awdlPeerScheduleCurrent(awdlPeers[i]) && awdlPeers[i].schedule.channelAt(passNowUS) == tuned)
+                (void)awdlSchedSecondPass.add(awdlPeers[i].addr);
+        if (awdlSchedSecondPass.count > awdlSchedSecondPassPeak)
+            awdlSchedSecondPassPeak = awdlSchedSecondPass.count;
+        if (!awdlSchedSecondPass.count) {
+            // Nobody to send to here: leave awdl0's queue as it is, as a listen-only visit does. Parking every
+            // frame for the visit filled the park ring (2048) under bulk traffic; back home, the iPhone's frames
+            // held by its schedule then kept it full and a held frame at the head stopped everything behind it,
+            // the Mac's mDNS answers included (iPhone: resolve failed, NWError -65553).
+            ++awdlSchedSecondTxIdle;
+            (void)itlAWDLServiceTransmit(getController());
+            return;
+        }
+    } else if (awdlSchedSecondPass.active) {
+        awdlSchedSecondPass.clear();
+    }
+    const ItlAWDL::TxPassList *pass = away ? &awdlSchedSecondPass : nullptr;
+    const struct iwx_tx_ring &ring = sc->txq[awdlCoexQueue];
+    const bool aggregate = awdlPeer.txState == kCoexBaTxAgreed && awdlPeer.txBulk.bulk && awdlPeer.added &&
+        awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq));
+    // Eligible for the aggregate queue at all: agreed with the peer whose station exists. Payload frames
+    // use it before bulk is declared, so the paused-full guard below has to cover that case too.
+    const bool aggregateEligible = awdlPeer.txState == kCoexBaTxAgreed && awdlPeer.added &&
+        awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq));
+    // iface161 send gate; see awdlCoexGate. It replaces -itlawdlcoexawhold, which held everything and only
+    // with a calibrated schedule.
+    // The schedule peer may be a further slot's (slot 0 empty or someone else's): that slot has its own gate and
+    // pause, which let its bulk send through (awdlPeerGateClosed, awdlCoexPeerPauseStep). Slot 0's gate would
+    // hold its frames through a bulk send, as slot 0's own never does once aggregated.
+    const bool schedPeerOwnSlot = awdlPeerSlotsUsable > 1 &&
+        ItlAWDL::addedSlotFor(awdlPeers + 1, awdlPeerSlotsUsable - 1, awdlCoexSchedPeer);
+    bool gateClosed = false;
+    if (awdlCoexGate && !aggregate && !away && !schedPeerOwnSlot && awdlCoexScheduleCurrent()) {
+        const uint64_t gateNowUS = awdlUptimeUS();
+        const bool dozing = awdlCoexPeerSchedule.presentEntries() <= ItlAWDL::kPeerDozeMaxEntries &&
+            (!awdlCoexSchedPeerRxUS || gateNowUS - awdlCoexSchedPeerRxUS > kAwdlGateAwakeUS);
+        const auto gate = awdlCoexPeerSchedule.sendGate(gateNowUS, dozing, kAwdlGateAwWindowUS);
+        if (gate == ItlAWDL::PeerSchedule::SendGate::Open) {
+            awdlCoexGateSinceUS = 0;
+            awdlCoexGateKind = 0;
+        } else {
+            const uint8_t kind = uint8_t(gate);
+            if (!awdlCoexGateSinceUS || kind != awdlCoexGateKind) {
+                if (!awdlCoexGateSinceUS)
+                    ++awdlCoexGateHolds;
+                awdlCoexGateSinceUS = gateNowUS;
+                awdlCoexGateKind = kind;
+                // Away: through the away run (450 ms ceiling). Doze: until the next AW start, with 2 ms spare.
+                awdlCoexGateLimitUS = gate == ItlAWDL::PeerSchedule::SendGate::Away ?
+                    awdlCoexPeerSchedule.pauseLimitUS(gateNowUS) : awdlCoexPeerSchedule.awUS() + 2000;
+            }
+            if (gateNowUS - awdlCoexGateSinceUS < awdlCoexGateLimitUS) {
+                gateClosed = true;
+                if (gate == ItlAWDL::PeerSchedule::SendGate::Away)
+                    ++awdlCoexGateAwayTicks;
+                else
+                    ++awdlCoexGateDozeTicks;
+            } else if (awdlCoexGateLimitUS) {
+                // The schedule still says no past its own limit: send rather than starve, until it opens.
+                ++awdlCoexGateForced;
+                awdlCoexGateLimitUS = 0;
+            }
+        }
+    } else if (!away) {   // a visit leaves the gate's state for home as it was
+        awdlCoexGateSinceUS = 0;
+        awdlCoexGateKind = 0;
+    }
+    if (!awdlCoexGate && awdlCoexAwHold && !aggregate && !away && !schedPeerOwnSlot && awdlCoexScheduleCurrent()) {
+        const uint64_t holdNowUS = awdlUptimeUS();
+        if (awdlCoexPeerSchedule.shouldPause(holdNowUS)) {
+            if (!awdlCoexHoldSinceUS) {
+                awdlCoexHoldSinceUS = holdNowUS;
+                awdlCoexHoldLimitUS = awdlCoexPeerSchedule.pauseLimitUS(holdNowUS);
+                ++awdlCoexHolds;
+            }
+            if (holdNowUS - awdlCoexHoldSinceUS < awdlCoexHoldLimitUS) {
+                ++awdlCoexHoldTicks;
+                (void)itlAWDLServiceTransmit(getController());
+                return;
+            }
+            // The limit passed with the schedule still saying away: send rather than starve. A new hold
+            // starts only after the peer is back.
+            if (awdlCoexHoldLimitUS) {
+                ++awdlCoexHoldForced;
+                awdlCoexHoldLimitUS = 0;
+            }
+        } else {
+            awdlCoexHoldSinceUS = 0;
+        }
+    }
+    // held multicast frames go at the peer's next AW start (or after 130 ms); a held copy only in a
+    // later AW than its original.
+    if (awdlMcastHeld && !away) {   // held multicast waits for home during a visit
+        uint32_t into = 0;
+        bool present = false;
+        const uint64_t mcNow = awdlUptimeUS();
+        const bool timed = awdlMcastAwPosition(mcNow, &into, &present);
+        const bool inWindow = timed && present && into < kAwdlMcastWindowUS;
+        unsigned kept = 0;
+        for (unsigned i = 0; i < awdlMcastHeld; ++i) {
+            mbuf_t m = awdlMcastHold[i];
+            const uint64_t age = mcNow - awdlMcastHoldUS[i];
+            const bool isCopy = awdlMcastHoldRepeat[i] == 2;
+            const bool due = isCopy ? (inWindow && age >= awdlCoexPeerSchedule.awUS()) || age > kAwdlMcastMaxHoldUS
+                                    : inWindow || !timed || age > kAwdlMcastMaxHoldUS;
+            if (!due || ring.queued >= 64 || awdlMiDue(mcNow)) {   // not ahead of a due MI
+                awdlMcastHold[kept] = m;
+                awdlMcastHoldUS[kept] = awdlMcastHoldUS[i];
+                awdlMcastHoldRepeat[kept] = awdlMcastHoldRepeat[i];
+                ++kept;
+                continue;
+            }
+            if (isCopy && !inWindow) {   // a copy that never found a later AW isn't worth sending late
+                mbuf_freem(m);
+                continue;
+            }
+            // A copy for a later present AW: after an in-AW send with -itlawdlmcastrepeat, and always after a
+            // send forced out while the peer was away, so at least one copy can be heard.
+            const bool forcedAway = !isCopy && timed && !inWindow;
+            if (!isCopy && (inWindow ? awdlMcastHoldRepeat[i] == 1 : forcedAway) &&
+                kept + (awdlMcastHeld - i) <= nitems(awdlMcastHold)) {
+                mbuf_t copy = nullptr;
+                if (!mbuf_dup(m, MBUF_DONTWAIT, &copy) && copy) {
+                    awdlMcastHold[kept] = copy;
+                    awdlMcastHoldUS[kept] = mcNow;
+                    awdlMcastHoldRepeat[kept] = 2;
+                    ++kept;
+                }
+            }
+            ++(isCopy ? awdlMcastRepeats : inWindow ? awdlMcastInAw : timed ? awdlMcastLate : awdlMcastUntimed);
+            if (itlSvcTimingOn())
+                XYLog("ITLSVC %llu mcast tx len %u %s after %llu ms: %u us into the AW, peer present %d\n",
+                      (unsigned long long)(mcNow / 1000), unsigned(mbuf_len(m)), isCopy ? "repeat" : "held",
+                      (unsigned long long)(age / 1000), unsigned(into), present ? 1 : 0);
+            auto *node = ieee80211_ref_node(ic->ic_bss);
+            awdlCoexSending = true;
+            awdlCoexSendingData = true;
+            const int err = iwx_tx(sc, m, node, EDCA_AC_BE, awdlCoexQueue);
+            awdlCoexSendingData = false;
+            awdlCoexSending = false;
+            if (err) {
+                ieee80211_release_node(ic, node);
+                ++awdlCoexDataTxErrors;
+                continue;
+            }
+            ++awdlCoexDataTx;
+            awdlCoexLastDataUS = awdlUptimeUS();
+        }
+        awdlMcastHeld = kept;
+    }
+    bool slot0Parked = false;
+    while (budget && ring.queued < 64 && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation && !awdlStopping) {
+        // The further slots' held frames go first, in order, as their queues drain (-itlawdlmultipeer).
+        if (awdlPeerSlotsUsable > 1) {
+            awdlCoexPeerHoldDrain(sc, budget);
+            if (!budget || !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation)
+                break;
+        }
+        // Leave output queued while the paused aggregate ring is full. Sending it on
+        // the listener's single-frame ring would defeat the peer-away pause.
+        if (aggregateEligible && awdlPeer.pause.paused &&
+            uint32_t(sc->txq[awdlPeer.txQueue].queued) >= awdlCoexBaTxQueuedCap() &&
+            awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.shouldPause(awdlUptimeUS())) {
+            if (!slot0Parked)
+                ++awdlCoexBaTxPausedFullDeferrals;
+            // With other peers (-itlawdlmultipeer) only slot 0's frames wait, all of them, and the others' still go.
+            // With one peer, or a closed gate for another peer, everything waits as before.
+            if (awdlPeerSlotsUsable <= 1 || (gateClosed && !ItlAWDL::sameAddress(awdlCoexSchedPeer, awdlPeer.addr)))
+                break;
+            slot0Parked = true;
+        } else {
+            slot0Parked = false;
+        }
+        // Keep payload on the aggregate path through a pause or a full ring. With awdlCoexOrder every
+        // unicast frame for that peer waits with it, so nothing overtakes on the single-frame queue.
+        const bool holdAggregatePayload = aggregateEligible && (awdlPeer.pause.paused ||
+            uint32_t(sc->txq[awdlPeer.txQueue].queued) >= awdlCoexBaTxQueuedCap());
+        mbuf_t next = nullptr;
+        // A pause is bounded (450 ms). A full queue isn't, so it holds short frames only while draining.
+        const bool draining = awdlPeer.txLastNotifUS && awdlUptimeUS() - awdlPeer.txLastNotifUS < 1000000ULL;
+        const bool holdEverySize = awdlCoexOrder && (awdlPeer.pause.paused || draining);
+        if (awdlCoexOrder && holdAggregatePayload && !holdEverySize)
+            ++awdlCoexOrderStalled;
+        // A closed gate holds every frame for the schedule peer; frames for others still go.
+        const uint8_t *holdFor = slot0Parked ? awdlPeer.addr : gateClosed ? awdlCoexSchedPeer :
+            holdAggregatePayload ? awdlPeer.addr : nullptr;
+        // A further slot whose own hold is full leaves its frames in awdl0's queue, parked in order as slot 0's are,
+        // instead of taking them here and dropping them (awdlPeerTxHoldDrops): a dropped frame costs a TCP or QUIC
+        // send its congestion window. They come back once the hold has room.
+        ItlAWDL::TxPassList holdList;
+        for (unsigned i = 1; i < awdlPeerSlotsUsable; ++i)
+            if (awdlPeers[i].added && awdlPeerHold[i].full())
+                (void)holdList.add(awdlPeers[i].addr);
+        if (holdList.count)
+            ++awdlPeerTxParkedFull;
+        if (itlAWDLBuildTransmit(getController(), &next, holdFor, slot0Parked || gateClosed || holdEverySize, pass,
+                                 holdList.count ? &holdList : nullptr) != kIOReturnSuccess ||
+            !next)
+            break;
+        --budget;
+        const uint8_t *nextBytes = static_cast<const uint8_t *>(mbuf_data(next));
+        const bool unicast = mbuf_len(next) >= 24 && !(nextBytes[4] & 1);
+        if (unicast)
+            awdlCoexPeerData(nextBytes + 4, awdlUptimeUS(), false);
+        // A further slot's peer (-itlawdlmultipeer) keeps its own count; slot 0's and the rest as before.
+        ItlAWDL::PeerSlot *own = unicast && awdlPeerSlotsUsable > 1 ?
+            ItlAWDL::addedSlotFor(awdlPeers + 1, awdlPeerSlotsUsable - 1, nextBytes + 4) : nullptr;
+        if (unicast && mbuf_len(next) >= 1200) {   // ITLAWDLPeerTraffic, any slot
+            if (ItlAWDL::PeerSlot *diag = own ? own : ItlAWDL::addedSlotFor(awdlPeers, 1, nextBytes + 4))
+                ++diag->diagTxBulk;
+        }
+        if (own) {
+            if (mbuf_len(next) >= 1200)
+                ++own->txFrames;
+            own->lastUS = own->dataTxUS = awdlUptimeUS();
+        } else if (unicast && awdlPeerSlotsUsable > 1 &&
+                   ((awdlPeer.added && !ItlAWDL::sameAddress(nextBytes + 4, awdlPeer.addr)) || awdlFirstPeerSlot())) {
+            // Bulk to a peer without a station while slot 0 is another's: a candidate for a further slot.
+            if (!ItlAWDL::sameAddress(nextBytes + 4, awdlTxCand)) {
+                memcpy(awdlTxCand, nextBytes + 4, sizeof(awdlTxCand));
+                awdlTxCandBulk = ItlAWDL::BaTxBulkState{};
+            }
+            if (mbuf_len(next) >= 1200)
+                ++awdlTxCandFrames;
+        } else if (unicast) {
+            if (!ItlAWDL::sameAddress(nextBytes + 4, awdlCoexTxDest)) {
+                memcpy(awdlCoexTxDest, nextBytes + 4, sizeof(awdlCoexTxDest));
+                awdlPeer.txBulk = ItlAWDL::BaTxBulkState{};
+            }
+            // Count payload-sized frames so incoming TCP ACK bursts do not start bulk TX.
+            if (mbuf_len(next) >= 1200)
+                ++awdlCoexTxDestFrames;
+            if (awdlPeer.added && ItlAWDL::sameAddress(nextBytes + 4, awdlPeer.addr))
+                awdlPeer.lastUS = awdlPeer.dataTxUS = awdlUptimeUS();
+        }
+        // Once a further slot's peer has agreed, all its unicast data takes its aggregation queue, in order:
+        // while the queue is full (or earlier frames still wait) it waits here too.
+        if (own && !mbuf_next(next) && nextBytes[0] == 0x08 && awdlPeerTxReady(*own, sc)) {
+            const unsigned slotIndex = awdlPeerIndex(*own);
+            // Outside bulk a short exchange waits for the peer's window, as slot 0's does behind the send gate.
+            if (!awdlPeerHold[slotIndex].empty() || own->pause.paused ||
+                uint32_t(sc->txq[own->txQueue].queued) >= awdlPeerTxCap(*own) ||
+                (!own->txBulk.bulk && awdlPeerGateClosed(*own, awdlUptimeUS()))) {
+                if (awdlPeerHold[slotIndex].push(next)) {
+                    ++awdlPeerTxHeld;
+                } else {
+                    mbuf_freem(next);
+                    ++awdlPeerTxHoldDrops;
+                }
+                continue;
+            }
+            // -itlawdlamsdutx: in bulk, packed with the next frame for this peer when it fits (both consumed if so).
+            const int packed = own->txBulk.bulk ? awdlCoexAmsduTry(sc, *own, next) : 0;
+            if (packed) {
+                own->aggFailStreak = 0;
+                if (budget)
+                    --budget;   // the second frame
+                continue;
+            }
+            if (awdlCoexPeerSendAgg(sc, *own, next)) {
+                own->aggFailStreak = 0;
+                continue;
+            }
+            // Couldn't aggregate it: it waits, in order, for the drain to try again (a copy sent singly now could
+            // overtake the frames already on the aggregation queue).
+            ++own->aggFailStreak;
+            ++awdlPeerTxAggRetries;
+            if (awdlPeerHold[slotIndex].push(next)) {
+                ++awdlPeerTxHeld;
+            } else {
+                mbuf_freem(next);
+                ++awdlPeerTxHoldDrops;
+            }
+            continue;
+        } else if (own && awdlPeerAggInFlight(*own, sc, awdlUptimeUS())) {
+            // The agreement ended (DELBA) with frames still on the peer's aggregation queue: later frames wait for
+            // them, so none overtakes on the single-frame queue.
+            ++awdlPeerTxOrderWaits;
+            if (awdlPeerHold[awdlPeerIndex(*own)].push(next)) {
+                ++awdlPeerTxHeld;
+            } else {
+                mbuf_freem(next);
+                ++awdlPeerTxHoldDrops;
+            }
+            continue;
+        } else if (own && awdlPeerGateClosed(*own, awdlUptimeUS())) {
+            // Not aggregated: a single frame for a further slot's peer waits for its availability window, as slot 0's
+            // do behind the send gate. Frames behind it for that peer wait with it.
+            if (awdlPeerHold[awdlPeerIndex(*own)].push(next)) {
+                ++awdlPeerTxHeld;
+            } else {
+                mbuf_freem(next);
+                ++awdlPeerTxHoldDrops;
+            }
+            continue;
+        } else if (own && !awdlPeerHold[awdlPeerIndex(*own)].empty()) {
+            // Earlier frames for this peer still wait: this one goes behind them.
+            if (awdlPeerHold[awdlPeerIndex(*own)].push(next)) {
+                ++awdlPeerTxHeld;
+            } else {
+                mbuf_freem(next);
+                ++awdlPeerTxHoldDrops;
+            }
+            continue;
+        }
+        const bool earlyPayload = aggregateEligible && !aggregate && mbuf_len(next) >= 1200;
+        // A short frame follows the peer's payload onto the aggregate queue while that queue still holds
+        // frames, or took one in the last 300 ms (the same test the pause uses), so order is kept there too.
+        const bool followAgg = awdlCoexOrder && aggregateEligible && !aggregate && !earlyPayload &&
+            (sc->txq[awdlPeer.txQueue].queued > 0 ||
+             (awdlPeer.txLastAggUS && awdlUptimeUS() - awdlPeer.txLastAggUS < 300000ULL));
+        if ((aggregate || earlyPayload || followAgg) && !awdlPeer.pause.paused &&
+            unicast && !mbuf_next(next) && nextBytes[0] == 0x08 &&
+            uint32_t(sc->txq[awdlPeer.txQueue].queued) < awdlCoexBaTxQueuedCap() &&
+            ItlAWDL::sameAddress(nextBytes + 4, awdlPeer.addr)) {
+            // -itlawdlamsdutx: in bulk, packed with the next frame for the peer when it fits (both consumed if so).
+            if (aggregate && awdlCoexAmsduTry(sc, awdlPeer, next)) {
+                if (budget)
+                    --budget;   // the second frame
+                continue;
+            }
+            // QoS data on TID 0 with our sequence, on the peer's aggregation queue, at firmware-chosen rates.
+            mbuf_t qos = nullptr;
+            if (!mbuf_getpacket(MBUF_DONTWAIT, &qos) && qos) {
+                const size_t qosLength = ItlAWDL::buildQosData(nextBytes, mbuf_len(next), kAwdlBaTxTid, awdlPeer.txSeq,
+                                                               static_cast<uint8_t *>(mbuf_data(qos)), mbuf_maxlen(qos));
+                if (qosLength) {
+                    mbuf_setlen(qos, qosLength);
+                    mbuf_pkthdr_setlen(qos, qosLength);
+                    auto *aggNode = ieee80211_ref_node(ic->ic_bss);
+                    awdlCoexBaSendingAgg = true;
+                    const int aggErr = iwx_tx(sc, qos, aggNode, EDCA_AC_BE, awdlPeer.txQueue);
+                    awdlCoexBaSendingAgg = false;
+                    if (!aggErr) {
+                        awdlPeer.txSeq = (awdlPeer.txSeq + 1) & 0xfff;
+                        ++awdlCoexBaTxFrames;
+                        awdlPeer.txLastAggUS = awdlUptimeUS();
+                        if (earlyPayload)
+                            ++awdlCoexBaEarlyAggFrames; // Counted only once the firmware took it.
+                        if (followAgg)
+                            ++awdlCoexOrderViaAgg;
+                        awdlCoexBaTxPeakQueued = MAX(awdlCoexBaTxPeakQueued, uint32_t(sc->txq[awdlPeer.txQueue].queued));
+                        ++awdlCoexDataTx;
+                        awdlCoexLastDataUS = awdlUptimeUS();
+                        mbuf_freem(next);
+                        continue;
+                    }
+                    ieee80211_release_node(ic, aggNode);
+                    ++awdlCoexBaTxSubmitErrors;
+                } else {
+                    mbuf_freem(qos);
+                }
+            }
+            // Couldn't aggregate it: it goes the single-frame way below.
+        }
+        // What still takes the single-frame queue for the Block Ack peer while its aggregate queue holds
+        // frames. With awdlCoexOrder this should stay near zero; without it, it counts the overtaking.
+        if (unicast && aggregateEligible && sc->txq[awdlPeer.txQueue].queued > 0 &&
+            ItlAWDL::sameAddress(nextBytes + 4, awdlPeer.addr))
+            ++awdlCoexOrderSingleBehindAgg;
+        if (!unicast && awdlMiDue(awdlUptimeUS()) && awdlMcastHeld < nitems(awdlMcastHold)) {
+            // multicast (mDNS announcements) waits behind the MI with the same change.
+            awdlMcastHold[awdlMcastHeld] = next;
+            awdlMcastHoldUS[awdlMcastHeld] = awdlUptimeUS();
+            awdlMcastHoldRepeat[awdlMcastHeld] = 0;
+            ++awdlMcastHeld;
+            ++awdlMiNowMcastHeld;
+            continue;
+        }
+        if (!unicast && (awdlMcastAw || itlSvcTimingOn())) {
+            uint32_t into = 0;
+            bool present = false;
+            const uint64_t mcNow = awdlUptimeUS();
+            const bool timed = awdlMcastAwPosition(mcNow, &into, &present);
+            const bool inWindow = timed && present && into < kAwdlMcastWindowUS;
+            if (awdlMcastAw && timed && !inWindow) {
+                if (awdlMcastHeld < nitems(awdlMcastHold)) {
+                    awdlMcastHold[awdlMcastHeld] = next;
+                    awdlMcastHoldUS[awdlMcastHeld] = mcNow;
+                    awdlMcastHoldRepeat[awdlMcastHeld] = awdlMcastRepeat ? 1 : 0;
+                    ++awdlMcastHeld;
+                    continue;   // sent by awdlMcastFlush at the peer's next AW
+                }
+                ++awdlMcastHoldFull;
+            }
+            if (awdlMcastAw && inWindow && awdlMcastRepeat && awdlMcastHeld < nitems(awdlMcastHold)) {
+                mbuf_t copy = nullptr;
+                if (!mbuf_dup(next, MBUF_DONTWAIT, &copy) && copy) {
+                    awdlMcastHold[awdlMcastHeld] = copy;
+                    awdlMcastHoldUS[awdlMcastHeld] = mcNow;
+                    awdlMcastHoldRepeat[awdlMcastHeld] = 2;   // 2 = a copy waiting for a later AW
+                    ++awdlMcastHeld;
+                }
+            }
+            if (!awdlMcastAw)
+                ++awdlMcastAsBefore;
+            else
+                ++(inWindow ? awdlMcastInAw : timed ? awdlMcastLate : awdlMcastUntimed);   // late = hold was full
+            static uint32_t mcLogged;
+            static uint64_t mcSecond;
+            if (mcNow - mcSecond >= 1000000) { mcSecond = mcNow; mcLogged = 0; }
+            if (itlSvcTimingOn() && mcLogged++ < 40)
+                XYLog("ITLSVC %llu mcast tx len %u %s: %u us into the AW, peer present %d\n",
+                      (unsigned long long)(mcNow / 1000), unsigned(mbuf_len(next)),
+                      !timed ? "untimed" : inWindow ? "in AW start" : "outside AW start", unsigned(into), present ? 1 : 0);
+        }
+        auto *node = ieee80211_ref_node(ic->ic_bss);
+        awdlCoexSending = true;
+        awdlCoexSendingData = true;
+        const int err = iwx_tx(sc, next, node, EDCA_AC_BE, awdlCoexQueue);
+        awdlCoexSendingData = false;
+        awdlCoexSending = false;
+        if (err) {
+            ieee80211_release_node(ic, node);
+            ++awdlCoexDataTxErrors;
+            continue;
+        }
+        ++awdlCoexDataTx;
+        awdlCoexLastDataUS = awdlUptimeUS();
+    }
+    // Hands macOS back its finished packets, so awdl0's ring keeps moving.
+    (void)itlAWDLServiceTransmit(getController());
+    if (awdlCoexOrder) {
+        const unsigned held = itlAWDLTransmitHeldShort(getController());
+        if (held)
+            awdlCoexOrderHeld = held;
+    }
+#endif
+}
+
+// Removes the phone's station, with its sessions and its aggregation queue. Returns nonzero if the firmware
+// may still hold it; BA is then quarantined for the generation.
+int ItlIwx::
+awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
+{
+    awdlPeer.requests.clear();
+    awdlPeer.answerLength = 0;
+    awdlPeer.macCached = false;
+    awdlPeer.uncachedUS = 0;
+    awdlPeerHoldFree(awdlPeerIndex(awdlPeer));
+    if (!awdlPeer.added)
+        return 0;
+    const int gen = sc->sc_generation;
+    awdlPeer.added = false;
+    awdlPeer.accepted = false;
+    awdlPeer.queueAllocPending = false;
+    awdlPeer.pause.paused = false;
+    awdlPeer.resumePending = false;
+    awdlPeer.bulk = ItlAWDL::PeerBulkState{};
+    awdlPeer.rxTids = 0;
+    awdlPeer.rxTidTeardown = 0;
+    awdlPeer.rxIdleTids = 0;
+    const int txQueue = awdlPeer.txQueue;
+    awdlPeer.txState = kCoexBaTxOff;
+    awdlPeer.txAmsduAgreed = false;
+    awdlPeer.amsduTlc = ItlAWDL::AmsduTlcState{};
+    awdlPeer.txQueue = -1;
+    awdlPeer.txBulk = ItlAWDL::BaTxBulkState{};
+    awdlPeer.txFailedUS = 0;
+    awdlPeer.aggFailStreak = 0;
+    // The single-frame rate is slot 0's peer's (it was learnt from its frames): another slot's removal leaves it.
+    if (&awdlPeer == &awdlPeers[0]) {
+        awdlCoexRateStep = 0;
+        awdlCoexRateWindowOK = awdlCoexRateWindowFailed = 0;
+    }
+    int flushErr = 0;
+    if (txQueue >= 0)
+        flushErr = iwx_flush_sta_tids(sc, awdlPeer.station, 0xffff);
+    if (gen != sc->sc_generation)
+        return 0;
+    struct iwx_rm_sta_cmd rm;
+    memset(&rm, 0, sizeof(rm));
+    rm.sta_id = awdlPeer.station;
+    const int rmErr = iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm);
+    if (gen != sc->sc_generation)
+        return 0;
+    // The ring is freed (with its node references) only when the firmware has let go of it.
+    if (txQueue >= 0 && txQueue < int(nitems(sc->txq)) && !flushErr && !rmErr) {
+        awdlCoexBaTxResetting = txQueue;
+        iwx_reset_tx_ring(sc, &sc->txq[txQueue]);
+        awdlCoexBaTxResetting = -1;
+    }
+    if (flushErr || rmErr)
+        awdlCoexBaFail(awdlPeer, gen);
+    ++awdlPeerSlotRemoves;
+    if (awdlSlotDiag)
+        awdlSlotDiagState.noteEvent(awdlUptimeUS(), 's', uint8_t(&awdlPeer - awdlPeers));
+    // Promiscuous receive comes back once no peer station is left.
+    if (!awdlPeerAnyAdded() &&
+        (awdlCoexBaFilterOff || (awdlCoexSameChannelProbe.applied || awdlCoexSameChannelProbe.restorePending))) {
+        awdlCoexBaFilterOff = false;
+        awdlCoexBaFilter = ItlAWDL::BaFilterState{};
+        if (awdlCoexAdded)
+            (void)awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
+    }
+    return flushErr ? flushErr : rmErr;
+}
+
+// Every slot's station, slot 0 first (each slot without one only drops its waiting requests). Returns the first
+// failure; stops if the firmware restarts meanwhile.
+int ItlIwx::
+awdlCoexBaRemoveAllPeers(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    int first = 0;
+    for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
+        const int err = awdlCoexBaRemovePeer(sc, awdlPeers[i]);
+        if (gen != sc->sc_generation)
+            return 0;
+        if (err && !first)
+            first = err;
+    }
+    return first;
+}
+
+void ItlIwx::
+awdlCoexStationTest(struct iwx_softc *sc)
+{
+    if (!awdlCoexStationTestEnabled || awdlCoexStationTestDone)
+        return;
+    for (unsigned i = 1; i < ItlAWDL::kMaxPeerSlots; ++i)
+        if (awdlPeers[i].added || !awdlPeers[i].requests.empty())
+            return;
+    awdlCoexStationTestDone = true;
+    const int gen = sc->sc_generation;
+    const unsigned stations = sc->sc_capa_num_stations > 0 ? unsigned(sc->sc_capa_num_stations) : 16U;
+    // From 5: station 4 is the scheduler's channel-6 station, which this test must never touch.
+    const unsigned first = ItlAWDL::kChannel6Station + 1U;
+    uint16_t added = 0;     // bit per station, from `first`
+    unsigned accepted = 0, tried = 0, firstFail = 0, removeFails = 0;
+    uint32_t failStatus = 0;
+    for (unsigned id = first; id < stations && id < first + 16U; ++id) {
+        struct iwx_add_sta_cmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.sta_id = uint8_t(id);
+        cmd.station_type = IWX_STA_LINK;
+        cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+        const uint8_t fake[6] = {0x02, 0x00, 0x00, 0x00, 0xfe, uint8_t(id)};
+        IEEE80211_ADDR_COPY(&cmd.addr, fake);
+        cmd.tid_disable_tx = htole16(0xffff);
+        cmd.station_flags = htole32(IWX_STA_FLG_FAT_EN_20MHZ | IWX_STA_FLG_MIMO_EN_MIMO2 | IWX_STA_FLG_MAX_AGG_SIZE_64K);
+        cmd.station_flags_msk = htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK |
+                                        IWX_STA_FLG_MAX_AGG_SIZE_MSK | IWX_STA_FLG_AGG_MPDU_DENS_MSK);
+        uint32_t status = IWX_ADD_STA_SUCCESS;
+        ++tried;
+        const int err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        if (gen != sc->sc_generation) {
+            snprintf(awdlCoexStationTestResult, sizeof(awdlCoexStationTestResult),
+                     "firmware restarted at station %u (%u of %u accepted before)", id, accepted, tried - 1);
+            return;
+        }
+        if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+            // A transport error leaves the station's existence unknown: remove it as well.
+            if (err)
+                added |= uint16_t(1U << (id - first));
+            if (!firstFail) {
+                firstFail = id;
+                failStatus = err ? 0x80000000U | uint32_t(err) : status;
+            }
+            break;
+        }
+        added |= uint16_t(1U << (id - first));
+        ++accepted;
+    }
+    for (unsigned id = first; id < first + 16U; ++id) {
+        if (!(added & (1U << (id - first))))
+            continue;
+        struct iwx_rm_sta_cmd rm;
+        memset(&rm, 0, sizeof(rm));
+        rm.sta_id = uint8_t(id);
+        const int err = iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm);
+        if (gen != sc->sc_generation)
+            return;
+        if (err)
+            ++removeFails;
+    }
+    if (removeFails)
+        awdlCoexBaFailedGen = gen;   // stations may be left behind: no Block Ack until the firmware restarts
+    snprintf(awdlCoexStationTestResult, sizeof(awdlCoexStationTestResult),
+             "firmware stations %u: accepted %u of %u from %u%s (first refused %u, status 0x%x); removal failures %u",
+             stations, accepted, tried, first, firstFail ? "" : ", none refused", firstFail, failStatus, removeFails);
+    IOLog("itlwm: AWDL station test: %s\n", awdlCoexStationTestResult);
+    awdlCoexPublish();
+}
+
+// The width the peer station and its rate control use: the listener's own context's with it, the station's
+// when the listener shares the station's binding (80 MHz for a 5 GHz station at 80 or 160 MHz, else 20).
+static int awdlCoexBaWidth(struct ieee80211com *ic)
+{
+    if (awdlCoexMultiActive)
+        return awdlCoexOwnWidth;
+    const struct ieee80211_node *ni = ic->ic_bss;
+    if (!ni || !ni->ni_chan || IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
+        return 20;
+    return ni->ni_chw == IEEE80211_CHAN_WIDTH_80 || ni->ni_chw == IEEE80211_CHAN_WIDTH_160 ? 80 : 20;
+}
+
+// Adds the slot's peer station for `peer`, bound to the listener. Nonzero on failure (awdlCoexBaFail).
+int ItlIwx::
+awdlCoexBaAddPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, const uint8_t *peer)
+{
+    const int gen = sc->sc_generation;
+    const int width = awdlCoexBaWidth(&sc->sc_ic);
+    // Each slot has its own station number whichever reset ran last (ItlAWDL::stationForSlot: 3, then 5 and up).
+    awdlPeer.station = ItlAWDL::stationForSlot(unsigned(&awdlPeer - awdlPeers));
+    struct iwx_add_sta_cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.sta_id = awdlPeer.station;
+    cmd.station_type = IWX_STA_LINK;
+    cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+    IEEE80211_ADDR_COPY(&cmd.addr, peer);
+    cmd.tid_disable_tx = htole16(0xffff);
+    cmd.station_flags = htole32((width == 80 ? IWX_STA_FLG_FAT_EN_80MHZ : IWX_STA_FLG_FAT_EN_20MHZ) |
+                                IWX_STA_FLG_MIMO_EN_MIMO2 |
+                                (awdlCoexBaTxEnabled && width == 80 ? IWX_STA_FLG_MAX_AGG_SIZE_1024K :
+                                 IWX_STA_FLG_MAX_AGG_SIZE_64K));
+    cmd.station_flags_msk = htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK | IWX_STA_FLG_MAX_AGG_SIZE_MSK |
+                                    IWX_STA_FLG_AGG_MPDU_DENS_MSK);
+    uint32_t status = IWX_ADD_STA_SUCCESS;
+    // The slot belongs to this peer while ADD_STA waits: other peers' requests go elsewhere, and this peer's own
+    // requests and DELBA find it (ItlAWDL::slotForRequest, ownedSlotFor).
+    memcpy(awdlPeer.addr, peer, sizeof(awdlPeer.addr));
+    ItlAWDL::CacheStations::begin(awdlPeer);
+    awdlPeer.adding = true;
+    const int err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+    awdlPeer.adding = false;
+    if (gen != sc->sc_generation)
+        return ECANCELED;
+    awdlCoexBaStatus = err ? 0x80000000U | uint32_t(err) : status;
+    if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+        // A transport failure doesn't say whether the station exists.
+        awdlCoexBaFail(awdlPeer, gen);
+        return err ? err : EIO;
+    }
+    awdlPeer.added = true;
+    ++awdlPeerSlotAdds;
+    awdlCacheStations.claim(awdlPeer);
+    awdlPeer.diagTxBulk = awdlPeer.diagRxBulk = 0;
+    awdlPeer.diagRxWidth = 0;
+    awdlPeer.diagRxChannel = 0;
+    if (awdlSlotDiag)
+        awdlSlotDiagState.noteEvent(awdlUptimeUS(), 'S', uint8_t(&awdlPeer - awdlPeers));
+    awdlPeer.txAsks = 0;
+    if (&awdlPeer != &awdlPeers[0]) {
+        awdlPeer.schedule.reset();
+        awdlPeer.scheduleToken = 0;
+        awdlPeer.scheduleRxUS = 0;
+        awdlPeer.gateSinceUS = awdlPeer.gateLimitUS = 0;
+        awdlPeer.gateKind = 0;
+    }
+    awdlPeer.width = uint32_t(width);
+    awdlPeer.accepted = false;
+    awdlPeer.txAmsduAgreed = false;
+    awdlPeer.amsduTlc = ItlAWDL::AmsduTlcState{};
+    awdlPeer.queueAllocPending = false;
+    ++awdlPeer.epoch;
+    awdlPeer.delbaWaitTid = -1;
+    memset(awdlPeer.rxTidLastUS, 0, sizeof(awdlPeer.rxTidLastUS));
+    awdlPeer.pause.paused = false;
+    awdlPeer.resumePending = false;
+    awdlPeer.resumeRetryUS = 0;
+    awdlPeer.resumeFailStreak = 0;
+    awdlPeer.pause.holdOffUntilUS = 0;
+    awdlPeer.bulk = ItlAWDL::PeerBulkState{};
+    ++awdlPeer.txToken;
+    awdlPeer.txRestUntilUS = 0;
+    awdlPeer.probeTried = 0;
+    awdlPeer.probeUntilUS = awdlPeer.lastRxPayloadUS = awdlPeer.txLastAggUS = 0;
+    awdlPeer.dataRxUS = awdlPeer.dataTxUS = 0;
+    memcpy(awdlPeer.addr, peer, sizeof(awdlPeer.addr));
+    awdlPeer.requests.keepPeer(peer);
+    awdlPeer.lastUS = awdlUptimeUS();
+    return 0;
+}
+
+// Sends one of our 33-byte Block Ack frames from the listener's queue, tagged as management.
+bool ItlIwx::
+awdlCoexSendMgmt(struct iwx_softc *sc, const uint8_t *frame, size_t length, uint8_t kind, bool visit)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    if (visit) {
+        // Step 2d: during an open visit with -itlschedsecondsync, to a peer on the pass list (there now).
+        if (!awdlSchedSecondSyncOpen() || length < 10 || !awdlSchedSecondPass.contains(frame + 4) ||
+            awdlUptimeUS() < awdlCoexTxPauseUntilUS)
+            return false;
+    } else if (awdlSchedSecondTxBlocked() || (awdlSchedSecond && awdlSchedSecondTuned) ||
+               awdlUptimeUS() < awdlCoexTxPauseUntilUS) {
+        return false;   // management and Block Ack frames wait for home
+    }
+    if (awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) || sc->txq[awdlCoexQueue].queued >= 64)
+        return false;
+    mbuf_t m = nullptr;
+    if (mbuf_getpacket(MBUF_DONTWAIT, &m) || !m)
+        return false;
+    if (mbuf_maxlen(m) < length) {
+        mbuf_freem(m);
+        return false;
+    }
+    memcpy(mbuf_data(m), frame, length);
+    mbuf_setlen(m, length);
+    mbuf_pkthdr_setlen(m, length);
+    auto *node = ieee80211_ref_node(ic->ic_bss);
+    awdlCoexSending = true;
+    awdlCoexSendingData = true;
+    awdlCoexSendingMgmt = kind;
+    // ADDBA: the dialog token. DELBA: the TID, from its parameter field.
+    awdlCoexSendingMgmtToken = kind == kCoexSlotDelba ? uint8_t(frame[27] >> 4) : (length > 26 ? frame[26] : 0);
+    const int err = iwx_tx(sc, m, node, EDCA_AC_BE, awdlCoexQueue);
+    awdlCoexSendingMgmt = 0;
+    awdlCoexSendingData = false;
+    awdlCoexSending = false;
+    if (err) {
+        ieee80211_release_node(ic, node);
+        return false;
+    }
+    return true;
+}
+
+// Step 2d (-itlschedsecondsync): during an open visit, a Block Ack answer held for a peer that is there now goes
+// out on this channel (the same answer, built and committed to the firmware at home). Its station and receive
+// session were set up at home; only the frame waits. A failed send retries after 5 ms, as at home after 20 ms.
+void ItlIwx::
+awdlSchedSecondMgmtStep(struct iwx_softc *sc)
+{
+#if defined(ITL_AWDL_NATIVE)
+    if (!awdlSchedSecondSyncOpen() || !awdlSchedSecondPass.active || !awdlSchedSecondPass.count ||
+        !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation || awdlCoexBaGen != sc->sc_generation)
+        return;
+    const uint64_t now = awdlUptimeUS();
+    for (unsigned i = 0; i < awdlPeerSlotsUsable && i < ItlAWDL::kMaxPeerSlots; ++i) {
+        ItlAWDL::PeerSlot &p = awdlPeers[i];
+        if (!p.added || !p.answerLength || now < p.answerRetryUS || !awdlSchedSecondPass.contains(p.addr))
+            continue;
+        if (awdlCoexSendMgmt(sc, p.answer, p.answerLength, kCoexSlotBaAnswer, true)) {
+            ++awdlCoexBaAnswers;
+            ++awdlSchedSecondAnswersSent;
+            p.answerLength = 0;
+        } else {
+            ++awdlCoexBaAnswerErrors;
+            p.answerRetryUS = now + 5000ULL;
+        }
+    }
+#endif
+}
+
+// Only the AWDL peer station's aggregate queue is paused. The listener's
+// management and single-frame queues, and the infrastructure station, stay live.
+void ItlIwx::
+awdlCoexBaPauseStep(struct iwx_softc *sc)
+{
+    if (!awdlCoexBaPeerPauseEnabled || !awdlPeer.added || !awdlCoexAdded || awdlPeer.resumePending ||
+        awdlCoexBaGen != sc->sc_generation || awdlCoexGeneration != sc->sc_generation)
+        return;
+
+    const uint64_t now = awdlUptimeUS();
+    const bool bulk = awdlPeer.bulk.note(now, awdlCoexBaTxFrames);
+    // While aggregate frames are moving: in bulk, or within 300 ms of an aggregate submission.
+    const bool aggActive = bulk || awdlPeer.txBulk.bulk ||
+        (awdlPeer.txLastAggUS && now - awdlPeer.txLastAggUS < 300000ULL);
+    // iface161: frames already in the aggregate queue are held through the phone's away time too.
+    const bool queuedForPeer = awdlCoexGate && awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq)) &&
+        sc->txq[awdlPeer.txQueue].queued > 0;
+    bool want = (aggActive || queuedForPeer) && awdlPeer.txState == kCoexBaTxAgreed &&
+        !awdlCoexMovePending && !awdlCoexTxHalted && awdlCoexScheduleCurrent() &&
+        awdlCoexPeerSchedule.shouldPause(now);
+    // Step 2b: on the second channel with the peer there, its frames may go (the pass list admits it too).
+    if (want && ItlAWDL::sameAddress(awdlCoexSchedPeer, awdlPeer.addr) &&
+        awdlSchedSecondPeerThere(&sc->sc_ic, awdlCoexPeerSchedule, now)) {
+        want = false;
+        if (awdlPeer.pause.paused)
+            ++awdlSchedSecondPeerHere;
+    }
+    const auto before = awdlPeer.pause;
+    const int change = awdlPeer.pause.step(want, now, awdlCoexPeerSchedule.pauseLimitUS(now));
+    if (!change)
+        return;
+    if (change > 0 && !aggActive)
+        ++awdlCoexGateQueuedPauses;
+
+    struct iwx_add_sta_cmd cmd = {};
+    cmd.sta_id = kAwdlBaStationId;
+    cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+    cmd.add_modify = IWX_STA_MODE_MODIFY;
+    cmd.station_flags = htole32(change > 0 ? IWX_STA_FLG_DISABLE_TX : 0);
+    cmd.station_flags_msk = htole32(IWX_STA_FLG_DISABLE_TX);
+    if (change > 0) {
+        if (iwx_send_cmd_pdu(sc, IWX_ADD_STA, IWX_CMD_ASYNC, sizeof(cmd), &cmd)) {
+            awdlPeer.pause = before;
+            ++awdlPeer.pause.commandErrors;
+        }
+        return;
+    }
+    // A resume must take: a station left with transmit disabled blocks everything to the peer. Confirmed
+    // with the firmware's status. The result applies only to the same listener, peer and generation it was
+    // sent for. A failure keeps the pause recorded and retries after 50 ms; after 5 in a row the peer
+    // station is retired, which removes its transmit state with it.
+    if (now < awdlPeer.resumeRetryUS) {
+        awdlPeer.pause = before;
+        return;
+    }
+    const int gen = sc->sc_generation;
+    const uint32_t tok = awdlCoexToken;
+    const uint32_t epoch = awdlPeer.epoch;
+    uint8_t peer[6];
+    memcpy(peer, awdlPeer.addr, sizeof(peer));
+    const auto resumed = awdlPeer.pause;
+    awdlPeer.pause = before;
+    awdlPeer.resumePending = true;
+    uint32_t status = IWX_ADD_STA_SUCCESS;
+    const int err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+    if (gen != sc->sc_generation || tok != awdlCoexToken || !awdlPeer.added || epoch != awdlPeer.epoch ||
+        !ItlAWDL::sameAddress(peer, awdlPeer.addr))
+        return; // A newer owner's state stands; removal or replacement already cleared the pause.
+    awdlPeer.resumePending = false;
+    if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+        ++awdlPeer.pause.commandErrors;
+        ++awdlCoexPauseResumeFailures;
+        awdlPeer.resumeRetryUS = awdlUptimeUS() + 50000ULL;
+        if (++awdlPeer.resumeFailStreak >= 5) {
+            awdlPeer.resumeFailStreak = 0;
+            ++awdlCoexResumeRetirements;
+            (void)awdlCoexBaRemovePeer(sc, awdlPeer);
+        }
+        return;
+    }
+    awdlPeer.pause = resumed;
+    awdlPeer.resumeFailStreak = 0;
+}
+
+// A further slot's aggregate queue, paused while its peer is away by its own schedule, as slot 0's is
+// (awdlCoexBaPauseStep): only the peer's station is paused, a resume is confirmed and retried, and after five
+// failed resumes the station is retired.
+void ItlIwx::
+awdlCoexPeerPauseStep(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
+{
+    if (!awdlCoexBaPeerPauseEnabled || !awdlPeer.added || !awdlCoexAdded || awdlPeer.resumePending ||
+        awdlCoexBaGen != sc->sc_generation || awdlCoexGeneration != sc->sc_generation ||
+        awdlPeer.failedGen == sc->sc_generation)
+        return;
+    const uint64_t now = awdlUptimeUS();
+    const bool bulk = awdlPeer.bulk.note(now, awdlPeer.txAggFrames);
+    const bool aggActive = bulk || awdlPeer.txBulk.bulk ||
+        (awdlPeer.txLastAggUS && now - awdlPeer.txLastAggUS < 300000ULL);
+    const bool queuedForPeer = awdlCoexGate && awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq)) &&
+        sc->txq[awdlPeer.txQueue].queued > 0;
+    const bool scheduled = awdlPeerScheduleCurrent(awdlPeer);
+    bool want = (aggActive || queuedForPeer) && awdlPeer.txState == kCoexBaTxAgreed &&
+        !awdlCoexMovePending && !awdlCoexTxHalted && scheduled && awdlPeer.schedule.shouldPause(now);
+    if (want && awdlSchedSecondPeerThere(&sc->sc_ic, awdlPeer.schedule, now)) {   // step 2b, as slot 0's
+        want = false;
+        if (awdlPeer.pause.paused)
+            ++awdlSchedSecondPeerHere;
+    }
+    const auto before = awdlPeer.pause;
+    const int change = awdlPeer.pause.step(want, now, scheduled ? awdlPeer.schedule.pauseLimitUS(now) :
+                                           ItlAWDL::kPeerPauseMaxUS);
+    if (!change)
+        return;
+    struct iwx_add_sta_cmd cmd = {};
+    cmd.sta_id = awdlPeer.station;
+    cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+    cmd.add_modify = IWX_STA_MODE_MODIFY;
+    cmd.station_flags = htole32(change > 0 ? IWX_STA_FLG_DISABLE_TX : 0);
+    cmd.station_flags_msk = htole32(IWX_STA_FLG_DISABLE_TX);
+    if (change > 0) {
+        if (iwx_send_cmd_pdu(sc, IWX_ADD_STA, IWX_CMD_ASYNC, sizeof(cmd), &cmd)) {
+            awdlPeer.pause = before;
+            ++awdlPeer.pause.commandErrors;
+        } else {
+            ++awdlPeerPauses;
+        }
+        return;
+    }
+    if (now < awdlPeer.resumeRetryUS) {
+        awdlPeer.pause = before;
+        return;
+    }
+    const int gen = sc->sc_generation;
+    const uint32_t tok = awdlCoexToken;
+    const uint32_t epoch = awdlPeer.epoch;
+    uint8_t peer[6];
+    memcpy(peer, awdlPeer.addr, sizeof(peer));
+    const auto resumed = awdlPeer.pause;
+    awdlPeer.pause = before;
+    awdlPeer.resumePending = true;
+    uint32_t status = IWX_ADD_STA_SUCCESS;
+    const int err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+    if (gen != sc->sc_generation || tok != awdlCoexToken || !awdlPeer.added || epoch != awdlPeer.epoch ||
+        !ItlAWDL::sameAddress(peer, awdlPeer.addr))
+        return;
+    awdlPeer.resumePending = false;
+    if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+        ++awdlPeer.pause.commandErrors;
+        ++awdlCoexPauseResumeFailures;
+        awdlPeer.resumeRetryUS = awdlUptimeUS() + 50000ULL;
+        if (++awdlPeer.resumeFailStreak >= 5) {
+            awdlPeer.resumeFailStreak = 0;
+            ++awdlCoexResumeRetirements;
+            (void)awdlCoexBaRemovePeer(sc, awdlPeer);
+        }
+        return;
+    }
+    awdlPeer.pause = resumed;
+    awdlPeer.resumeFailStreak = 0;
+}
+
+static bool awdlVht80TwoStream(uint32_t rate)
+{
+    constexpr uint32_t mask = IWX_RATE_MCS_MOD_TYPE_MSK | IWX_RATE_MCS_CHAN_WIDTH_MSK | IWX_RATE_MCS_NSS_MSK;
+    constexpr uint32_t mode = IWX_RATE_MCS_VHT_MSK | IWX_RATE_MCS_CHAN_WIDTH_80 | IWX_RATE_MCS_NSS_MSK;
+    return (rate & mask) == mode;
+}
+
+// From the coex task. Receive BA: the phone's ADDBA request gets the peer station and a firmware session,
+// then an answer. Send BA: a bulk stream to one peer gets the station, an aggregation queue and our ADDBA
+// request. Every firmware wait is followed by a check that the same listener and generation still hold,
+// before any further command or state change.
+// One peer's receive Block Ack work for the task: its station's lifetime, idle receive sessions, waiting
+// requests and our answer. Returns false when the task's pass should end here (a firmware command was sent,
+// or something failed), true to go on.
+bool ItlIwx::
+awdlCoexBaRxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uint32_t tok, uint64_t now)
+{
+    auto stillOurs = [&]() { return gen == sc->sc_generation && tok == awdlCoexToken && awdlCoexAdded &&
+                                    awdlCoexBaFailedGen != gen; };
+    if (&awdlPeer != &awdlPeers[0] && awdlPeer.failedGen == gen) {
+        awdlPeer.requests.clear();
+        return true;
+    }
+    const AwdlSendingPeer sending(awdlPeer);
+    // macOS uncached the peer (AWDLCacheStations.hpp) and the grace has passed with no data since, and nothing waits
+    // to go to it: its receive sessions are torn down as idle ones (DELBA), then its station goes.
+    bool uncacheDue = false;
+    if (awdlCacheStationsOn && awdlCacheStations.removalDue(awdlPeer, now)) {
+        const unsigned index = awdlPeerIndex(awdlPeer);
+        const int queue = awdlPeer.txQueue;
+        const bool waiting = (index < ItlAWDL::kMaxPeerSlots && !awdlPeerHold[index].empty()) ||
+            (queue >= 0 && queue < int(nitems(sc->txq)) && sc->txq[queue].queued) || awdlPeer.answerLength ||
+            awdlPeer.resumePending || awdlPeer.queueAllocPending;
+        uncacheDue = !waiting;
+    }
+    // Keep the station and TX agreement while the peer is still known and
+    // has exchanged data in the last ten minutes. A further slot's station (receive only) goes after 60 s
+    // without data once its receive sessions have gone, so idle peers give their station back. A peer macOS holds
+    // in its cache keeps its station until macOS deletes it (only the ten-minute limit still applies).
+    if (awdlPeer.added && awdlPeer.requests.empty()) {
+        const bool expired = !awdlCoexPeerKnown(awdlPeer.addr, now);
+        const uint64_t quiet = now > awdlPeer.lastUS ? now - awdlPeer.lastUS : 0;
+        const bool idle = &awdlPeer == &awdlPeers[0] || (awdlCacheStationsOn && awdlPeer.macCached) ?
+            quiet > 600000000ULL : !awdlPeer.rxTids && quiet > 60000000ULL;
+        const bool uncachedGone = uncacheDue && !awdlPeer.rxTids;
+        if (expired || idle || uncachedGone) {
+            awdlCoexBaEvent('X', uncachedGone ? 3U : expired ? 1U : 2U, awdlPeer.txState, 0);
+            if (awdlSlotDiag)
+                awdlSlotDiagState.noteEvent(now, uncachedGone ? 'C' : expired ? 'X' : 'I', uint8_t(&awdlPeer - awdlPeers));
+            if (uncachedGone)
+                ++awdlCacheStations.stationRemoves;
+            (void)awdlCoexBaRemovePeer(sc, awdlPeer);
+            return false;
+        }
+    }
+    const auto rxTidIdle = [&](unsigned tid) {
+        const uint64_t last = awdlPeer.rxTidLastUS[tid];
+        return uncacheDue || (last && now >= last && now - last > 60000000ULL);
+    };
+    const auto waitingForDelba = [&]() {
+        return awdlPeer.delbaWaitTid >= 0 && awdlPeer.delbaWaitGen == gen &&
+            awdlPeer.delbaWaitEpoch == awdlPeer.epoch;
+    };
+    if (awdlPeer.added) {
+        uint8_t idle = 0;
+        for (unsigned tid = 0; tid < 8; ++tid) {
+            const uint8_t bit = uint8_t(1U << tid);
+            const bool submitted = waitingForDelba() && awdlPeer.delbaWaitTid == int(tid) && awdlPeer.delbaTries;
+            const bool requested = awdlPeer.requests.has(tid) ||
+                (awdlPeer.answerLength && awdlPeer.answerTid == tid);
+            if ((awdlPeer.rxIdleTids & bit) && !submitted && (!rxTidIdle(tid) || requested)) {
+                awdlPeer.rxIdleTids &= uint8_t(~bit);
+                awdlPeer.rxTidTeardown &= uint8_t(~bit);
+                if (waitingForDelba() && awdlPeer.delbaWaitTid == int(tid))
+                    awdlPeer.delbaWaitTid = -1;
+            }
+            if ((awdlPeer.rxTids & bit) && !(awdlPeer.rxTidTeardown & bit) && !requested && rxTidIdle(tid))
+                idle |= bit;
+        }
+        if (idle) {
+            awdlPeer.rxTidTeardown |= idle;
+            awdlPeer.rxIdleTids |= idle;
+            ++awdlCoexBaRxIdleTeardowns;
+        }
+    }
+    struct iwx_add_sta_cmd cmd;
+    uint32_t status;
+    int err;
+    const uint32_t macColor = IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0);
+    const uint8_t teardown = awdlPeer.rxTidTeardown & awdlPeer.rxTids;
+    if (awdlPeer.added && teardown) {
+        const uint8_t remote = teardown & ~awdlPeer.rxIdleTids;
+        const uint8_t active = waitingForDelba() ? teardown & (1U << awdlPeer.delbaWaitTid) : 0;
+        const unsigned tid = unsigned(__builtin_ctz(remote ? remote : active ? active : teardown));
+        const uint8_t bit = uint8_t(1U << tid);
+        const bool local = awdlPeer.rxIdleTids & bit;
+        bool retire = !local;
+        if (local) {
+            if (!waitingForDelba() || awdlPeer.delbaWaitTid != int(tid)) {
+                awdlPeer.delbaWaitTid = int(tid);
+                awdlPeer.delbaWaitEpoch = awdlPeer.epoch;
+                awdlPeer.delbaWaitGen = gen;
+                awdlPeer.delbaTries = 0;
+                awdlPeer.delbaResult = 0;
+                awdlPeer.delbaAttemptId = 0;
+                awdlPeer.delbaDeadlineUS = now + 3000000ULL;
+                awdlPeer.delbaNextTryUS = 0;
+            }
+            if (awdlPeer.delbaResult == 1) {
+                ++awdlCoexDelbaConfirmed;
+                retire = true;
+            } else if (now >= awdlPeer.delbaDeadlineUS || (awdlPeer.delbaResult == 2 && awdlPeer.delbaTries >= 3)) {
+                ++awdlCoexDelbaForced;
+                awdlCoexBaEvent('F', tid, awdlPeer.delbaTries, now >= awdlPeer.delbaDeadlineUS ? 1 : 0,
+                                0, awdlPeer.delbaAttemptId);
+                retire = true;
+            } else if ((awdlPeer.delbaTries == 0 || awdlPeer.delbaResult == 2) && now >= awdlPeer.delbaNextTryUS) {
+                static const uint8_t kDelbaBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+                uint8_t delba[ItlAWDL::kDelbaLength];
+                if (now >= awdlCoexTxPauseUntilUS &&
+                    ItlAWDL::buildDelba(delba, sizeof(delba), awdlPeer.addr, awdlCoexAddr, kDelbaBssid,
+                                       uint8_t(tid), false, 39, ++awdlCoexBaSequence) &&
+                    awdlCoexSendMgmt(sc, delba, sizeof(delba), kCoexSlotDelba)) {
+                    ++awdlCoexBaDelbasSent;
+                    ++awdlPeer.delbaTries;
+                    awdlPeer.delbaResult = 0;
+                    awdlPeer.delbaAttemptId = awdlCoexLastMgmtEnqueueId;
+                    awdlPeer.delbaNextTryUS = now + 300000ULL;
+                    awdlCoexBaEvent('L', tid, awdlPeer.delbaTries, 0, 0, awdlPeer.delbaAttemptId);
+                } else {
+                    awdlPeer.delbaNextTryUS = now + 100000ULL;
+                }
+                if (!stillOurs())
+                    return false;
+            }
+        }
+        if (retire) {
+            if (waitingForDelba() && awdlPeer.delbaWaitTid == int(tid))
+                awdlPeer.delbaWaitTid = -1;
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.sta_id = awdlPeer.station;
+            cmd.mac_id_n_color = htole32(macColor);
+            cmd.add_modify = IWX_STA_MODE_MODIFY;
+            cmd.remove_immediate_ba_tid = uint8_t(tid);
+            cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
+            status = IWX_ADD_STA_SUCCESS;
+            err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+            if (!stillOurs())
+                return false;
+            if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+                awdlCoexBaStatus = err ? 0x80000000U | uint32_t(err) : status;
+                awdlCoexBaFail(awdlPeer, gen);
+                return false;
+            }
+            awdlPeer.rxTids &= uint8_t(~bit);
+            awdlPeer.rxTidTeardown &= uint8_t(~bit);
+            awdlPeer.rxIdleTids &= uint8_t(~bit);
+            awdlPeer.rxTidLastUS[tid] = 0;
+            if (local)
+                ++awdlCoexDelbaRxTidRemoved;
+            return false;
+        }
+    }
+    awdlPeer.rxTidTeardown &= awdlPeer.rxTids;
+    // A fresh request for the retiring session waits, while other BA work continues.
+    ItlAWDL::AddbaRequest request;
+    if (!awdlPeer.answerLength && awdlPeer.requests.take(awdlPeer.rxTidTeardown, request)) {
+        if (awdlPeer.added && !ItlAWDL::sameAddress(request.peer, awdlPeer.addr)) {
+            ++awdlCoexBaOtherPeer;
+            return false;
+        }
+        if (!awdlPeer.added) {
+            // One station per peer: a peer that already has one in another slot is answered there.
+            if (&awdlPeer != &awdlPeers[0] && ItlAWDL::addedSlotFor(awdlPeers, awdlPeerSlotsUsable, request.peer)) {
+                awdlPeer.requests.clear();
+                return true;
+            }
+            if (awdlCoexBaAddPeer(sc, awdlPeer, request.peer))
+                return false;
+            if (!stillOurs()) {
+                (void)awdlCoexBaRemovePeer(sc, awdlPeer);
+                return false;
+            }
+        }
+        const uint8_t tidBit = uint8_t(1U << request.tid);
+        if ((awdlPeer.rxTidTeardown & tidBit) && !(awdlPeer.rxTids & tidBit)) {
+            // The peer cancelled this request (DELBA) while its station was being added: nothing to set up.
+            awdlPeer.rxTidTeardown &= uint8_t(~tidBit);
+            ++awdlCoexBaRxCancelled;
+            return false;
+        }
+        if ((awdlPeer.rxTids & tidBit) && awdlPeer.rxTidToken[request.tid] != request.token) {
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.sta_id = awdlPeer.station;
+            cmd.mac_id_n_color = htole32(macColor);
+            cmd.add_modify = IWX_STA_MODE_MODIFY;
+            cmd.remove_immediate_ba_tid = request.tid;
+            cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
+            status = IWX_ADD_STA_SUCCESS;
+            err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+            if (!stillOurs())
+                return false;
+            if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+                awdlCoexBaStatus = err ? 0x80000000U | uint32_t(err) : status;
+                awdlCoexBaFail(awdlPeer, gen);
+                return false;
+            }
+            awdlPeer.rxTids &= uint8_t(~tidBit);
+        }
+        if (!(awdlPeer.rxTids & tidBit)) {
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.sta_id = awdlPeer.station;
+            cmd.mac_id_n_color = htole32(macColor);
+            cmd.add_modify = IWX_STA_MODE_MODIFY;
+            cmd.add_immediate_ba_tid = request.tid;
+            cmd.add_immediate_ba_ssn = htole16(request.ssn);
+            cmd.rx_ba_window = htole16(request.window);
+            cmd.modify_mask = IWX_STA_MODIFY_ADD_BA_TID;
+            status = IWX_ADD_STA_SUCCESS;
+            err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+            if (!stillOurs())
+                return false;
+            awdlCoexBaStatus = err ? 0x80000000U | uint32_t(err) : status;
+            if (!err && (status & IWX_ADD_STA_STATUS_MASK) == IWX_ADD_STA_IMMEDIATE_BA_FAILURE) {
+                // The firmware has no room for another receive session: a clear answer, nothing was added. Decline
+                // this request (the peer sends without Block Ack on that TID) and keep everything else.
+                ++awdlCoexBaRxDeclined;
+                if (!(awdlPeer.rxTidTeardown & tidBit)) {
+                    awdlPeer.answerTid = request.tid;
+                    awdlPeer.answerRetryUS = 0;
+                    awdlPeer.answerLength = ItlAWDL::buildAddbaResponse(awdlPeer.answer, sizeof(awdlPeer.answer),
+                                                                         request, awdlCoexAddr, ++awdlCoexBaSequence,
+                                                                         ItlAWDL::kAddbaDeclined);
+                }
+                return false;
+            }
+            if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS ||
+                !(status & IWX_ADD_STA_BAID_VALID_MASK)) {
+                awdlCoexBaFail(awdlPeer, gen);
+                return false;
+            }
+            awdlPeer.rxTids |= tidBit;
+            awdlPeer.rxTidToken[request.tid] = request.token;
+            ++awdlCoexBaSessions;
+            awdlPeer.rxTidLastUS[request.tid] = awdlUptimeUS();
+        }
+        // A DELBA received during the firmware wait takes precedence over this answer.
+        if (!(awdlPeer.rxTidTeardown & tidBit)) {
+            awdlPeer.answerTid = request.tid;
+            awdlPeer.answerRetryUS = 0;
+            awdlPeer.answerLength = ItlAWDL::buildAddbaResponse(awdlPeer.answer, sizeof(awdlPeer.answer), request,
+                                                                 awdlCoexAddr, ++awdlCoexBaSequence, 0, awdlAmsduRx);
+            ++(request.amsdu ? awdlAmsduRxAsked : awdlAmsduRxNotAsked);
+            if (awdlAmsduRx && request.amsdu)
+                ++awdlAmsduRxAllowed;
+        }
+    }
+    const uint64_t answerNow = awdlUptimeUS();
+    if (awdlPeer.answerLength && stillOurs() && answerNow >= awdlCoexTxPauseUntilUS &&
+        answerNow >= awdlPeer.answerRetryUS && awdlSchedSecondHoldAtHome(awdlPeer, answerNow)) {
+        // Step 2d: the peer is on the second channel now; the answer goes there on the next visit
+        // (awdlSchedSecondMgmtStep), not to an empty channel here.
+        ++awdlSchedSecondAnswersHeld;
+        awdlPeer.answerRetryUS = answerNow + 5000ULL;
+    } else if (awdlPeer.answerLength && stillOurs() && answerNow >= awdlCoexTxPauseUntilUS &&
+        answerNow >= awdlPeer.answerRetryUS) {
+        if (awdlCoexSendMgmt(sc, awdlPeer.answer, awdlPeer.answerLength, kCoexSlotBaAnswer)) {
+            ++awdlCoexBaAnswers;
+            awdlPeer.answerLength = 0;
+        } else {
+            ++awdlCoexBaAnswerErrors;
+            awdlPeer.answerRetryUS = answerNow + 20000ULL;
+        }
+    }
+    return true;
+}
+
+// Whether a slot's peer is away from our channel by its schedule (slot 0 keeps its own copy of the schedule).
+static bool awdlBaPeerAway(const ItlAWDL::PeerSlot &p, uint64_t now)
+{
+    if (&p == &awdlPeers[0])
+        return awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.shouldPause(now);
+    return awdlPeerScheduleCurrent(p) && p.schedule.shouldPause(now);
+}
+
+// Requests in this round: slot 0 keeps its count in awdlCoexBaTxAsks (published), the others in the slot.
+static uint32_t &awdlBaAsks(ItlAWDL::PeerSlot &p)
+{
+    return &p == &awdlPeers[0] ? awdlCoexBaTxAsks : p.txAsks;
+}
+
+// One pass of a slot's asking state, by the same rules for every slot (AWDLBaTxRules.hpp). Returns true when a
+// request went out.
+bool ItlIwx::
+awdlBaAskPass(struct iwx_softc *sc, ItlAWDL::PeerSlot &p, unsigned slot, uint64_t now)
+{
+    const bool slot0 = &p == &awdlPeers[0];
+    uint32_t &asks = awdlBaAsks(p);
+    const ItlAWDL::BaAskView view{p.txBulk.bulk, p.lastUS, p.txRestUntilUS, p.txLastAskUS, awdlBaPeerAway(p, now),
+                                  asks};
+    const ItlAWDL::BaAskStep step = ItlAWDL::baAskStep(view, now, kAwdlCoexBaIdleAskUS, kAwdlBaTxAsksMax,
+                                                       awdlCoexTxPauseUntilUS);
+    if (step == ItlAWDL::BaAskStep::IdleHold) {
+        // Idle peer, no bulk send: hold, and let the next data start a fresh round without waiting out a rest.
+        if (asks || p.txRestUntilUS) {
+            asks = 0;
+            p.txRestUntilUS = 0;
+            ++(slot0 ? awdlCoexBaTxIdleHolds : awdlPeerBaIdleHolds);
+        }
+        return false;
+    }
+    if (step == ItlAWDL::BaAskStep::Resting)
+        return false;
+    p.txRestUntilUS = 0;
+    switch (step) {
+    case ItlAWDL::BaAskStep::TooSoon:
+    case ItlAWDL::BaAskStep::Paused:
+        return false;
+    case ItlAWDL::BaAskStep::PeerAway:
+        // A calibrated schedule rules out this window; don't spend one of the round's requests on it.
+        ++(slot0 ? awdlCoexBaAsksSkippedAway : awdlPeerBaAsksSkippedAway);
+        if (slot0)
+            ++awdlCoexAskSkipsSinceLast;
+        return false;
+    case ItlAWDL::BaAskStep::RoundOver:
+        asks = 0;
+        ++p.txToken;
+        p.probeTried = 0;   // a new dialog may probe again
+        p.probeUntilUS = 0;
+        ++(slot0 ? awdlCoexBaTxAskRounds : awdlPeerBaAskRounds);
+        p.txRestUntilUS = now + kAwdlBaTxRestUS;
+        return false;
+    default:
+        break;
+    }
+    static const uint8_t kBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+    uint8_t ask[ItlAWDL::kAddbaResponseLength];
+    const size_t askLength = ItlAWDL::buildAddbaRequest(ask, sizeof(ask), p.addr, awdlCoexAddr, kBssid,
+        p.txToken, kAwdlBaTxTid, ItlAWDL::kBaWindowMax, p.txSeq, ++awdlCoexBaSequence, awdlAmsduTx);
+    if (!askLength || !awdlCoexSendMgmt(sc, ask, askLength, kCoexSlotBaAsk))
+        return false;
+    awdlAmsduTxOffers += awdlAmsduTx;
+    p.txLastAskUS = now;
+    ++asks;
+    if (!slot0)
+        ++awdlPeerBaAsksSent;
+    const bool scheduleUsable = slot0 ?
+        awdlCoexScheduleCurrent() && awdlCoexPeerSchedule.known() && awdlCoexPeerSchedule.fresh(now) :
+        awdlPeerScheduleCurrent(p) && p.schedule.known() && p.schedule.fresh(now);
+    // Flags: 1 filter off, 2 schedule usable, 4 receive session open; the slot in the high four bits.
+    awdlCoexBaEvent('A', p.txToken, p.txSeq,
+                    (awdlCoexBaFilterOff ? 1U : 0U) | (scheduleUsable ? 2U : 0U) | (p.rxTids ? 4U : 0U) |
+                    ((slot & 0xf) << 4),
+                    slot0 ? MIN(awdlCoexAskSkipsSinceLast, 255U) : 0, awdlCoexLastMgmtEnqueueId);
+    if (slot0)
+        awdlCoexAskSkipsSinceLast = 0;
+    return true;
+}
+
+// A further slot's send agreement for the task: once bulk data goes to its peer, an aggregation queue on the
+// peer's station with firmware rate control, our ADDBA request (in rounds, as for slot 0), and aggregation turned on
+// once the peer agrees. Returns false when the task's pass should end here.
+bool ItlIwx::
+awdlCoexBaTxPeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, int gen, uint32_t tok, uint64_t now)
+{
+    auto stillOurs = [&]() { return gen == sc->sc_generation && tok == awdlCoexToken && awdlCoexAdded &&
+                                    awdlCoexBaFailedGen != gen; };
+    if (!awdlPeer.added || awdlPeer.failedGen == gen)
+        return true;
+    const AwdlSendingPeer sending(awdlPeer);
+    const uint8_t index = awdlPeerIndex(awdlPeer);
+    if (awdlPeer.txState == kCoexBaTxFailed && awdlPeer.txQueue < 0 && awdlPeer.txFailedUS &&
+        now > awdlPeer.txFailedUS && now - awdlPeer.txFailedUS >= kAwdlPeerTxRetryUS) {
+        // The agreement failed before the firmware held a queue for it (a host allocation, say): try again.
+        awdlPeer.txFailedUS = 0;
+        awdlPeer.txState = kCoexBaTxOff;
+        ++awdlPeerTxRetries;
+    }
+    (void)ItlAWDL::noteBaTxTraffic(awdlPeer.txBulk, now, awdlPeer.txFrames, awdlPeer.txState == kCoexBaTxAgreed);
+    // Slot 0's start rule: the peer accepted our answer to its own request, or a bulk send to it runs.
+    if (!ItlAWDL::baTxShouldStart(awdlPeer.accepted, awdlPeer.txBulk.bulk))
+        return true;
+    if (awdlPeer.txState == kCoexBaTxOff) {
+        if (awdlPeer.queueAllocPending)
+            return true;
+        awdlPeer.queueAllocPending = true;
+        const CoexBaQueueOwner owner{gen, tok, awdlPeer.epoch, index};
+        const int queue = iwx_tvqm_enable_txq(sc, kAwdlBaTxTid, 0, IWX_DEFAULT_QUEUE_SIZE, awdlPeer.station, &owner);
+        if (!stillOurs() || !awdlCoexBaQueueCurrent(gen, tok, owner.peer, index))
+            return false;
+        if (queue < 0) {
+            awdlPeer.queueAllocPending = false;
+            awdlPeer.txState = kCoexBaTxFailed;
+            awdlPeer.txFailedUS = awdlUptimeUS();   // no queue was taken: tried again later
+            return false;
+        }
+        awdlPeer.txQueue = queue;
+        awdlPeer.txSeq = uint16_t(sc->txq[queue].cur) & 0xfff;
+        ++awdlPeerTxQueues;
+        // Firmware rate control for this peer's station, by the same high-rates-only rule as slot 0's.
+        const bool before80 = awdlBaTx80Active;
+        awdlBaTx80Active = awdlPeer.width == 80;
+        awdlBaTlcStation = awdlPeer.station;
+        awdlBaTlc = true;
+        const int err = iwx_rs_init(sc, reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss), true);
+        awdlBaTlc = false;
+        awdlBaTlcStation = kAwdlBaStationId;
+        awdlBaTx80Active = before80;
+        if (!stillOurs() || !awdlCoexBaQueueCurrent(gen, tok, owner.peer, index))
+            return false;
+        awdlPeer.queueAllocPending = false;
+        if (err) {
+            awdlPeer.txState = kCoexBaTxFailed;
+            return false;
+        }
+        awdlPeer.txState = kCoexBaTxAsking;
+        awdlPeer.txAsks = 0;
+        awdlPeer.txLastAskUS = 0;
+        return false;
+    }
+    if (awdlPeer.txState == kCoexBaTxEnabling) {
+        if (now < awdlCoexTxPauseUntilUS)
+            return true;
+        const uint8_t dialog = awdlPeer.txToken;
+        struct iwx_add_sta_cmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.sta_id = awdlPeer.station;
+        cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+        cmd.add_modify = IWX_STA_MODE_MODIFY;
+        cmd.tid_disable_tx = htole16(uint16_t(0xffff & ~(1U << kAwdlBaTxTid)));
+        cmd.modify_mask = IWX_STA_MODIFY_TID_DISABLE_TX;
+        uint32_t status = IWX_ADD_STA_SUCCESS;
+        const int err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        if (!stillOurs())
+            return false;
+        if (awdlPeer.added && awdlPeer.txState == kCoexBaTxEnabling && dialog == awdlPeer.txToken)
+            awdlPeer.txState = !err && (status & IWX_ADD_STA_STATUS_MASK) == IWX_ADD_STA_SUCCESS ?
+                kCoexBaTxAgreed : kCoexBaTxFailed;
+        return false;
+    }
+    if (awdlPeer.txState != kCoexBaTxAsking)
+        return true;
+    (void)awdlBaAskPass(sc, awdlPeer, index, awdlUptimeUS());
+    return true;
+}
+
+// One frame for a further slot's peer as QoS data on TID 0 with its sequence, on its aggregation queue. On success
+// the frame is consumed; otherwise the caller still owns it.
+bool ItlIwx::
+awdlCoexPeerSendAgg(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, mbuf_t next)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    mbuf_t qos = nullptr;
+    if (mbuf_getpacket(MBUF_DONTWAIT, &qos) || !qos)
+        return false;
+    const size_t qosLength = ItlAWDL::buildQosData(static_cast<const uint8_t *>(mbuf_data(next)), mbuf_len(next),
+                                                   kAwdlBaTxTid, awdlPeer.txSeq, static_cast<uint8_t *>(mbuf_data(qos)),
+                                                   mbuf_maxlen(qos));
+    if (!qosLength) {
+        mbuf_freem(qos);
+        return false;
+    }
+    mbuf_setlen(qos, qosLength);
+    mbuf_pkthdr_setlen(qos, qosLength);
+    auto *node = ieee80211_ref_node(ic->ic_bss);
+    awdlCoexBaSendingAgg = true;
+    const int err = iwx_tx(sc, qos, node, EDCA_AC_BE, awdlPeer.txQueue);
+    awdlCoexBaSendingAgg = false;
+    if (err) {
+        ieee80211_release_node(ic, node);
+        ++awdlCoexBaTxSubmitErrors;
+        return false;
+    }
+    awdlPeer.txSeq = (awdlPeer.txSeq + 1) & 0xfff;
+    awdlPeer.txLastAggUS = awdlUptimeUS();
+    if (&awdlPeer == &awdlPeers[0]) {
+        ++awdlCoexBaTxFrames;   // slot 0's own count (its bulk detector reads it), as the pump's inline path
+    } else {
+        ++awdlPeer.txAggFrames;
+        ++awdlPeerTxAggFrames;
+    }
+    ++awdlCoexDataTx;
+    awdlCoexLastDataUS = awdlPeer.txLastAggUS;
+    mbuf_freem(next);
+    return true;
+}
+
+// -itlawdlamsdutx (step A3): packs `first` with the next queued frame for the same peer into one A-MSDU on the peer's
+// aggregation queue, if the peer agreed, the firmware enabled A-MSDU on the TID and both fit every limit. The next
+// frame is taken only when it will fit (popTransmitFor), so order is kept and nothing is put back. Returns 0 when it
+// didn't try (the caller sends `first` as before; nothing was taken), 1 when both went as one A-MSDU, 2 when both were
+// taken but couldn't be packed: then each went on its own, in order (aggregated, else singly). `first` is consumed
+// unless 0 is returned.
+int ItlIwx::
+awdlCoexAmsduTry(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer, mbuf_t first)
+{
+    if (!awdlAmsduTx || !first || mbuf_next(first))
+        return 0;
+    if (!awdlPeer.txAmsduAgreed || awdlPeer.txState != kCoexBaTxAgreed || !awdlPeer.added || awdlPeer.txQueue < 0 ||
+        !awdlPeer.amsduTlc.known) {
+        ++awdlAmsduTxNotReady;
+        return 0;
+    }
+    const uint8_t *firstBytes = static_cast<const uint8_t *>(mbuf_data(first));
+    const size_t firstLength = mbuf_len(first);
+    if (!ItlAWDL::amsduCandidate(firstBytes, firstLength) || !ItlAWDL::sameAddress(firstBytes + 4, awdlPeer.addr))
+        return 0;
+    const ItlAWDL::AmsduLimits limits{true, awdlPeer.amsduTlc.tids, awdlPeer.amsduTlc.size, ItlAWDL::kAmsduBaselineMpdu,
+                                      kAwdlAmsduTxBuffer};
+    const size_t one[1] = {firstLength};
+    const size_t room = ItlAWDL::amsduRoomForNext(limits, kAwdlBaTxTid, one, 1);
+    if (!room) {
+        ++(limits.firmwareTids & (1U << kAwdlBaTxTid) ? awdlAmsduTxNoRoom : awdlAmsduTxNotReady);
+        return 0;
+    }
+    mbuf_t second = nullptr;
+    if (itlAWDLBuildTransmitFor(getController(), &second, awdlPeer.addr, room) != kIOReturnSuccess || !second) {
+        ++awdlAmsduTxNoNext;
+        return 0;
+    }
+    const uint8_t *frames[2] = {firstBytes, static_cast<const uint8_t *>(mbuf_data(second))};
+    const size_t lengths[2] = {firstLength, mbuf_len(second)};
+    struct ieee80211com *ic = &sc->sc_ic;
+    mbuf_t amsdu = nullptr;
+    unsigned int chunks = 1;
+    const size_t mpdu = ItlAWDL::amsduMpduLength(lengths, 2);
+    if (ItlAWDL::amsduAllowed(limits, kAwdlBaTxTid, lengths, 2) && mpdu &&
+        !mbuf_allocpacket(MBUF_DONTWAIT, mpdu - ItlAWDL::kAmsduFcs, &chunks, &amsdu) && amsdu && !mbuf_next(amsdu)) {
+        const size_t built = ItlAWDL::buildAmsdu(frames, lengths, 2, kAwdlBaTxTid, awdlPeer.txSeq,
+                                                 static_cast<uint8_t *>(mbuf_data(amsdu)), mbuf_maxlen(amsdu));
+        if (built) {
+            mbuf_setlen(amsdu, built);
+            mbuf_pkthdr_setlen(amsdu, built);
+            auto *node = ieee80211_ref_node(ic->ic_bss);
+            const AwdlSendingPeer sending(awdlPeer);
+            awdlCoexBaSendingAgg = true;
+            const int err = iwx_tx(sc, amsdu, node, EDCA_AC_BE, awdlPeer.txQueue);
+            awdlCoexBaSendingAgg = false;
+            amsdu = nullptr;   // iwx_tx owns it either way
+            if (!err) {
+                awdlPeer.txSeq = (awdlPeer.txSeq + 1) & 0xfff;
+                awdlPeer.txLastAggUS = awdlUptimeUS();
+                if (&awdlPeer == &awdlPeers[0]) {
+                    ++awdlCoexBaTxFrames;
+                    awdlCoexBaTxPeakQueued = MAX(awdlCoexBaTxPeakQueued, uint32_t(sc->txq[awdlPeer.txQueue].queued));
+                } else {
+                    ++awdlPeer.txAggFrames;
+                    ++awdlPeerTxAggFrames;
+                }
+                awdlCoexDataTx += 2;
+                awdlCoexLastDataUS = awdlPeer.txLastAggUS;
+                ++awdlAmsduTxSent;
+                awdlAmsduTxSubframes += 2;
+                mbuf_freem(first);
+                mbuf_freem(second);
+                return 1;
+            }
+            ieee80211_release_node(ic, node);
+            ++awdlCoexBaTxSubmitErrors;
+        }
+    }
+    if (amsdu)
+        mbuf_freem(amsdu);
+    // Both are ours now: each goes on by itself, first then second, as they would have without packing.
+    ++awdlAmsduTxSplit;
+    if (!awdlCoexPeerSendAgg(sc, awdlPeer, first))
+        (void)awdlCoexPeerSendSingle(sc, first);   // consumed either way
+    if (!awdlCoexPeerSendAgg(sc, awdlPeer, second))
+        (void)awdlCoexPeerSendSingle(sc, second);
+    return 2;
+}
+
+// One frame on the listener's single-frame queue (consumed either way).
+bool ItlIwx::
+awdlCoexPeerSendSingle(struct iwx_softc *sc, mbuf_t next)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    auto *node = ieee80211_ref_node(ic->ic_bss);
+    awdlCoexSending = true;
+    awdlCoexSendingData = true;
+    const int err = iwx_tx(sc, next, node, EDCA_AC_BE, awdlCoexQueue);
+    awdlCoexSendingData = false;
+    awdlCoexSending = false;
+    if (err) {
+        ieee80211_release_node(ic, node);
+        ++awdlCoexDataTxErrors;
+        return false;
+    }
+    ++awdlCoexDataTx;
+    awdlCoexLastDataUS = awdlUptimeUS();
+    return true;
+}
+
+// The further slots' held frames, oldest first, as their queues make room. A held frame leaves the hold only when it
+// can go: a failed aggregate copy keeps it for the next pump (after kAwdlPeerAggFailFallback failures in a row it goes
+// singly), the single-frame queue's 64-frame limit (its reserve for management and sync) is kept on every path, and a
+// slot that lost its agreement sends singly only once its aggregation queue has drained. Each pump starts with the
+// next slot, so one busy peer doesn't always go first.
+constexpr uint32_t kAwdlPeerAggFailFallback = 8;
+static unsigned awdlPeerDrainStart;
+void ItlIwx::
+awdlCoexPeerHoldDrain(struct iwx_softc *sc, unsigned &budget)
+{
+    const unsigned others = awdlPeerSlotsUsable > 1 ? awdlPeerSlotsUsable - 1 : 0;
+    if (!others)
+        return;
+    const unsigned first = awdlPeerDrainStart++ % others;
+    for (unsigned n = 0; n < others && budget; ++n) {
+        const unsigned i = 1 + (first + n) % others;
+        ItlAWDL::PeerSlot &p = awdlPeers[i];
+        if (awdlSchedSecond && awdlSchedSecondTuned && !awdlSchedSecondPass.contains(p.addr))
+            continue;   // -itlschedsecondtx: this peer isn't on the second channel now; its frames wait
+        mbuf_t m = nullptr;
+        while (budget && !awdlPeerHold[i].empty()) {
+            if (awdlPeerTxReady(p, sc)) {
+                if (p.pause.paused || uint32_t(sc->txq[p.txQueue].queued) >= awdlPeerTxCap(p))
+                    break;
+                if (!p.txBulk.bulk && awdlPeerGateClosed(p, awdlUptimeUS()))
+                    break;   // a short exchange waits for the peer's window, as slot 0's does
+                m = awdlPeerHold[i].front();
+                if (awdlCoexPeerSendAgg(sc, p, m)) {   // sent, and the original freed
+                    (void)awdlPeerHold[i].pop(m);
+                    --budget;
+                    p.aggFailStreak = 0;
+                } else if (++p.aggFailStreak < kAwdlPeerAggFailFallback) {
+                    ++awdlPeerTxAggRetries;
+                    break;   // kept, in order; the next pump tries again
+                } else {
+                    if (sc->txq[awdlCoexQueue].queued >= 64)
+                        return;
+                    (void)awdlPeerHold[i].pop(m);
+                    --budget;
+                    p.aggFailStreak = 0;
+                    if (awdlCoexPeerSendSingle(sc, m))
+                        ++awdlPeerTxSingles;
+                }
+            } else {
+                if (awdlPeerAggInFlight(p, sc, awdlUptimeUS())) {
+                    ++awdlPeerTxOrderWaits;
+                    break;   // older aggregated frames first
+                }
+                if (awdlPeerGateClosed(p, awdlUptimeUS()))
+                    break;   // until the peer's window, or the gate's limit
+                if (sc->txq[awdlCoexQueue].queued >= 64)
+                    return;
+                (void)awdlPeerHold[i].pop(m);
+                --budget;
+                if (awdlCoexPeerSendSingle(sc, m))
+                    ++awdlPeerTxSingles;
+            }
+            if (!awdlCoexAdded || awdlCoexGeneration != sc->sc_generation)
+                return;
+        }
+    }
+}
+
+void ItlIwx::
+awdlCoexBaHandle(struct iwx_softc *sc)
+{
+#if defined(ITL_AWDL_NATIVE)
+    if (awdlSchedSecondTxBlocked() || (awdlSchedSecond && awdlSchedSecondTuned))
+        return;   // do not change peer width/filter state during a visit or a PHY command
+    const int gen = sc->sc_generation;
+    awdlPeerSlotsUsable = ItlAWDL::usablePeerSlots(awdlCoexMultiPeer, unsigned(sc->sc_capa_num_stations));
+    if (awdlCoexBaGen != gen) {
+        awdlCoexBaGen = gen;
+        for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
+            ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
+            awdlPeer.station = ItlAWDL::stationForSlot(i);
+            awdlPeerHoldFree(i);
+            awdlPeer.requests.clear();
+            awdlPeer.added = false;
+            awdlPeer.macCached = false;
+            awdlPeer.uncachedUS = 0;
+            awdlPeer.accepted = false;
+            awdlPeer.rxTids = 0;
+            awdlPeer.rxTidTeardown = 0;
+            awdlPeer.rxIdleTids = 0;
+            awdlPeer.answerLength = 0;
+            awdlPeer.txState = kCoexBaTxOff;
+            awdlPeer.txQueue = -1;
+        }
+        // Wants from before the firmware restart name peers of a listener that's gone (as when the listener goes).
+        awdlCacheStations.clearWants();
+    }
+    // On the listener's own context, or on the station's when it shares that (unless -itlawdlnosharedba).
+    if (!awdlCoexData || !awdlCoexAdded || (!awdlCoexMultiActive && awdlCoexNoSharedBa) || !awdlCoexTxStaAdded ||
+        awdlCoexTxHalted ||
+        awdlCoexBaFailedGen == gen || awdlCoexMovePending || awdlCoexGeneration != gen || !awdlCoexAddrKnown) {
+        for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i)
+            awdlPeers[i].requests.clear();
+        return;
+    }
+    awdlCoexStationTest(sc);
+    if (gen != sc->sc_generation)
+        return;
+    const uint32_t tok = awdlCoexToken;
+    auto stillOurs = [&]() { return gen == sc->sc_generation && tok == awdlCoexToken && awdlCoexAdded &&
+                                    awdlCoexBaFailedGen != gen; };
+    const uint64_t now = awdlUptimeUS();
+    // Peer handoff runs only in the task, after all existing listener guards.
+    // A current, parsed request cannot evict active or queued work. It waits only while every usable slot has a
+    // station; the slot whose peer has been quiet the longest gives way (ItlAWDL::idlestHandoffSlot; slot 0 only
+    // before beta.2). A station added anywhere since the request was heard (the table epoch) makes it stale: the
+    // newcomer asks again and finds the slots as they are now.
+    if (awdlCoexPeerHandoff.valid) {
+        // A slot that failed this generation can't take the newcomer either, so it counts as taken.
+        bool full = awdlPeerSlotsUsable > 0;
+        for (unsigned i = 0; i < awdlPeerSlotsUsable; ++i)
+            full = full && (awdlPeers[i].added || (i != 0 && awdlPeers[i].failedGen == gen));
+        if (!awdlPeerHandoffEnabled() || !full ||
+            !awdlCoexPeerHandoff.current(now, gen, tok, awdlPeerTableEpoch()) ||
+            !awdlCoexPeerKnown(awdlCoexPeerHandoff.request.peer, now)) {
+            awdlCoexPeerHandoff.clear();
+        } else {
+            // The listener's own queues hold frames for any peer, so they protect every slot.
+            const bool listenerQueued = itlAWDLTransmitQueued(getController()) ||
+                (awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq)) && sc->txq[awdlCoexQueue].queued);
+            const bool listenerUnknown = awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq));
+            ItlAWDL::HandoffSlotView views[ItlAWDL::kMaxPeerSlots];
+            for (unsigned i = 0; i < awdlPeerSlotsUsable && i < ItlAWDL::kMaxPeerSlots; ++i) {
+                const ItlAWDL::PeerSlot &p = awdlPeers[i];
+                const int queue = p.txQueue;
+                views[i].added = p.added;
+                views[i].queued = listenerQueued || !awdlPeerHold[i].empty() ||
+                    (queue >= 0 && queue < int(nitems(sc->txq)) && sc->txq[queue].queued);
+                views[i].busy = listenerUnknown || queue < -1 || queue >= int(nitems(sc->txq)) || p.answerLength ||
+                    !p.requests.empty() || p.resumePending || p.queueAllocPending || p.delbaWaitTid >= 0;
+                views[i].lastUS = p.lastUS;
+            }
+            const int victim = ItlAWDL::idlestHandoffSlot(awdlCoexPeerHandoff, views, awdlPeerSlotsUsable, now);
+            if (victim >= 0) {
+                ItlAWDL::PeerSlot &old = awdlPeers[victim];
+                const ItlAWDL::AddbaRequest challenger = awdlCoexPeerHandoff.request;
+                const uint64_t seen = awdlCoexPeerHandoff.seenUS;
+                const uint32_t ownerEpoch = old.epoch;
+                awdlCoexPeerHandoff.clear();
+                const int error = awdlCoexBaRemovePeer(sc, old);
+                const uint64_t after = awdlUptimeUS();
+                if (error || !stillOurs() || !awdlPeerHandoffEnabled() || old.added || old.epoch != ownerEpoch ||
+                    after < seen || after - seen > ItlAWDL::PeerHandoff::requestLifetimeUS) {
+                    ++awdlCoexPeerHandoffErrors;
+                    return;
+                }
+                // REMOVE_STA may wait: never install state in a new listener/generation.
+                if (!awdlCoexPeerKnown(challenger.peer, awdlUptimeUS()) ||
+                    !old.requests.note(challenger)) {
+                    ++awdlCoexPeerHandoffErrors;
+                    return;
+                }
+                ++awdlCoexPeerHandoffRetired;
+                awdlCoexPeerHandoffLastSlot = uint32_t(victim);
+                return; // Normal BA task creates the next station on its next pass.
+            }
+        }
+    }
+    // Each peer's station and receive sessions: slot 0 first, as before, then the others (-itlawdlmultipeer).
+    // A peer's pass that sent a firmware command ends this pass.
+    // Each pass reads the time afresh: an earlier pass may have slept in a firmware command, and frames heard
+    // meanwhile are newer than a time taken before it.
+    if (!awdlCoexBaRxPeer(sc, awdlPeer, gen, tok, awdlUptimeUS()))
+        return;
+    for (unsigned i = 1; i < awdlPeerSlotsUsable; ++i)
+        if (!awdlCoexBaRxPeer(sc, awdlPeers[i], gen, tok, awdlUptimeUS()))
+            return;
+    // A peer macOS cached without a station gets one in a free slot (AWDLCacheStations.hpp), as a Broadcom chip
+    // creates its per-peer state on macOS's add. One add per pass.
+    if (awdlCacheStationsOn && stillOurs()) {
+        const uint64_t wantNow = awdlUptimeUS();
+        // Only peers heard recently: one that isn't yet doesn't hold back the others (it waits, or expires).
+        if (ItlAWDL::CacheStations::Want *want = awdlCacheStations.next(
+                awdlPeers, awdlPeerSlotsUsable, wantNow,
+                [&](const uint8_t *addr) { return awdlCoexPeerKnown(addr, wantNow); })) {
+            ItlAWDL::PeerSlot *free = nullptr;
+            for (unsigned i = awdlFirstPeerSlot(); i < awdlPeerSlotsUsable && !free; ++i) {
+                ItlAWDL::PeerSlot &s = awdlPeers[i];
+                if (!s.added && !s.adding && s.requests.empty() && (i == 0 || s.failedGen != gen))
+                    free = &s;
+            }
+            if (free) {
+                uint8_t peer[6];
+                memcpy(peer, want->addr, sizeof(peer));
+                // A failed add marks that slot failed for this generation; the want goes too, so it doesn't try
+                // (and fail) its way through every other free slot. macOS's next add for the peer brings it back.
+                if (awdlCoexBaAddPeer(sc, *free, peer)) {
+                    awdlCacheStations.dropWant(peer);
+                    return;
+                }
+                if (!stillOurs()) {
+                    (void)awdlCoexBaRemovePeer(sc, *free);
+                    return;
+                }
+                ++awdlCacheStations.stationAdds;
+                return;
+            }
+        }
+    }
+    const uint64_t answerNow = awdlUptimeUS();
+    // Promiscuous receive off for as long as the peer's station exists (or, with the A/B flag, the old
+    // traffic hysteresis). It comes back on when the peer station goes. (PR #57)
+    const bool filterWasOff = awdlCoexBaFilterOff;
+    bool filterChange = false;
+    if (awdlCoexBaFilterHysteresis) {
+        filterChange = awdlPeerAnyReceiveSession() && stillOurs() &&
+            ItlAWDL::noteBaFilterTraffic(awdlCoexBaFilter, awdlUptimeUS(), awdlCoexDataRxUcast);
+    } else if (stillOurs()) {
+        // Test reply delivery with promiscuous RX briefly open, up to three times per dialog, for every slot's send
+        // agreement (slot 0 only before 2026-11-27, so a later slot's peer could ask without end: #103).
+        for (unsigned i = 0; i < awdlPeerSlotsUsable; ++i) {
+            ItlAWDL::PeerSlot &p = awdlPeers[i];
+            const ItlAWDL::BaProbeView view{p.added && p.rxTids != 0, p.lastRxPayloadUS,
+                                            p.txState == kCoexBaTxAsking, p.txRestUntilUS, p.probeTried,
+                                            awdlBaAsks(p), p.txLastAskUS, p.probeAsks, p.probeLastUS};
+            if (!ItlAWDL::baProbeAllowed(view, answerNow)) {
+                p.probeUntilUS = 0;
+                continue;
+            }
+            if (ItlAWDL::baProbeDue(view, answerNow, awdlCoexBaFilterOff, kAwdlBaTxAsksMax, awdlCoexTxPauseUntilUS,
+                                    awdlBaPeerAway(p, answerNow))) {
+                p.probeTried = uint8_t(p.probeTried + 1);
+                p.probeAsks = view.asks;
+                p.probeLastUS = answerNow;
+                p.probeUntilUS = answerNow + ItlAWDL::kBaProbeUS;
+                ++(i == 0 ? awdlCoexBaProbes : awdlPeerBaProbes);
+                awdlCoexBaEvent('P', p.txToken, view.asks, i);
+            }
+        }
+        // Off while the peer's station exists, not only while a receive TID is open. A receive TID is torn
+        // down after 60 s idle, but the station and our send agreement live for ten minutes. With promiscuous
+        // receive on in that gap the firmware does not acknowledge the phone's replies to a send we start, so
+        // nothing arrives (DataRxUcast frozen, SYNs unanswered) until the phone opens a session itself, which
+        // took about two minutes on 2026-11-15. canProbe (and #47's same-channel window) still applies only to a
+        // real receive session. -itlawdlfilterbysession keeps the old rule for an A/B.
+        // Only with the listener on its own context (-itlawdlcoexmulti): shared with the station's (MultiState
+        // off), the station-lifetime rule stopped Mac → iPhone sends, and the session rule fixed it (#63).
+        const bool sessionRule = awdlCoexBaFilterBySession || !awdlCoexMultiActive;
+        bool wantOff = (sessionRule ? awdlPeerAnyReceiveSession() : awdlPeerAnyAdded()) &&
+            !ItlAWDL::baProbeOpen(awdlPeers, awdlPeerSlotsUsable, answerNow);
+        if (wantOff != awdlCoexBaFilterOff) {
+            awdlCoexBaFilter.off = wantOff;
+            filterChange = true;
+        }
+    }
+    // Restore expired windows even if opening failed with an uncertain firmware state.
+    const bool probeWanted = awdlCoexSameChannelProbeWanted(sc, awdlUptimeUS());
+    if ((awdlCoexSameChannelProbe.applied && !probeWanted) ||
+        (awdlCoexSameChannelProbe.restorePending && !probeWanted))
+        filterChange = true;
+    if (filterChange) {
+        awdlCoexBaFilterOff = awdlCoexBaFilter.off;
+        ++awdlCoexBaFilterChanges;
+        if (awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY) && gen == sc->sc_generation) {
+            awdlCoexBaFilterOff = filterWasOff;
+            awdlCoexBaFilter.off = awdlCoexBaFilterOff;
+        }
+        if (!stillOurs())
+            return;
+    }
+    // ---- Send BA (only with -itlawdlcoexbatx). The further slots first (-itlawdlmultipeer), then slot 0's peer.
+    if (!awdlCoexBaTxEnabled)
+        return;
+    if (awdlPeerSlotsUsable > 1) {
+        // A peer we send bulk to while slot 0 is someone else's, without a slot of its own, gets the first free one.
+        (void)ItlAWDL::noteBaTxTraffic(awdlTxCandBulk, now, awdlTxCandFrames);
+        if (awdlTxCandBulk.bulk && ItlAWDL::knownAddress(awdlTxCand) && awdlCoexPeerKnown(awdlTxCand, now) &&
+            !ItlAWDL::addedSlotFor(awdlPeers, awdlPeerSlotsUsable, awdlTxCand)) {
+            ItlAWDL::PeerSlot *free = nullptr;
+            for (unsigned i = awdlFirstPeerSlot() > 1 ? awdlFirstPeerSlot() : 1; i < awdlPeerSlotsUsable && !free; ++i)
+                if (!awdlPeers[i].added && awdlPeers[i].requests.empty() && awdlPeers[i].failedGen != gen)
+                    free = &awdlPeers[i];
+            if (free) {
+                uint8_t peer[6];
+                memcpy(peer, awdlTxCand, sizeof(peer));
+                const ItlAWDL::BaTxBulkState bulk = awdlTxCandBulk;
+                memset(awdlTxCand, 0, sizeof(awdlTxCand));
+                awdlTxCandBulk = ItlAWDL::BaTxBulkState{};
+                ++awdlPeerTxCandidates;
+                if (awdlCoexBaAddPeer(sc, *free, peer))
+                    return;
+                if (!stillOurs()) {
+                    (void)awdlCoexBaRemovePeer(sc, *free);
+                    return;
+                }
+                free->txBulk = bulk;
+                free->txFrames = 0;
+                free->txBulk.lastFrames = 0;
+                return;
+            }
+        }
+        for (unsigned i = 1; i < awdlPeerSlotsUsable; ++i)
+            if (!awdlCoexBaTxPeer(sc, awdlPeers[i], gen, tok, awdlUptimeUS()))
+                return;
+    }
+    struct iwx_add_sta_cmd cmd;
+    uint32_t status;
+    int err;
+    const uint32_t macColor = IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0);
+    if (awdlCoexBaEventLastState != awdlPeer.txState) {
+        awdlCoexBaEvent('S', unsigned(awdlCoexBaEventLastState & 0xff), unsigned(awdlPeer.txState), 0);
+        awdlCoexBaEventLastState = awdlPeer.txState;
+    }
+    // Detect outbound payload bursts within a quarter second after BA is ready.
+    (void)ItlAWDL::noteBaTxTraffic(awdlPeer.txBulk, now, awdlCoexTxDestFrames,
+                                  awdlPeer.txState == kCoexBaTxAgreed);
+
+    if (!awdlPeer.added) {
+        if (awdlFirstPeerSlot())
+            return;   // itlsimslotskip: slot 0 stays empty; the bulk candidate path gives the peer a later slot
+        if (!awdlPeer.txBulk.bulk || !ItlAWDL::knownAddress(awdlCoexTxDest) ||
+            !awdlCoexPeerKnown(awdlCoexTxDest, now))
+            return;
+        // A peer with a receive station in another slot keeps that one (no second station for one address).
+        for (unsigned i = 1; i < awdlPeerSlotsUsable; ++i)
+            if (awdlPeers[i].added ? ItlAWDL::samePeer(awdlPeers[i].addr, awdlCoexTxDest) :
+                ItlAWDL::samePeer(awdlPeers[i].requests.peer(), awdlCoexTxDest))
+                return;
+        ++awdlCoexBaTxPeerAdds;
+        if (awdlCoexBaAddPeer(sc, awdlPeer, awdlCoexTxDest))
+            return;
+        if (!stillOurs()) {
+            (void)awdlCoexBaRemovePeer(sc, awdlPeer);
+            return;
+        }
+    }
+    // Dedicated mode negotiates as soon as the peer ACKs our receive BA answer.
+    // Keep the bulk trigger for peers that have not opened an inbound session.
+    if (awdlPeer.txState == kCoexBaTxFailed && awdlPeer.txQueue < 0 && awdlPeer.txFailedUS &&
+        now > awdlPeer.txFailedUS && now - awdlPeer.txFailedUS >= kAwdlPeerTxRetryUS) {
+        awdlPeer.txFailedUS = 0;
+        awdlPeer.txState = kCoexBaTxOff;
+        ++awdlPeerTxRetries;
+    }
+    // Slot 0's bulk detector counts sends to any peer, so a bulk send counts here only if it goes to this one.
+    if (!ItlAWDL::baTxShouldStart(awdlPeer.accepted,
+                                  awdlPeer.txBulk.bulk && ItlAWDL::sameAddress(awdlCoexTxDest, awdlPeer.addr)))
+        return;
+    if (awdlPeer.txState == kCoexBaTxOff) {
+        if (awdlPeer.queueAllocPending)
+            return;
+        awdlPeer.queueAllocPending = true;
+        const CoexBaQueueOwner owner{gen, tok, awdlPeer.epoch, 0};
+        const int queue = iwx_tvqm_enable_txq(sc, kAwdlBaTxTid, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlBaStationId, &owner);
+        if (!stillOurs() || !awdlCoexBaQueueCurrent(gen, tok, owner.peer))
+            return;
+        awdlCoexBaTxQueueResult = queue < 0 ? 0x80000000U | uint32_t(-queue) : uint32_t(queue);
+        if (queue < 0) {
+            awdlPeer.queueAllocPending = false;
+            awdlPeer.txState = kCoexBaTxFailed;
+            awdlPeer.txFailedUS = awdlUptimeUS();   // no queue was taken: tried again later
+            return;
+        }
+        awdlPeer.txQueue = queue;
+        awdlPeer.txSeq = uint16_t(sc->txq[queue].cur) & 0xfff;
+        // Firmware rate control for the peer's station: high rates only, VHT 80 MHz when the peer station is.
+        const bool before80 = awdlBaTx80Active;
+        awdlBaTx80Active = awdlPeer.width == 80;
+        awdlBaTlc = true;
+        err = iwx_rs_init(sc, reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss), true);
+        awdlBaTlc = false;
+        awdlBaTx80Active = before80;
+        if (!stillOurs() || !awdlCoexBaQueueCurrent(gen, tok, owner.peer))
+            return;
+        awdlPeer.queueAllocPending = false;
+        if (err) {
+            awdlCoexBaTxQueueResult = 0x40000000U | uint32_t(err);
+            awdlPeer.txState = kCoexBaTxFailed;
+            return;
+        }
+        awdlPeer.txState = kCoexBaTxAsking;
+        awdlCoexBaTxAsks = 0;
+        awdlPeer.txLastAskUS = 0;
+    }
+    if (awdlPeer.txState == kCoexBaTxEnabling && awdlPeer.added) {
+        if (now < awdlCoexTxPauseUntilUS)
+            return;
+        const uint8_t dialog = awdlPeer.txToken;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.sta_id = kAwdlBaStationId;
+        cmd.mac_id_n_color = htole32(macColor);
+        cmd.add_modify = IWX_STA_MODE_MODIFY;
+        cmd.tid_disable_tx = htole16(uint16_t(0xffff & ~(1U << kAwdlBaTxTid)));
+        cmd.modify_mask = IWX_STA_MODIFY_TID_DISABLE_TX;
+        status = IWX_ADD_STA_SUCCESS;
+        err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        if (!stillOurs())
+            return;
+        awdlCoexBaTxAggEnableStatus = err ? 0x80000000U | uint32_t(err) : status;
+        if (awdlPeer.txState == kCoexBaTxEnabling && dialog == awdlPeer.txToken) {
+            awdlPeer.txState = !err && (status & IWX_ADD_STA_STATUS_MASK) == IWX_ADD_STA_SUCCESS
+                ? kCoexBaTxAgreed : kCoexBaTxFailed;
+        }
+        return;
+    }
+    if (awdlPeer.txState != kCoexBaTxAsking)
+        return;
+    (void)awdlBaAskPass(sc, awdlPeer, 0, awdlUptimeUS());
+#endif
+}
+
+void ItlIwx::
+awdlRxTask(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (awdlStopping)
+        return;
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                awdlRxTask(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (awdlStopping)
+        return;
+    struct ieee80211com *ic = &sc->sc_ic;
+    const bool running = ic->ic_opmode == IEEE80211_M_MONITOR && ic->ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) && sc->sc_phyctxt[0].channel;
+    if (running && awdlRadioProbe && !awdlBackgroundScanActive) {
+        static uint64_t lastRequestUS;
+        const uint64_t nowUS = awdlUptimeUS();
+        if (!lastRequestUS || nowUS - lastRequestUS >= 2000000) {
+            lastRequestUS = nowUS;
+            struct iwx_statistics_cmd request = {};
+            ++awdlRadioRequests;
+            if (that->iwx_send_cmd_pdu(sc, IWX_STATISTICS_CMD, IWX_CMD_ASYNC, sizeof(request), &request))
+                ++awdlRadioRequestErrors;
+        }
+    }
+    // A fast timer must not flush the event ring with periodic summaries.
+    static uint64_t lastSummaryUS;
+    const uint64_t summaryNowUS = awdlUptimeUS();
+    if (!awdlPeerTrain || !lastSummaryUS || summaryNowUS - lastSummaryUS >= 6000000) {
+    lastSummaryUS = summaryNowUS;
+    awdlLog("mode %d state %d ch %d: all %u mgmt %u beacon %u psf %u mif %u other %u peers %u lastch %d rssi %d\n",
+          ic->ic_opmode, ic->ic_state, running ? ieee80211_chan2ieee(ic, sc->sc_phyctxt[0].channel) : -1,
+          awdlRxStat.all, awdlRxStat.mgmt, awdlRxStat.beacon, awdlRxStat.psf, awdlRxStat.mif, awdlRxStat.other,
+          awdlRxPeerCount, awdlRxStat.lastChan, awdlRxStat.lastRssi);
+    awdlRxStat.all = awdlRxStat.mgmt = awdlRxStat.beacon = awdlRxStat.psf = awdlRxStat.mif = awdlRxStat.other = 0;
+    awdlLog("decoded sync %u invalid/unsupported %u\n", awdlRxStat.syncValid, awdlRxStat.syncInvalid);
+    awdlRxStat.syncValid = awdlRxStat.syncInvalid = 0;
+    awdlRxStat.logged = 0;
+    static uint64_t lastDataCounters = ~0ULL;
+    const uint64_t dataCounters = uint64_t(awdlRxStat.dataIPv6) + awdlRxStat.dataMalformed + awdlRxStat.dataUnsupported;
+    if (dataCounters != lastDataCounters) {
+        lastDataCounters = dataCounters;
+        auto *root = IORegistryEntry::getRegistryRoot();
+        root->setProperty("ITLAWDLDataIPv6Frames", awdlRxStat.dataIPv6, 32);
+        root->setProperty("ITLAWDLDataMalformed", awdlRxStat.dataMalformed, 32);
+        root->setProperty("ITLAWDLDataUnsupported", awdlRxStat.dataUnsupported, 32);
+    }
+    {
+        auto *root = IORegistryEntry::getRegistryRoot();
+        root->setProperty("ITLAWDLHeardSelfEchoes", awdlSeen.selfEchoes, 32);
+        root->setProperty("ITLAWDLHeardActionToUs", awdlSeen.actionToUs, 32);
+        root->setProperty("ITLAWDLHeardActionMentions", awdlSeen.actionMentions, 32);
+        root->setProperty("ITLAWDLHeardDataMulticast", awdlSeen.dataMulticast, 32);
+        root->setProperty("ITLAWDLHeardDataToUs", awdlSeen.dataToUs, 32);
+        root->setProperty("ITLAWDLHeardDataToOther", awdlSeen.dataToOther, 32);
+        root->setProperty("ITLAWDLHeardDataMDNS", awdlSeen.dataMDNS, 32);
+        root->setProperty("ITLAWDLTrainSubmitted", that->awdlMonitorSubmitted, 32);
+        root->setProperty("ITLAWDLDataRateMbps", ItlAWDL::dataRateMbps(awdlDataRate.step), 32);
+            root->setProperty("ITLAWDLTxKicks", awdlTxKicks, 32);
+            root->setProperty("ITLAWDLResendSent", awdlResendSent, 32);
+            root->setProperty("ITLAWDLResendRecovered", awdlResendRecovered, 32);
+            root->setProperty("ITLAWDLResendGaveUp", awdlResendGaveUp, 32);
+            if (auto *rateResults = OSData::withBytes(awdlRateResults, sizeof(awdlRateResults))) {
+                root->setProperty("ITLAWDLTxRateResults", rateResults);
+                rateResults->release();
+            }
+        root->setProperty("ITLAWDLFixedChannel", awdlFixedChannel, 32);
+        root->setProperty("ITLAWDLBtCoexMode", ItlAWDL::btCoexModeFor(awdlBtCoexRequest, IWX_BT_COEX_NW), 32);
+        root->setProperty("ITLAWDLRequestedCountry", awdlCountry);
+        root->setProperty("ITLAWDLCountryScans", awdlCountryScans, 32);
+        root->setProperty("ITLAWDLBackgroundScans", awdlBackgroundScans, 32);
+        root->setProperty("ITLAWDLMovesUp", awdlMovesUp, 32);
+        root->setProperty("ITLAWDLMovesDown", awdlMovesDown, 32);
+        root->setProperty("ITLAWDLLastMoveMs", awdlChannelMove.lastMoveMs, 32);
+        root->setProperty("ITLAWDLMulticastCopies", awdlMulticastCopies, 32);
+        root->setProperty("ITLAWDLMulticastRepeatsSent", awdlMulticastRepeatsSent, 32);
+        root->setProperty("ITLAWDLMulticastOverwritten", awdlMulticastRepeats.overwritten, 32);
+        root->setProperty("ITLAWDLTxWindow", awdlWindow, 32);
+        root->setProperty("ITLAWDLIntCoalescing", awdlIntCoalescing, 32);
+        root->setProperty("ITLAWDLFlightSumUS", awdlFlightSumUS, 64);
+        root->setProperty("ITLAWDLIdleSumUS", awdlIdleSumUS, 64);
+        if (auto *o = OSData::withBytes(awdlFlightOK, sizeof(awdlFlightOK))) { root->setProperty("ITLAWDLFlightOK", o); o->release(); }
+        if (auto *o = OSData::withBytes(awdlFlightFail, sizeof(awdlFlightFail))) { root->setProperty("ITLAWDLFlightFail", o); o->release(); }
+        if (auto *o = OSData::withBytes(&awdlTxService, sizeof(awdlTxService))) { root->setProperty("ITLAWDLTxService", o); o->release(); }
+        if (auto *o = OSData::withBytes(&awdlPeerSchedule, sizeof(awdlPeerSchedule))) { root->setProperty("ITLAWDLPeerSchedule", o); o->release(); }
+        if (auto *o = OSData::withBytes(&awdlPeerPauseState, sizeof(awdlPeerPauseState))) { root->setProperty("ITLAWDLPeerPause", o); o->release(); }
+        root->setProperty("ITLAWDLPeerSyncFrames", awdlPeerSyncFrames, 32);
+        root->setProperty("ITLAWDLPeerPauseOn", awdlPeerPause);
+        if (awdlAwSync)
+            root->setProperty("ITLAWDLAwSyncFrames", awdlAwSyncFrames, 32);
+        root->setProperty("ITLAWDLPeerBulkChanges", awdlPeerBulk.changes, 32);
+        root->setProperty("ITLAWDLPeerBulkActive", awdlPeerBulk.active);
+        // About 80 KB, so only a few times while it fills, and once when full.
+        if (awdlTxTrace.count && awdlTxTrace.count != awdlTxTracePublished &&
+            (awdlTxTrace.full() || awdlTxTrace.count >= awdlTxTracePublished + 1024)) {
+            awdlTxTracePublished = awdlTxTrace.count;
+            if (auto *o = OSData::withBytes(&awdlTxTrace, sizeof(awdlTxTrace))) { root->setProperty("ITLAWDLTxTrace", o); o->release(); }
+        }
+        if (awdlBaTrace.count && awdlBaTrace.count != awdlBaTracePublished &&
+            (awdlBaTrace.full() || awdlBaTrace.count >= awdlBaTracePublished + 1024)) {
+            awdlBaTracePublished = awdlBaTrace.count;
+            if (auto *o = OSData::withBytes(&awdlBaTrace, sizeof(awdlBaTrace))) { root->setProperty("ITLAWDLBaTrace", o); o->release(); }
+        }
+        if (awdlRadioProbe) {
+            root->setProperty("ITLAWDLRadioRequests", awdlRadioRequests, 32);
+            root->setProperty("ITLAWDLRadioRequestErrors", awdlRadioRequestErrors, 32);
+            root->setProperty("ITLAWDLRadioUnexpectedLengths", awdlRadioUnexpectedLengths, 32);
+            root->setProperty("ITLAWDLRadioReports", awdlRadioReports, 32);
+            root->setProperty("ITLAWDLRadioLastCommandLength", awdlRadioLastCommandLength, 32);
+            root->setProperty("ITLAWDLRadioLastNotificationLength", awdlRadioLastNotificationLength, 32);
+            if (awdlRadioReports) {
+                root->setProperty("ITLAWDLRadioReportUS", awdlRadioReportUS, 64);
+                root->setProperty("ITLAWDLRadioTemperature", awdlRadioTemperature, 32);
+                root->setProperty("ITLAWDLRadioRxTime", awdlRadioRxTime, 64);
+                root->setProperty("ITLAWDLRadioTxTime", awdlRadioTxTime, 64);
+                root->setProperty("ITLAWDLRadioOnTime", awdlRadioOnTime, 64);
+            }
+            if (auto *o = OSData::withBytes(awdlRadioBeacons, sizeof(awdlRadioBeacons))) {
+                root->setProperty("ITLAWDLRadioBeacons", o);
+                o->release();
+            }
+            if (auto *o = OSData::withBytes(awdlRadioOtherData, sizeof(awdlRadioOtherData))) {
+                root->setProperty("ITLAWDLRadioOtherData", o);
+                o->release();
+            }
+        }
+        root->setProperty("ITLAWDLTxWindowFullExits", awdlTxWindowFullExits, 32);
+        root->setProperty("ITLAWDLTxStackEmptyExits", awdlTxStackEmptyExits, 32);
+        if (auto *o = OSData::withBytes(awdlSlots6Frames, sizeof(awdlSlots6Frames))) { root->setProperty("ITLAWDLSlots6Frames", o); o->release(); }
+        if (auto *o = OSData::withBytes(awdlSlotChanges, unsigned(awdlSlotChangeCount * sizeof(awdlSlotChanges[0])))) { root->setProperty("ITLAWDLSlotChanges", o); o->release(); }
+        root->setProperty("ITLAWDLPeerCountryFrames", awdlPeerCountryFrames, 32);
+        root->setProperty("ITLAWDLPeerCountryChanges", awdlPeerCountry.changes, 32);
+        root->setProperty("ITLAWDLPeerCountryConfirmed", awdlPeerCountry.confirmed, 32);
+        root->setProperty("ITLAWDLPeerCountryAsked", awdlPeerCountryAsked ? 1ULL : 0ULL, 32);
+        root->setProperty("ITLAWDLBeaconCountryOverflow", awdlBeaconCountryOverflow, 32);
+        if (auto *beacons = OSData::withBytes(awdlBeaconCountries, unsigned(awdlBeaconCountryCount * sizeof(awdlBeaconCountries[0])))) {
+            root->setProperty("ITLAWDLBeaconCountries", beacons);
+            beacons->release();
+        }
+        if (awdlBaProbe) {
+            root->setProperty("ITLAWDLBaStep", awdlBaStep, 32);
+            root->setProperty("ITLAWDLBaRequests", awdlBaRequests, 32);
+            root->setProperty("ITLAWDLBaOtherPeer", awdlBaOtherPeer, 32);
+            root->setProperty("ITLAWDLBaStationStatus", awdlBaStationStatus, 32);
+            root->setProperty("ITLAWDLBaSessionStatus", awdlBaSessionStatus, 32);
+            root->setProperty("ITLAWDLBaTids", awdlBaTids, 32);
+            root->setProperty("ITLAWDLBaResponsesSent", awdlBaResponsesSent, 32);
+            root->setProperty("ITLAWDLBaResponsesAcked", awdlBaResponsesAcked, 32);
+            root->setProperty("ITLAWDLBaResponseLastStatus", awdlBaResponseLastStatus, 32);
+            root->setProperty("ITLAWDLBaRxAmpdu", awdlBaRxAmpdu, 32);
+            root->setProperty("ITLAWDLBaStale", awdlBaStale, 32);
+            root->setProperty("ITLAWDLBaAttempts", awdlBaAttempts, 32);
+            root->setProperty("ITLAWDLBaBssidResult", awdlBaBssidResult, 32);
+            root->setProperty("ITLAWDLBaMacType", awdlBaMacType, 32);
+            root->setProperty("ITLAWDLRxNoFcs", awdlRxNoFcs, 32);
+            root->setProperty("ITLAWDLBaMacAdds", awdlBaMacAdds, 32);
+            root->setProperty("ITLAWDLBaMacFellBack", awdlBaMacFellBack, 32);
+            root->setProperty("ITLAWDLBaNoPromisc", awdlBaNoPromisc ? 1U : 0U, 32);
+            root->setProperty("ITLAWDLBaFilterOff", awdlBaFilterOff ? 1U : 0U, 32);
+            root->setProperty("ITLAWDLBaFilterChanges", awdlBaFilterChanges, 32);
+            if (awdlBaTx) {
+                root->setProperty("ITLAWDLBaTxState", awdlBaTxState, 32);
+                root->setProperty("ITLAWDLBaTxAgg", awdlBaTxAgg, 32);
+                root->setProperty("ITLAWDLBaRxDelba", awdlBaRxDelba, 32);
+                root->setProperty("ITLAWDLBaSessionRestarts", awdlBaSessionRestarts, 32);
+                root->setProperty("ITLAWDLBaTxQueuedMax", awdlBaTxQueuedMax, 32);
+                root->setProperty("ITLAWDLBaTxQueue", uint32_t(awdlBaTxQueue + 1), 32);
+                root->setProperty("ITLAWDLBaTxQueueResult", awdlBaTxQueueResult, 32);
+                root->setProperty("ITLAWDLBaTxAsks", awdlBaTxAsks, 32);
+                root->setProperty("ITLAWDLBaTxAnswerStatus", awdlBaTxAnswerStatus, 32);
+                root->setProperty("ITLAWDLBaTxFrames", awdlBaTxFrames, 32);
+                root->setProperty("ITLAWDLBaTxNotifs", awdlBaTxNotifs, 32);
+                root->setProperty("ITLAWDLBaTxAskRounds", awdlBaTxAskRounds, 32);
+                root->setProperty("ITLAWDLMacApplies", awdlMacApplies, 32);
+                root->setProperty("ITLAWDLMacApplyFailures", awdlMacApplyFailures, 32);
+                root->setProperty("ITLAWDLMacAddressChanges", awdlMacAddressChanges, 32);
+                root->setProperty("ITLAWDLBaTxAsksSkippedAway", awdlBaTxAsksSkippedAway, 32);
+                if (awdlBaTx80) {
+                    root->setProperty("ITLAWDLBaTx80State", awdlBaTx80State, 32);
+                    root->setProperty("ITLAWDLBaTxMinMcs", awdlBaTxMinMcs, 32);
+                }
+                if (awdlBaTxFixedMcs >= 0) {
+                    root->setProperty("ITLAWDLBaTxFixedMcs", uint32_t(awdlBaTxFixedMcs), 32);
+                    root->setProperty("ITLAWDLBaTxFixedFrames", awdlBaTxFixedFrames, 32);
+                }
+                root->setProperty("ITLAWDLBaTxSentAir", awdlBaTxSentAir, 32);
+                root->setProperty("ITLAWDLBaTxAcked", awdlBaTxAcked, 32);
+                root->setProperty("ITLAWDLBaTxSingles", awdlBaTxSingles, 32);
+                root->setProperty("ITLAWDLBaTxDelba", awdlBaTxDelba, 32);
+                root->setProperty("ITLAWDLBaTxRefused", awdlBaTxRefused, 32);
+                root->setProperty("ITLAWDLBaTxBulk", awdlBaTxBulk.bulk ? 1U : 0U, 32);
+                root->setProperty("ITLAWDLBaTxBulkChanges", awdlBaTxBulkChanges, 32);
+                root->setProperty("ITLAWDLBaTxBulkSkipped", awdlBaTxBulkSkipped, 32);
+            }
+            root->setProperty("ITLAWDLBaOffChannel", awdlBaOffChannel, 32);
+            root->setProperty("ITLAWDLBaResponsesDone", awdlBaResponsesDone, 32);
+            root->setProperty("ITLAWDLBaResponsesRefused", awdlBaResponsesRefused, 32);
+        }
+        if (awdlRx) {
+            const auto &rxCounts = awdlRxSequences.counts;
+            if (auto *rxData = OSData::withBytes(&rxCounts, sizeof(rxCounts))) {
+                root->setProperty("ITLAWDLRxSequences", rxData);
+                rxData->release();
+            }
+            root->setProperty("ITLAWDLBaBarReleases", awdlBaBarReleases, 32);
+        }
+        root->setProperty("ITLAWDLCountryNotices", awdlCountryNotices, 32);
+        root->setProperty("ITLAWDLCountryAnswers", awdlCountryAnswers, 32);
+        root->setProperty("ITLAWDLCountryLastStatus", awdlCountryLastStatus, 32);
+        root->setProperty("ITLAWDLCountryLastAnswered", awdlCountryLastAnswered, 32);
+        root->setProperty("ITLAWDLChannel149Flags", that->com.sc_ic.ic_channels[149].ic_flags, 32);
+        if (awdlDataTx) {
+            root->setProperty("ITLAWDLTxMulticastSent", awdlDataSent[0], 32);
+            root->setProperty("ITLAWDLTxUnicastSent", awdlDataSent[1], 32);
+            root->setProperty("ITLAWDLTxUnicastOK", awdlDataOK[1], 32);
+            root->setProperty("ITLAWDLTxUnicastFail", awdlDataFailed[1], 32);
+            root->setProperty("ITLAWDLTxLastFailure", awdlDataLastFailure, 32);
+            if (ItlAWDL::knownAddress(awdlLastPeer)) {
+                uint8_t peerIP[16];
+                if (ItlAWDL::sameAddress(awdlLearnedPeer, awdlLastPeer))
+                    memcpy(peerIP, awdlLearnedPeerIP, sizeof(peerIP));
+                else
+                    ItlAWDL::linkLocalFromAddress(awdlLastPeer, peerIP);
+                if (auto *address = OSData::withBytes(peerIP, sizeof(peerIP))) {
+                    root->setProperty("ITLAWDLPeerLinkLocal", address);
+                    address->release();
+                }
+            }
+        }
+        root->setProperty("ITLAWDLHeardEchoReply", awdlSeen.dataEchoReply, 32);
+        root->setProperty("ITLAWDLHeardNeighborAdvert", awdlSeen.dataNeighbor, 32);
+        root->setProperty("ITLAWDLHeardNeighborSolicit", awdlSeen.dataSolicit, 32);
+        if (awdlServiceLog.dirty) {
+            // Only when something changed: this is about 16 KB.
+            awdlServiceLog.dirty = false;
+            constexpr uint32_t kept = ItlAWDL::ServiceSnapshotLog::kEntries;
+            const uint32_t held = awdlServiceLog.total < kept ? awdlServiceLog.total : kept;
+            const uint32_t start = awdlServiceLog.total < kept ? 0 : awdlServiceLog.total % kept;
+            static ItlAWDL::ServiceSnapshot ordered[kept];
+            for (uint32_t i = 0; i < held; ++i)
+                ordered[i] = awdlServiceLog.entries[(start + i) % kept];
+            if (auto *changes = OSData::withBytes(ordered, unsigned(held * sizeof(ordered[0])))) {
+                root->setProperty("ITLAWDLServiceChanges", changes);
+                changes->release();
+            }
+            root->setProperty("ITLAWDLServiceChangeTotal", awdlServiceLog.total, 32);
+        }
+        if (awdlNoPeerPsf)
+            root->setProperty("ITLAWDLPeerPsfKept", awdlPeerPsfKept, 32);
+        if (awdlWide80) {
+            root->setProperty("ITLAWDLWide80State", awdlWide80State, 32);
+            root->setProperty("ITLAWDLWide80Error", awdlWide80Error, 32);
+            root->setProperty("ITLAWDLWide80Live", awdlWide80Live);
+            if (awdlTx80) {
+                root->setProperty("ITLAWDLTx80Requested", awdlTx80Requested, 32);
+                root->setProperty("ITLAWDLTx80Completed", awdlTx80Completed, 32);
+                root->setProperty("ITLAWDLTx80Reported", awdlTx80Reported, 32);
+                root->setProperty("ITLAWDLTx80Acked", awdlTx80Acked, 32);
+                root->setProperty("ITLAWDLTx80Disabled", awdlTx80ConsecutiveMisses >= 8 ? 1U : 0U, 32);
+            }
+            if (awdlAdvertise80)
+                root->setProperty("ITLAWDLAdvertise80Frames", awdlAdvertise80Frames, 32);
+        }
+        if (awdlServiceMerge) {
+            root->setProperty("ITLAWDLSvcMergedFrames", awdlServiceMergedFrames, 32);
+            root->setProperty("ITLAWDLSvcMergedRecords", awdlServiceMergedRecords, 32);
+            root->setProperty("ITLAWDLSvcMergeRefused", awdlServiceMergeRefused, 32);
+            root->setProperty("ITLAWDLSvcMergeLastError", awdlServiceMergeLastError, 32);
+            root->setProperty("ITLAWDLSvcCacheRecords", awdlServiceCache.records, 32);
+            root->setProperty("ITLAWDLSvcCacheResets", awdlServiceCache.resets, 32);
+            root->setProperty("ITLAWDLSvcCacheOverflow", awdlServiceCache.overflow, 32);
+        }
+        if (awdlMcastUnicast) {
+            root->setProperty("ITLAWDLMcastUnicastCopies", awdlMcastUnicastCopies, 32);
+            root->setProperty("ITLAWDLMcastUnicastSkipped", awdlMcastUnicastSkipped, 32);
+        }
+        if (auto *tlvs = OSData::withBytes(awdlPeerTLVs, sizeof(awdlPeerTLVs))) {
+            root->setProperty("ITLAWDLPeerTLVCounts", tlvs);
+            tlvs->release();
+        }
+        root->setProperty("ITLAWDLAirAckToAWDL", awdlAir.ackToAWDL, 32);
+        root->setProperty("ITLAWDLAirAckToHardware", awdlAir.ackToHardware, 32);
+        root->setProperty("ITLAWDLAirUnicastToUs", awdlAir.unicastToUs, 32);
+        root->setProperty("ITLAWDLAirUnicastToUsRetried", awdlAir.unicastToUsRetried, 32);
+        root->setProperty("ITLAWDLAirAckToForeign", awdlAir.ackToForeign, 32);
+        root->setProperty("ITLAWDLAirUnicastToForeign", awdlAir.unicastToForeign, 32);
+        root->setProperty("ITLAWDLAirUnicastToForeignRetried", awdlAir.unicastToForeignRetried, 32);
+        root->setProperty("ITLAWDLSkipChained", awdlDataSkips.chained, 32);
+        root->setProperty("ITLAWDLSkipFrameType", awdlDataSkips.frameType, 32);
+        root->setProperty("ITLAWDLSkipBssid", awdlDataSkips.bssid, 32);
+        root->setProperty("ITLAWDLSkipLlc", awdlDataSkips.llc, 32);
+        root->setProperty("ITLAWDLSkipOther", awdlDataSkips.other, 32);
+        root->setProperty("ITLAWDLSkipRetried", awdlDataSkips.retried, 32);
+        root->setProperty("ITLAWDLRxOuterHeader", awdlDataSkips.outerHeader, 32);
+        root->setProperty("ITLAWDLRxRatesOverflow", awdlRxRatesOverflow, 32);
+        if (auto *rxRates = OSData::withBytes(awdlRxRates, sizeof(awdlRxRates))) {
+            root->setProperty("ITLAWDLRxRates", rxRates);
+            rxRates->release();
+        }
+        if (auto *skipped = OSData::withBytes(awdlDataSkips.skippedLengths, sizeof(awdlDataSkips.skippedLengths))) {
+            root->setProperty("ITLAWDLSkipLengths", skipped);
+            skipped->release();
+        }
+        if (auto *parsedLengths = OSData::withBytes(awdlDataSkips.parsedLengths, sizeof(awdlDataSkips.parsedLengths))) {
+            root->setProperty("ITLAWDLParsedLengths", parsedLengths);
+            parsedLengths->release();
+        }
+        if (auto *types = OSData::withBytes(awdlAir.typesToUs, sizeof(awdlAir.typesToUs))) {
+            root->setProperty("ITLAWDLAirTypesToUs", types);
+            types->release();
+        }
+        if (awdlPeerProbeCount) {
+            // Last two address bytes only; these addresses are random per session.
+            static char table[8 * 48];
+            table[0] = '\0';
+            size_t used = 0;
+            for (unsigned i = 0; i < awdlPeerProbeCount && used + 1 < sizeof(table); i++) {
+                const auto &p = awdlPeerProbes[i];
+                awdlAppendFmt(table, sizeof(table), used, "..:%02x:%02x acks %u of %u rssi %d; ",
+                              p.address[4], p.address[5], p.acked, p.tries, p.rssi);
+            }
+            root->setProperty("ITLAWDLAckPeers", table);
+        }
+        if (awdlAckProbe) {
+            static const char *const acked[] = {"ITLAWDLAckPeerAWDLOK", "ITLAWDLAckPeerHardwareOK", "ITLAWDLAckControlAWDLOK", "ITLAWDLAckControlHardwareOK", "ITLAWDLAckPeerNeighborOK", "ITLAWDLAckPeerEchoOK", "ITLAWDLAckPeerForeignOK"};
+            static const char *const failed[] = {"ITLAWDLAckPeerAWDLFail", "ITLAWDLAckPeerHardwareFail", "ITLAWDLAckControlAWDLFail", "ITLAWDLAckControlHardwareFail", "ITLAWDLAckPeerNeighborFail", "ITLAWDLAckPeerEchoFail", "ITLAWDLAckPeerForeignFail"};
+            static const char *const retries[] = {"ITLAWDLAckPeerAWDLRetries", "ITLAWDLAckPeerHardwareRetries", "ITLAWDLAckControlAWDLRetries", "ITLAWDLAckControlHardwareRetries", "ITLAWDLAckPeerNeighborRetries", "ITLAWDLAckPeerEchoRetries", "ITLAWDLAckPeerForeignRetries"};
+            static const char *const last[] = {"ITLAWDLAckPeerAWDLLastFailure", "ITLAWDLAckPeerHardwareLastFailure", "ITLAWDLAckControlAWDLLastFailure", "ITLAWDLAckControlHardwareLastFailure", "ITLAWDLAckPeerNeighborLastFailure", "ITLAWDLAckPeerEchoLastFailure", "ITLAWDLAckPeerForeignLastFailure"};
+            for (unsigned i = 0; i < 7; i++) {
+                root->setProperty(acked[i], awdlAcks.acked[i], 32);
+                root->setProperty(failed[i], awdlAcks.failed[i], 32);
+                root->setProperty(retries[i], awdlAcks.retries[i], 32);
+                root->setProperty(last[i], awdlAcks.lastFailure[i], 32);
+            }
+        }
+    }
+    }
+    if (running && !that->awdlMonitorPending) {
+        if (!awdlRxBurstDone) {
+            const unsigned candidates[] = {6, 44, 149};
+            for (unsigned channelNumber : candidates) {
+                const auto *candidate = &ic->ic_channels[channelNumber];
+                const bool eligible = candidate->ic_freq && isset(ic->ic_chan_active, channelNumber) &&
+                    !(candidate->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC));
+                awdlLog("TX preflight channel %u freq %u flags %x active %u eligible %u\n",
+                        channelNumber, candidate->ic_freq, candidate->ic_flags,
+                        isset(ic->ic_chan_active, channelNumber) ? 1U : 0U, eligible ? 1U : 0U);
+            }
+            awdlLog("TX preflight queue %d generation %d node-channel %d node-rates %u mode %u armed %u\n",
+                    that->awdlMonitorQueue, that->awdlMonitorGeneration,
+                    ic->ic_bss && ic->ic_bss->ni_chan ? ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : -1,
+                    ic->ic_bss ? ic->ic_bss->ni_rates.rs_nrates : 0, ic->ic_curmode,
+                    that->awdlMonitorTxArmed ? 1U : 0U);
+            awdlTxLog("TX context queue %d generation %d radio-generation %d channel %d rates %u armed %u\n",
+                    that->awdlMonitorQueue, that->awdlMonitorGeneration, sc->sc_generation,
+                    ieee80211_chan2ieee(ic, sc->sc_phyctxt[0].channel),
+                    ic->ic_bss ? ic->ic_bss->ni_rates.rs_nrates : 0,
+                    that->awdlMonitorTxArmed ? 1U : 0U);
+            if (awdlRxChannel6)
+                awdlLog("fixed channel 6 RX: physical-match %u node-rates %u min-rate %d; no TX submitted\n",
+                        ic->ic_bss && ic->ic_bss->ni_chan == sc->sc_phyctxt[0].channel ? 1U : 0U,
+                        ic->ic_bss ? ic->ic_bss->ni_rates.rs_nrates : 0,
+                        ic->ic_bss ? ieee80211_min_basic_rate(ic) : -1);
+            uint64_t minNs = ~0ULL, maxNs = 0, sumNs = 0;
+            unsigned done = 0;
+            awdlRxBurstDone = true;
+            for (unsigned i = 0; !awdlRxChannel6 && i < 20; i++) {
+                uint64_t a, b, ns;
+                clock_get_uptime(&a);
+                int err = that->iwx_awdl_monitor_channel(sc, awdlRxChannels[i & 1]);
+                clock_get_uptime(&b);
+                if (err) {
+                    awdlLog("channel switch %u failed: %d\n", i, err);
+                    break;
+                }
+                absolutetime_to_nanoseconds(b - a, &ns);
+                minNs = MIN(minNs, ns);
+                maxNs = MAX(maxNs, ns);
+                sumNs += ns;
+                done++;
+            }
+            if (done)
+                awdlLog("%u channel switches: min %llu us avg %llu us max %llu us\n", done,
+                      minNs / 1000, sumNs / done / 1000, maxNs / 1000);
+        }
+        if (!awdlRxChannel6) {
+            awdlRxIndex = (awdlRxIndex + 1) % nitems(awdlRxChannels);
+            int err = that->iwx_awdl_monitor_channel(sc, awdlRxChannels[awdlRxIndex]);
+            if (err)
+                awdlLog("could not move to channel %u: %d\n", awdlRxChannels[awdlRxIndex], err);
+        }
+    }
+    if (running && awdlPeerCountryTest && mccSampleCount < nitems(mccSamples)) {
+        // Unapplied, so this boot stays on its channel whatever the firmware says.
+        const uint32_t now = mccUptimeSeconds();
+        const bool ask = !awdlPeerCountryAsked && awdlPeerCountry.confirmed && awdlPeerAudible();
+        const bool read = awdlPeerCountryAsked && awdlPeerCountryReads < 6 && now - awdlPeerCountryAskSeconds >= 30U * (awdlPeerCountryReads + 1);
+        if (ask || read) {
+            ItlAWDL::MccSample sample{};
+            sample.uptimeSeconds = now;
+            sample.state = uint8_t(that->com.sc_ic.ic_state);
+            sample.trigger = ask ? ItlAWDL::kMccPeerReply : ItlAWDL::kMccRead;
+            int err;
+            if (ask) {
+                awdlPeerCountryAsked = true;
+                awdlPeerCountryAskSeconds = now;
+                err = that->iwx_mcc_request(sc, awdlPeerCountry.confirmed, ItlAWDL::kMccSourceWifi, &sample, false);
+            } else {
+                ++awdlPeerCountryReads;
+                err = that->iwx_mcc_request(sc, 'Z' << 8 | 'Z', IWX_MCC_SOURCE_GET_CURRENT, &sample, false);
+            }
+            if (!err)
+                ItlAWDL::regulatoryAppend(mccSamples, nitems(mccSamples), mccSampleCount, sample);
+            if (ask) {
+                ItlAWDL::MccSample after{};
+                after.uptimeSeconds = now;
+                after.state = sample.state;
+                after.trigger = ItlAWDL::kMccRead;
+                if (that->iwx_mcc_request(sc, 'Z' << 8 | 'Z', IWX_MCC_SOURCE_GET_CURRENT, &after, false) == 0)
+                    ItlAWDL::regulatoryAppend(mccSamples, nitems(mccSamples), mccSampleCount, after);
+            }
+            mccProbePublish();
+        }
+    }
+    if (running && awdlWindow > 1) {
+        const bool busy = that->awdlMonitorPending || awdlBurst.count;
+        const uint64_t stallNow = awdlUptimeUS();
+        if (!busy)
+            awdlTxBusySinceUS = 0;
+        else if (!awdlTxBusySinceUS)
+            awdlTxBusySinceUS = stallNow;
+        if (ItlAWDL::txStalled(busy, stallNow, awdlTxBusySinceUS, awdlTxLastCompletionUS)) {
+            // Record it, then restart the card, the same recovery as a firmware fault. If it
+            // happens twice, the window isn't safe here, so go back to one frame at a time.
+            auto *ring = that->awdlMonitorQueue >= 0 ? &sc->txq[that->awdlMonitorQueue] : nullptr;
+            if (awdlTxStallCount < nitems(awdlTxStalls)) {
+                awdlTxStalls[awdlTxStallCount] = AWDLTxStall{uint32_t(stallNow / 1000), that->awdlMonitorPending != nullptr,
+                    that->awdlMonitorProbeStarted, that->awdlMonitorTxAttempted, awdlDataInFlight, awdlBurst.count,
+                    awdlBurst.retryCount, awdlResend.held, awdlResend.pending, uint32_t(ring ? ring->cur : 0),
+                    uint32_t(ring ? ring->tail : 0), uint32_t(ring ? ring->queued : 0), awdlTxLastIndex, awdlTxLastStatus,
+                    that->awdlMonitorSubmitted};
+                ++awdlTxStallCount;
+            }
+            auto *root = IORegistryEntry::getRegistryRoot();
+            if (auto *stalls = OSData::withBytes(awdlTxStalls, unsigned(awdlTxStallCount * sizeof(awdlTxStalls[0])))) {
+                root->setProperty("ITLAWDLTxStalls", stalls);
+                stalls->release();
+            }
+            if (awdlTxStallCount >= 2) {
+                awdlWindow = 1;
+                root->setProperty("ITLAWDLTxWindow", awdlWindow, 32);
+            }
+            awdlTxBusySinceUS = 0;
+            { itlFwNoteRestart(1); task_add(systq, &sc->init_task); }
+            return;
+        }
+    }
+    if (running && awdlTx80)
+        ItlAWDL::noteBaTxTraffic(awdlTx80Bulk, awdlUptimeUS(), awdlDataSent[1]);
+    if (running && awdlBaPending) {
+        awdlBaPending = false;
+        that->awdlBaHandle(sc);
+    }
+    if (running && awdlBaTx) {
+        that->awdlBaTxStep(sc);
+        if (ItlAWDL::noteBaTxTraffic(awdlBaTxBulk, awdlUptimeUS(), awdlDataSent[1] + awdlBaTxFrames))
+            ++awdlBaTxBulkChanges;
+    }
+    bool awdlFilterChange = false;
+    if (running && awdlBaNoPromisc && awdlBaPeerAccepted && awdlBaStationAdded) {
+        if (awdlBaFilterKeepOff) {
+            awdlFilterChange = !awdlBaFilter.off;
+            awdlBaFilter.off = true;
+        } else {
+            awdlFilterChange = ItlAWDL::noteBaFilterTraffic(awdlBaFilter, awdlUptimeUS(), awdlRxSequences.counts.frames);
+        }
+    }
+    if (awdlFilterChange) {
+        awdlBaFilterOff = awdlBaFilter.off;
+        ++awdlBaFilterChanges;
+        awdlSessLog("promiscuous filter %s\n", awdlBaFilterOff ? "off" : "on");
+        if (that->iwx_mac_ctxt_cmd(sc, reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss), IWX_FW_CTXT_ACTION_MODIFY, 0)) {
+            // Keep the record the same as what the firmware has.
+            awdlBaFilterOff = !awdlBaFilterOff;
+            awdlBaFilter.off = awdlBaFilterOff;
+        }
+    }
+    if (running && awdlCountryAnswerPending) {
+        awdlCountryAnswerPending = false;
+        (void)that->awdlCountryAnswer(&that->com);
+        // Passive again means no more sending here, so go back to the fallback channel.
+        const auto &onChannel = ic->ic_channels[149];
+        if (awdlBackgroundScan && awdlFixedChannel == 149 && (onChannel.ic_flags & IEEE80211_CHAN_PASSIVE))
+            awdlChannelMove.wantDown = true;
+    }
+    if (running && awdlBackgroundScan) {
+        const uint64_t moveNow = awdlUptimeUS();
+        if (awdlChannelMove.moveStartUS) {
+            // The first timer tick that finds the card running again.
+            awdlChannelMove.lastMoveMs = uint32_t((moveNow - awdlChannelMove.moveStartUS) / 1000);
+            awdlChannelMove.moveStartUS = 0;
+        }
+        if (ItlAWDL::forcedMoveDue(awdlMoveTestSeconds, awdlMoveTestDone, awdlFixedChannel, moveNow)) {
+            awdlMoveTestDone = true;
+            awdlChannelMove.wantDown = true;
+        }
+        if (awdlChannelMove.upNoticed && awdlFixedChannel != 149 &&
+            ItlAWDL::channelMoveUpAllowed(moveNow, awdlChannelMove.lastUpUS)) {
+            awdlChannelMove.upNoticed = false;
+            awdlChannelMove.wantUp = true;
+        }
+        const bool busy = that->awdlMonitorPending || awdlBurst.count || awdlBurst.retryCount || awdlResend.held;
+        if (awdlBackgroundScanActive && moveNow - awdlBackgroundScanStartUS >= ItlAWDL::kBackgroundScanLimitUS) {
+            (void)that->iwx_umac_scan_abort(sc);
+            awdlBackgroundScanActive = false;
+        }
+        if (!awdlBackgroundScanActive && (awdlChannelMove.wantUp || awdlChannelMove.wantDown) &&
+            ItlAWDL::channelMoveReady(busy, moveNow, awdlLastDataUS)) {
+            if (awdlChannelMove.wantDown) {
+                awdlChannelMove.skipStartupScan = true;
+                ++awdlMovesDown;
+            } else {
+                awdlChannelMove.lastUpUS = moveNow;
+                ++awdlMovesUp;
+            }
+            awdlChannelMove.wantUp = awdlChannelMove.wantDown = false;
+            awdlChannelMove.moveStartUS = moveNow;
+            { itlFwNoteRestart(2); task_add(systq, &sc->init_task); }
+            return;
+        }
+        if (!awdlBackgroundScanActive && !awdlChannelMove.wantUp && !awdlChannelMove.wantDown &&
+            ItlAWDL::backgroundScanDue(awdlFixedChannel != 149, busy, moveNow, awdlChannelMove.lastScanUS, awdlLastDataUS)) {
+            awdlChannelMove.lastScanUS = moveNow;
+            ++awdlBackgroundScans;
+            awdlBackgroundScanStartUS = moveNow;
+            awdlBackgroundScanActive = that->iwx_umac_scan(sc, 1) == 0;
+        }
+    }
+    if (running && awdlPeerPause) {
+        // Only while the Mac's A-MPDU session to the peer exists: that station is what's paused.
+        const bool session = awdlBaStationAdded && awdlBaTxState == kBaTxAgreed && sc->sc_ic.ic_bss;
+        const uint64_t pauseNowUS = awdlUptimeUS();
+        const bool bulk = awdlPeerBulk.note(pauseNowUS, awdlBaTxFrames);
+        const int change = awdlPeerPauseState.step(session && bulk && awdlPeerSchedule.shouldPause(pauseNowUS), pauseNowUS,
+                                                   awdlPeerSchedule.pauseLimitUS(pauseNowUS));
+        if (change && sc->sc_ic.ic_bss) {
+            auto *in = reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss);
+            struct iwx_add_sta_cmd cmd;
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.sta_id = kAwdlBaStationId;
+            cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+            cmd.add_modify = IWX_STA_MODE_MODIFY;
+            cmd.station_flags = htole32(change > 0 ? IWX_STA_FLG_DISABLE_TX : 0);
+            cmd.station_flags_msk = htole32(IWX_STA_FLG_DISABLE_TX);
+            if (that->iwx_send_cmd_pdu(sc, IWX_ADD_STA, IWX_CMD_ASYNC, sizeof(cmd), &cmd))
+                ++awdlPeerPauseState.commandErrors;
+        }
+    }
+    if (running)
+        that->iwx_awdl_transport_probe(sc);
+    unsigned nextDelay = awdlPeerTrain ?
+        ItlAWDL::peerTrainDelayUS(that->awdlMonitorSubmitted, awdlPeerAudible(),
+            that->awdlMonitorPending != nullptr, that->awdlMonitorTxAttempted) :
+        ItlAWDL::probeDelayUS(awdlFastProbe,
+            that->awdlMonitorSubmitted, that->awdlMonitorPending != nullptr, that->awdlMonitorTxAttempted);
+#if defined(ITL_AWDL_NATIVE)
+    if (awdlDataTx)
+        // Output arrives without notice, so never sleep for long while it's on.
+        nextDelay = MIN(nextDelay, (itlAWDLServiceTransmit(that->getController()) ||
+            ItlAWDL::dataRecentlyActive(awdlDataEverActive, awdlUptimeUS(), awdlLastDataUS)) ? 1000U : 50000U);
+#endif
+    // A pause has to end on time even with nothing else to do.
+    if (awdlPeerPause && (awdlPeerPauseState.paused || awdlPeerSchedule.calibrated))
+        nextDelay = MIN(nextDelay, 1000U);
+    if (awdlAwSync && !ItlAWDL::dataRecentlyActive(awdlDataEverActive, awdlUptimeUS(), awdlLastDataUS)) {
+        // Wake for the peer's next AW on our channel, not every millisecond.
+        const uint64_t untilAW = awdlPeerSchedule.usUntilPresentAw(awdlUptimeUS());
+        if (untilAW)
+            nextDelay = MIN(nextDelay, unsigned(MAX(untilAW, uint64_t(1000))));
+    }
+    if (!awdlStopping)
+        timeout_add_usec(&awdlRxTimer, nextDelay);
 }
 
 void ItlIwx::
@@ -5152,9 +12345,609 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
     struct ieee80211_node *ni;
     struct _ifnet *ifp = IC2IFP(ic);
     
+    // Whether the firmware's channel is real, before a stand-in replaces it.
+    const bool chanValid = chanidx > 0 && chanidx < int(nitems(ic->ic_channels));
     if (chanidx < 0 || chanidx >= nitems(ic->ic_channels))
         chanidx = ieee80211_chan2ieee(ic, ic->ic_ibss_chan);
+    if (awdlSchedSp && chanValid && awdlSchedSpStation && awdlSchedSpSent) {
+        const bool lis = unsigned(chanidx) == awdlCoexChannel, sta = unsigned(chanidx) == awdlSchedSpStation;
+        if (awdlSchedSpActive) {
+            awdlSchedSpLisIn += lis;
+            awdlSchedSpStaIn += sta;
+        } else {
+            awdlSchedSpLisOut += lis;
+            awdlSchedSpStaOut += sta;
+        }
+    }
+    if (awdlCoexProbe && awdlCoexAdded && awdlRxMacMaskValid) {
+        ++awdlCoexMacMaskSeen[awdlRxMacMask < 3 ? awdlRxMacMask : 3];
+    }
+    if (awdlCoexProbe && awdlCoexAdded && chanidx > 0 && chanidx < 200)
+        ++awdlListenerRxChan[chanidx];
     
+    if (awdlCoexProbe && awdlCoexAdded && mbuf_len(m) >= 24) {
+        static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+        const uint8_t *cf = mtod(m, const uint8_t *);
+        const bool awdlFrame = !memcmp(cf + 16, awdlBssid, 6);
+        // A Block Ack action frame to our AWDL address is ours whatever BSSID it carries.
+        const bool baToUs = cf[0] == 0xd0 && mbuf_len(m) >= 26 && cf[24] == 3 && awdlCoexAddrKnown &&
+            ItlAWDL::sameAddress(cf + 4, awdlCoexAddr);
+        if (baToUs) {
+            ++awdlCoexBaActionSeen[cf[25] < 3 ? cf[25] : 3];
+            awdlCoexBaEvent('B', cf[25], awdlPeer.added && ItlAWDL::sameAddress(cf + 10, awdlPeer.addr) ? 1 : 0,
+                            awdlFrame ? 1 : 0,
+                            (chanValid && unsigned(chanidx) == awdlCoexChannel ? 1U : 0U) |
+                            (awdlCoexPeerKnown(cf + 10, awdlUptimeUS()) ? 2U : 0U));
+            ++(awdlFrame ? awdlCoexBaActionAwdlBssid : awdlCoexBaActionOtherBssid);
+        }
+        if (awdlCoexBaFilterOff && (cf[0] & 0x0c) == 0x08 && awdlFrame)
+            ++awdlCoexRxWhileFilterOff;
+        if ((awdlFrame || baToUs) && cf[0] == 0xd0) {
+            ++awdlCoexAwdlAction;
+            if (awdlFrameDump) {
+                uint8_t dumpCopy[ItlAWDL::kFrameDumpBytes];
+                const size_t dumpLength = mbuf_len(m) < sizeof(dumpCopy) ? mbuf_len(m) : sizeof(dumpCopy);
+                if (!mbuf_copydata(m, 0, dumpLength, dumpCopy) && ItlAWDL::frameDumpIsSync(dumpCopy, dumpLength))
+                    (void)ItlAWDL::frameDumpNote(awdlFrameDumpStore->rx, awdlUptimeUS(), dumpCopy, mbuf_len(m),
+                                                 chanValid ? uint8_t(chanidx) : 0);
+            }
+            if (awdlSlotDiag && chanValid && unsigned(chanidx) == awdlCoexChannel)
+                awdlSlotDiagState.noteRx(awdlSchedPlanClockNow, ItlAWDL::SlotDiag::bankFor(awdlSchedPlanListener),
+                                         awdlUptimeUS(), ItlAWDL::kSlotRxAction, awdlSchedSpActive);
+            ++(unsigned(chanidx) == awdlCoexChannel ? awdlCoexActionOnChannel : awdlCoexActionOffChannel);
+            if (awdlSchedCh6 && chanValid && unsigned(chanidx) == kAwdlSchedCh6Channel)
+                ++awdlSchedCh6Frames;
+#if defined(ITL_AWDL_NATIVE)
+            // The listener's frames come without the FCS; the hand-off expects four bytes after the
+            // frame, as from monitor mode, so a copy gets them. Some setups also pad the frame with zeros
+            // after its last TLV; that padding is cut, so the frame parses and is handed off as sent.
+            size_t coexLen = mbuf_len(m);
+            if (awdlCoexRx && !mbuf_next(m)) {
+                const size_t unpadded = ItlAWDL::trimZeroPadding(cf, coexLen);
+                if (unpadded != coexLen) {
+                    coexLen = unpadded;
+                    ++awdlCoexZeroPadTrimmed;
+                }
+            }
+            ItlAWDL::ActionFrame coexAction;
+            if (awdlCoexRx && !mbuf_next(m) &&
+                ItlAWDL::parseAction(cf, coexLen, &coexAction) == ItlAWDL::ParseResult::Valid) {
+                const uint64_t heardUS = awdlUptimeUS();
+                const bool fromOwnAddr = awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 10, awdlCoexAddr);
+                const bool secondChannel = chanValid && awdlSchedSecondReceiveChannel(ic, unsigned(chanidx));
+                const bool ourChannel = chanValid && unsigned(chanidx) == awdlCoexChannel;
+                if (secondChannel) {
+                    ++awdlSchedSecondRx;
+                    if (!(cf[10] & 1) && !fromOwnAddr)
+                        awdlCoexPeerHeard(cf + 10, heardUS);
+                }
+                if (!fromOwnAddr && itlSvcTimingOn())
+                    awdlSvcNoteResponses(cf, coexLen, heardUS);
+                if (awdlSchedClock && !fromOwnAddr) {   // every peer's election view and clock
+                    ItlAWDL::ElectionView electionView{};
+                    if (ItlAWDL::electionFromAction(cf, coexLen, &electionView)) {
+                        ItlAWDL::PeerSyncInfo electionSync{};
+                        const bool hasSync = ItlAWDL::peerSyncFromAction(cf, coexLen, &electionSync);
+                        // rxi_rssi is dBm + 100 here (iwx_rx_mpdu_mq normalises against IWX_MIN_DBM).
+                        const int32_t rssiDbm = rxi ? int32_t(rxi->rxi_rssi) - 100 : ItlAWDL::kElectionNoRssi;
+                        uint8_t peerVersion = 0;
+                        const int version = ItlAWDL::electionVersionFromAction(cf, coexLen, &peerVersion) ?
+                            int(peerVersion) : -1;
+                        const bool on5GHz = !chanValid || chanidx > 14;   // chanidx is the channel number here
+                        // the frame's receive delay from its GP2 on-air stamp.
+                        int64_t rxDelay = 0;
+                        const bool delayKnown = (awdlSchedOnAir || awdlSchedSkew) && device_timestamp;
+                        if (delayKnown)
+                            rxDelay = awdlRxDelayUS(heardUS, device_timestamp);
+                        uint64_t clockUS = heardUS;
+                        bool syncUsable = hasSync;
+                        if (awdlSchedOnAir && delayKnown) {
+                            if (rxDelay > 0 && uint64_t(rxDelay) < heardUS)
+                                clockUS = heardUS - uint64_t(rxDelay);
+                            if (hasSync && rxDelay > kAwdlOnAirMaxDelayUS) {
+                                syncUsable = false;
+                                ++awdlOnAirRejected;
+                            } else if (hasSync) {
+                                ++awdlOnAirUsed;
+                            }
+                        }
+                        awdlSchedElection.note(cf + 10, &electionView, syncUsable ? &electionSync : nullptr, clockUS,
+                                               rssiDbm, on5GHz, version);
+                        // while we follow, our clock against the master's sync TLV at its on-air time.
+                        if (awdlSchedSkew && hasSync && electionSync.awPeriodTU && device_timestamp && !(cf[10] & 1) &&
+                            awdlSchedElectionNow.following && ItlAWDL::sameAddress(cf + 10, awdlSchedElectionNow.sync)) {
+                            const int64_t delay = rxDelay;
+                            const uint64_t airUS = delay > 0 && uint64_t(delay) < heardUS ? heardUS - uint64_t(delay) : heardUS;
+                            const uint64_t lat = delay > 0 ? uint64_t(delay) : 0;
+                            awdlFollowLatSumUS += lat;
+                            if (lat > awdlFollowLatMaxUS) awdlFollowLatMaxUS = lat;
+                            ++awdlFollowLatBucket[awdlUsBucket(lat)];
+                            const ItlAWDL::Clock theirs = ItlAWDL::clockFromSync(electionSync, airUS);
+                            const ItlAWDL::Clock ours = awdlSchedPlanClockNow;
+                            bool matched = false;
+                            if (ours.eawUS && theirs.eawUS == ours.eawUS) {
+                                const uint32_t eNow = ItlAWDL::clockEawAt(ours, airUS, nullptr);
+                                for (int dlt = -2; dlt <= 2 && !matched; ++dlt) {
+                                    const uint32_t e = uint32_t(int64_t(eNow) + dlt);
+                                    if ((e & 0x3fff) != (theirs.anchorEaw & 0x3fff))
+                                        continue;
+                                    matched = true;
+                                    // > 0: the master's AW ends later than our clock says (we run early).
+                                    const int64_t err = int64_t(theirs.anchorEndUS) - int64_t(ItlAWDL::clockEawStart(ours, e + 1));
+                                    ++awdlFollowN;
+                                    awdlFollowSumUS += err;
+                                    awdlFollowLastUS = err;
+                                    if (awdlFollowN == 1 || err < awdlFollowMinUS) awdlFollowMinUS = err;
+                                    if (awdlFollowN == 1 || err > awdlFollowMaxUS) awdlFollowMaxUS = err;
+                                    ++awdlFollowBucket[awdlUsBucket(uint64_t(err < 0 ? -err : err))];
+                                    if (err >= 1000) ++awdlFollowLate;
+                                    else if (err <= -1000) ++awdlFollowEarly;
+                                }
+                            }
+                            if (!matched)
+                                ++awdlFollowNoMatch;
+                        }
+                        // the schedule peer's copy of our clock, while we are our own master.
+                        if (awdlSchedSkew && hasSync && electionSync.awPeriodTU && !(cf[10] & 1) &&
+                            !awdlSchedElectionNow.following &&
+                            (!awdlPeer.added || ItlAWDL::sameAddress(cf + 10, awdlPeer.addr))) {
+                            const ItlAWDL::Clock theirs = ItlAWDL::clockFromSync(electionSync, heardUS);
+                            const ItlAWDL::Clock ours = awdlSchedPlanClockNow;
+                            if (ours.eawUS && theirs.eawUS == ours.eawUS) {
+                                const uint32_t eNow = ItlAWDL::clockEawAt(ours, heardUS, nullptr);
+                                bool matched = false;
+                                for (int dlt = -2; dlt <= 2 && !matched; ++dlt) {
+                                    const uint32_t e = uint32_t(int64_t(eNow) + dlt);
+                                    if ((e & 0x3fff) != (theirs.anchorEaw & 0x3fff))
+                                        continue;
+                                    matched = true;
+                                    const int64_t skew = int64_t(theirs.anchorEndUS) -
+                                        int64_t(ItlAWDL::clockEawStart(ours, e + 1));
+                                    const uint64_t mag = uint64_t(skew < 0 ? -skew : skew);
+                                    ++awdlSkewN;
+                                    awdlSkewSumUS += skew;
+                                    awdlSkewLastUS = skew;
+                                    if (skew < awdlSkewMinUS) awdlSkewMinUS = skew;
+                                    if (skew > awdlSkewMaxUS) awdlSkewMaxUS = skew;
+                                    ++awdlSkewBucket[mag < 500 ? 0 : mag < 1000 ? 1 : mag < 2000 ? 2 : mag < 4000 ? 3 :
+                                                     mag < 8000 ? 4 : mag < 16000 ? 5 : 6];
+                                    if (skew >= 1000) ++awdlSkewLate;
+                                    else if (skew <= -1000) ++awdlSkewEarly;
+                                }
+                                if (!matched)
+                                    ++awdlSkewNoMatch;
+                            }
+                        }
+                        ++awdlSchedElectionFrames;
+                        awdlSchedElectionSyncs += hasSync;
+                    }
+                }
+                // #45: every device's 5 GHz AirDrop channel, for ITLAWDLPeerChannels (diagnostics only).
+                if (!(cf[10] & 1) && !fromOwnAddr) {
+                    uint8_t seq[16];
+                    if (awdlCoexPeerSequence(cf, coexLen, seq)) {
+                        ++awdlPeerChanFrames;
+                        if (awdlPeerChanMix.note(cf + 10, uint8_t(awdlCoexPeerChannel(seq)), heardUS,
+                                                 kAwdlPeerChanLifeUS))
+                            awdlCoexPublish();
+                    }
+                }
+                // Which 5 GHz channel Apple uses here, from the peer's own channel sequence, heard on any
+                // channel: 44 if its AWDL slots name it, else 149 (the min rule). The channel picker follows it.
+                if (!(cf[10] & 1) && !fromOwnAddr &&
+                    (!awdlPeer.added || ItlAWDL::sameAddress(cf + 10, awdlPeer.addr))) {
+                    uint8_t seq[16];
+                    if (awdlCoexPeerSequence(cf, coexLen, seq)) {
+                        ++awdlCoexPeerSeqFrames;
+                        ++awdlCoexPeer5GFrames;
+                        // 44, 149, or 1 when its AWDL slots name neither (ITLAWDLCoexPeer5GHz).
+                        const unsigned peerCh = awdlCoexPeerChannel(seq);
+                        const uint8_t named = peerCh ? uint8_t(peerCh) : 1;
+                        const bool seqChanged = memcmp(seq, awdlCoexPeerSeq, sizeof(seq)) != 0;
+                        if (seqChanged || named != awdlCoexPeer5G) {
+                            if (seqChanged)
+                                ++awdlCoexPeerSeqChanges;
+                            if (awdlCoexPeer5G && named != awdlCoexPeer5G)
+                                ++awdlCoexPeer5GChanges;
+                            memcpy(awdlCoexPeerSeq, seq, sizeof(seq));
+                            awdlCoexPeer5G = named;
+                            awdlCoexPublish();
+                        }
+                        awdlCoexPeer5GUS = heardUS;
+                    }
+                }
+                // -itlschedsecondtx (step 2b): a peer's sync frames heard during an executed second-channel visit
+                // keep its schedule too, so a peer that is only there gets one. The schedule still describes
+                // presence on the home channel (ourChannel); those frames check its timing against the entries
+                // naming the second channel and never calibrate it.
+                const bool secondSchedule = secondChannel && awdlSchedSecondTx;
+                const uint8_t heardOn = secondSchedule ? uint8_t(chanidx) : 0;
+                if (!(cf[10] & 1) && (ourChannel || secondSchedule) && !fromOwnAddr) {
+                    if (ourChannel)
+                        awdlCoexPeerHeard(cf + 10, heardUS);   // second-channel frames were counted above
+                    // The phone's schedule, from its sync frames, as dedicated mode tracks it: its BA peer
+                    // once there is one, otherwise the first peer heard.
+                    if ((!awdlPeer.added || ItlAWDL::sameAddress(cf + 10, awdlPeer.addr)) &&
+                        (ItlAWDL::sameAddress(cf + 10, awdlCoexSchedPeer) || !awdlCoexScheduleCurrent() ||
+                         !awdlCoexPeerSchedule.fresh(heardUS))) {
+                        ItlAWDL::PeerSyncInfo peerSync{};
+                        bool badSequence = false;
+                        if (ItlAWDL::peerSyncFromAction(cf, coexLen, &peerSync, &badSequence)) {
+                            if (!awdlCoexScheduleCurrent() || !ItlAWDL::sameAddress(cf + 10, awdlCoexSchedPeer)) {
+                                awdlCoexPeerSchedule.reset();
+                                awdlCoexSchedToken = awdlCoexToken;
+                                memcpy(awdlCoexSchedPeer, cf + 10, sizeof(awdlCoexSchedPeer));
+                            }
+                            awdlCoexPeerSchedule.notePeerFrame(heardUS, heardOn);
+                            awdlCoexPeerSchedule.note(peerSync, heardUS, uint8_t(awdlCoexChannel));
+                            ++awdlCoexPeerSyncFrames;
+                            awdlSchedSecondSchedFrames += secondSchedule;
+                        } else if (awdlCoexScheduleCurrent() && ItlAWDL::sameAddress(cf + 10, awdlCoexSchedPeer)) {
+                            if (badSequence) {
+                                ++awdlCoexPeerSequenceRejected;
+                                awdlCoexPeerSchedule.invalidate();
+                            } else {
+                                awdlCoexPeerSchedule.notePeerFrame(heardUS, heardOn);
+                            }
+                        }
+                    }
+                    // A further slot's peer keeps its own schedule (-itlawdlmultipeer).
+                    ItlAWDL::PeerSlot *schedSlot = awdlPeerSlotsUsable > 1 ?
+                        ItlAWDL::addedSlotFor(awdlPeers + 1, awdlPeerSlotsUsable - 1, cf + 10) : nullptr;
+                    if (schedSlot) {
+                        ItlAWDL::PeerSyncInfo slotSync{};
+                        bool slotBadSequence = false;
+                        if (ItlAWDL::peerSyncFromAction(cf, coexLen, &slotSync, &slotBadSequence)) {
+                            if (!awdlPeerScheduleCurrent(*schedSlot)) {
+                                schedSlot->schedule.reset();
+                                schedSlot->scheduleToken = awdlCoexToken;
+                            }
+                            schedSlot->schedule.notePeerFrame(heardUS, heardOn);
+                            schedSlot->schedule.note(slotSync, heardUS, uint8_t(awdlCoexChannel));
+                            awdlSchedSecondSchedFrames += secondSchedule;
+                        } else if (awdlPeerScheduleCurrent(*schedSlot)) {
+                            if (slotBadSequence)
+                                schedSlot->schedule.invalidate();
+                            else
+                                schedSlot->schedule.notePeerFrame(heardUS, heardOn);
+                        }
+                    }
+                }
+                // -itlawdlsvcmerge: the peer's other service records added, if any are missing (iface81).
+                bool handed = false;
+                if (awdlServiceMerge && !fromOwnAddr && ourChannel) {
+                    if (awdlCoexServiceCacheToken != awdlCoexToken) {
+                        awdlServiceCache.clear();
+                        awdlCoexServiceCacheToken = awdlCoexToken;
+                    }
+                    awdlServiceCache.note(cf + 10, cf, coexLen);
+                    unsigned added = 0;
+                    mbuf_t merged = nullptr;
+                    if (!mbuf_getpacket(MBUF_DONTWAIT, &merged) && merged && mbuf_maxlen(merged) > coexLen + 4) {
+                        const size_t room = MIN(size_t(mbuf_maxlen(merged)) - 4, ItlAWDL::kServiceMergeFrameMax);
+                        const size_t n = awdlServiceCache.merge(cf + 10, cf, coexLen,
+                                                                static_cast<uint8_t *>(mbuf_data(merged)), room, &added);
+                        if (n) {
+                            memset(static_cast<uint8_t *>(mbuf_data(merged)) + n, 0, 4);
+                            mbuf_setlen(merged, n + 4);
+                            mbuf_pkthdr_setlen(merged, n + 4);
+                            const IOReturn sent = itlAWDLReceiveAction(getController(), merged, n,
+                                static_cast<uint32_t>(chanidx), rxi->rxi_rssi + IWX_MIN_DBM);
+                            if (sent == kIOReturnSuccess) {
+                                handed = true;
+                                ++awdlCoexForwarded;
+                                ++awdlServiceMergedFrames;
+                                awdlServiceMergedRecords += added;
+                            } else {
+                                ++awdlServiceMergeRefused;
+                                awdlServiceMergeLastError = uint32_t(sent);
+                            }
+                        }
+                    }
+                    if (merged)
+                        mbuf_freem(merged);
+                }
+                mbuf_t copy = nullptr;
+                if (!handed && !mbuf_getpacket(MBUF_DONTWAIT, &copy) && copy && mbuf_maxlen(copy) >= coexLen + 4) {
+                    memcpy(mbuf_data(copy), cf, coexLen);
+                    memset(static_cast<uint8_t *>(mbuf_data(copy)) + coexLen, 0, 4);
+                    mbuf_setlen(copy, coexLen + 4);
+                    mbuf_pkthdr_setlen(copy, coexLen + 4);
+                    if (itlAWDLReceiveAction(getController(), copy, coexLen, static_cast<uint32_t>(chanidx),
+                                             rxi->rxi_rssi + IWX_MIN_DBM) == kIOReturnSuccess)
+                        ++awdlCoexForwarded;
+                    else
+                        ++awdlCoexForwardRefused;
+                }
+                if (copy)
+                    mbuf_freem(copy);
+            } else if (awdlCoexRx) {
+                ++awdlCoexForwardMalformed;
+                // Not AWDL's own format: a Block Ack request or teardown to our address, from a peer we hear.
+                ItlAWDL::AddbaRequest request;
+                bool delbaPeerWasSender = false;
+                uint8_t delbaTid = 0;
+                ItlAWDL::PeerSlot *delbaSlot = nullptr;
+                // Step 2d (-itlschedsecondsync): also during an executed second-channel visit, where a peer that is
+                // only there asks for Block Ack. The frame's own channel says where it was heard.
+                const bool baThere = chanValid && awdlSchedSecondSyncOn() &&
+                    awdlSchedSecondReceiveChannel(ic, unsigned(chanidx));
+                if (awdlCoexData && awdlCoexAddrKnown && !mbuf_next(m) && chanValid &&
+                    (unsigned(chanidx) == awdlCoexChannel || baThere) && awdlCoexPeerKnown(cf + 10, awdlUptimeUS())) {
+                    awdlSchedSecondBaRx += baThere;
+                    if (ItlAWDL::parseAddbaRequest(cf, coexLen, awdlCoexAddr, &request) && awdlFrame) {
+                        ++awdlCoexBaRequests;
+                        awdlCoexBaEvent('Q', request.token, request.tid, 0);
+                        if (request.immediate) {
+                            // The peer's slot, or a free one with -itlawdlmultipeer (slot 0 only without it).
+                            ItlAWDL::PeerSlot *slot = ItlAWDL::slotForRequest(awdlPeers, awdlPeerSlotsUsable,
+                                                                              request.peer, sc->sc_generation,
+                                                                              awdlFirstPeerSlot());
+                            if (!slot) {
+                                ++awdlCoexBaOtherPeer;
+                                if (awdlPeerSlotsUsable > 1)
+                                    ++awdlPeerSlotFull;
+                                if (awdlPeerHandoffEnabled())
+                                    (void)awdlCoexPeerHandoff.note(request, awdlUptimeUS(), sc->sc_generation,
+                                                                 awdlCoexToken, awdlPeerTableEpoch());
+                            } else if (!slot->requests.note(request)) {
+                                ++awdlCoexBaOtherPeer;
+                            } else if (slot->answerLength && slot->answerTid == request.tid &&
+                                       slot->answer[26] != request.token) {
+                                slot->answerLength = 0;
+                            }
+                        }
+                    } else if (ItlAWDL::parseDelba(cf, coexLen, awdlCoexAddr, &delbaPeerWasSender, &delbaTid) &&
+                               delbaTid < 8 &&
+                               (delbaSlot = ItlAWDL::ownedSlotFor(awdlPeers, awdlPeerSlotsUsable, cf + 10))) {
+                        ItlAWDL::PeerSlot &awdlPeer = *delbaSlot;
+                        awdlCoexBaEvent('D', delbaTid, delbaPeerWasSender ? 1 : 0, awdlFrame ? 1 : 0);
+                        if (!awdlFrame)
+                            ++awdlCoexBaNonAwdlBssidAccepted;
+                        if (delbaPeerWasSender) {
+                            if (!awdlFrame && (awdlPeer.rxTids & (1U << delbaTid)))
+                                ++awdlCoexBaNonAwdlBssidApplied;
+                            // A later request on this TID can be handled once removal finishes.
+                            awdlPeer.requests.discard(delbaTid);
+                            if (awdlPeer.answerLength && awdlPeer.answerTid == delbaTid)
+                                awdlPeer.answerLength = 0;
+                            awdlPeer.rxIdleTids &= uint8_t(~(1U << delbaTid));
+                            // Its session for sending to us: removed from the firmware on the next pass.
+                            ++awdlCoexBaDelbas;
+                            awdlPeer.rxTidTeardown |= uint8_t(1U << delbaTid);
+                        } else if (delbaTid == kAwdlBaTxTid &&
+                                   (awdlPeer.txState == kCoexBaTxAgreed || awdlPeer.txState == kCoexBaTxEnabling)) {
+                            // Our session for sending to it: back to the single-frame queue, and ask again.
+                            if (!awdlFrame)
+                                ++awdlCoexBaNonAwdlBssidApplied;
+                            ++awdlCoexBaTxDelbas;
+                            awdlPeer.txAmsduAgreed = false;   // a new agreement decides again
+                            awdlPeer.txState = kCoexBaTxAsking;
+                            ++awdlPeer.txToken;
+                            awdlPeer.probeTried = 0;
+                            awdlPeer.probeUntilUS = 0;
+                            (&awdlPeer == &awdlPeers[0] ? awdlCoexBaTxAsks : awdlPeer.txAsks) = 0;
+                            awdlPeer.txLastAskUS = 0;
+                        }
+                    } else {
+                        ItlAWDL::AddbaAnswer answer;
+                        const bool parsed = ItlAWDL::parseAddbaAnswer(cf, coexLen, awdlCoexAddr, &answer);
+                        // The answering peer's slot (slot 0 when it has none), and its own count of our requests.
+                        ItlAWDL::PeerSlot *answerSlot = ItlAWDL::addedSlotFor(awdlPeers, awdlPeerSlotsUsable, cf + 10);
+                        ItlAWDL::PeerSlot &awdlPeer = answerSlot ? *answerSlot : awdlPeers[0];
+                        uint32_t &askCount = &awdlPeer == &awdlPeers[0] ? awdlCoexBaTxAsks : awdlPeer.txAsks;
+                        const bool matches = parsed && awdlPeer.txState == kCoexBaTxAsking && askCount &&
+                            awdlPeer.added && ItlAWDL::sameAddress(cf + 10, awdlPeer.addr) &&
+                            answer.token == awdlPeer.txToken && answer.tid == kAwdlBaTxTid;
+                        if (parsed)
+                            awdlCoexBaEvent('R', answer.token, answer.status,
+                                            (matches ? 1U : 0U) | (answer.immediate ? 2U : 0U) |
+                                            (awdlFrame ? 4U : 0U), answer.window);
+                        if (matches) {
+                            if (!awdlFrame)
+                                ++awdlCoexBaNonAwdlBssidAccepted;
+                            if (!answer.status && !answer.immediate)
+                                ++awdlCoexBaTxPolicyRefusals; // Delayed Block Ack isn't supported: treated as a refusal.
+                            if (answer.status || !answer.immediate) {
+                                ++awdlCoexBaTxRefusals;
+                                awdlPeer.txRestUntilUS = awdlUptimeUS() + 20000000ULL;
+                                ++awdlPeer.txToken;
+                                awdlPeer.probeTried = 0;
+                                awdlPeer.probeUntilUS = 0;
+                                askCount = 0;
+                            } else {
+                                if (!awdlFrame)
+                                    ++awdlCoexBaNonAwdlBssidApplied;
+                                ++awdlCoexBaTxAgreements;
+                                if (&awdlPeer != &awdlPeers[0])
+                                    ++awdlPeerTxAgreements;
+                                // -itlawdlamsdutx: whether the peer accepts our A-MSDUs in this agreement.
+                                awdlPeer.txAmsduAgreed = awdlAmsduTx && answer.amsdu;
+                                if (awdlAmsduTx)
+                                    ++(answer.amsdu ? awdlAmsduTxAgreed : awdlAmsduTxRefused);
+                                // A window of 0 isn't valid in an answer; it's taken as our requested 64.
+                                awdlPeer.txWindow = answer.window && answer.window < 64 ? answer.window : 64;
+                                if (awdlPeer.txWindow < 64)
+                                    ++awdlCoexBaTxSmallWindows;
+                                awdlPeer.txState = kCoexBaTxEnabling;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+        }
+        else if (awdlFrame && (cf[0] & 0x0c) == 0x08) {
+            ++awdlCoexAwdlData;
+            if (awdlSlotDiag) {
+                const bool group = cf[4] & 1;
+                const bool toUs = !group && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr);
+                if (toUs) {
+                    ++awdlSlotUcastToUs;
+                    ++(awdlCoexPromiscLive ? awdlSlotDiagState.ucastPromisc : awdlSlotDiagState.ucastFiltered);
+                }
+                if ((group || toUs) && chanValid && unsigned(chanidx) == awdlCoexChannel)
+                    awdlSlotDiagState.noteRx(awdlSchedPlanClockNow,
+                                             ItlAWDL::SlotDiag::bankFor(awdlSchedPlanListener), awdlUptimeUS(),
+                                             group ? ItlAWDL::kSlotRxGroup : ItlAWDL::kSlotRxUcastToUs,
+                                             awdlSchedSpActive);
+            }
+#if defined(ITL_AWDL_NATIVE)
+            // AWDL data heard by the listener, without the FCS. awdl0's hand-off expects the monitor-mode
+            // layout, four bytes after the frame, so it gets a copy with them zeroed.
+            const size_t dataLen = mbuf_len(m);
+            ++((cf[4] & 1) ? awdlCoexDataRxGroup : awdlCoexDataRxUcast);
+            if (!(cf[4] & 1)) {
+                if (cf[1] & 0x08)
+                    ++awdlCoexDataRxRetry;
+                ++awdlCoexRxModulation[(uint32_t(rate_n_flags) & IWX_RATE_MCS_MOD_TYPE_MSK) >> IWX_RATE_MCS_MOD_TYPE_POS];
+                if ((uint32_t(rate_n_flags) & IWX_RATE_MCS_CHAN_WIDTH_MSK) == IWX_RATE_MCS_CHAN_WIDTH_80)
+                    ++awdlCoexRxWide80;
+                if (awdlVht80TwoStream(rate_n_flags))
+                    ++awdlCoexRxVht80TwoStream;
+            }
+            if (awdlCoexData && (mbuf_next(m) || dataLen + 4 > sizeof(awdlCoexDataBuf)))
+                ++awdlCoexDataRxNotCopied;   // was silent
+            if (awdlCoexData && !mbuf_next(m) && dataLen + 4 <= sizeof(awdlCoexDataBuf)) {
+                ++awdlCoexDataRx;
+                ItlAWDL::DataFrameView view;
+                const bool ch6Group = awdlCoexCh6Group && chanValid && (cf[4] & 1) && awdlSchedCh6 &&
+                    unsigned(chanidx) == kAwdlSchedCh6Channel;
+                const bool secondChannel = chanValid && awdlSchedSecondReceiveChannel(ic, unsigned(chanidx));
+                if (!chanValid || (unsigned(chanidx) != awdlCoexChannel && !ch6Group && !secondChannel)) {
+                    ++awdlCoexDataRxOffChannel;
+                } else if (!awdlCoexPeerKnown(cf + 10, awdlUptimeUS())) {
+                    ++awdlCoexDataRxUnknownPeer;
+                    awdlCoexNoteRejectReason(cf + 10, awdlUptimeUS());
+                } else if (ItlAWDL::parseDataFrame(cf, dataLen, false, &view) == ItlAWDL::ParseResult::Valid) {
+                    memcpy(awdlCoexDataBuf, cf, dataLen);
+                    memset(awdlCoexDataBuf + dataLen, 0, 4);
+                    if (!(cf[4] & 1) && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
+                        awdlCoexPeerData(cf + 10, awdlUptimeUS(), true);
+                    if (ItlAWDL::PeerSlot *dataSlot = ItlAWDL::addedSlotFor(awdlPeers, awdlPeerSlotsUsable, cf + 10)) {
+                        ItlAWDL::PeerSlot &awdlPeer = *dataSlot;
+                        awdlPeer.lastUS = awdlUptimeUS();
+                        // Unicast data from the peer to the Mac (receiver address), not to another device heard
+                        // while promiscuous.
+                        if (awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
+                            awdlPeer.dataRxUS = awdlPeer.lastUS;
+                        if (awdlCoexAddrKnown && ItlAWDL::sameAddress(view.destination, awdlCoexAddr))
+                            (void)awdlCoexPeerKnown(cf + 10, awdlPeer.lastUS, true);
+                        if (!(cf[4] & 1) && dataLen >= 1200) {
+                            awdlPeer.lastRxPayloadUS = awdlPeer.lastUS;
+                            ++awdlPeer.diagRxBulk;   // ITLAWDLPeerTraffic
+                            awdlPeer.diagRxChannel = uint8_t(chanidx);
+                            static const uint16_t kRxWidthMHz[] = {20, 40, 80, 160, 320, 0, 0, 0};
+                            awdlPeer.diagRxWidth = kRxWidthMHz[(uint32_t(rate_n_flags) & IWX_RATE_MCS_CHAN_WIDTH_MSK) >>
+                                                               IWX_RATE_MCS_CHAN_WIDTH_POS];
+                        }
+                        // QoS data to us: TID in the QoS control field. Group data and TIDs 8-15 can't belong to
+                        // a receive session, so they don't keep one alive.
+                        if ((cf[0] & 0xf0) == 0x80 && dataLen >= 26 && !(cf[4] & 1) && (cf[24] & 0x0f) < 8 &&
+                            awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
+                            awdlPeer.rxTidLastUS[cf[24] & 7] = awdlPeer.lastUS;
+                        if (&awdlPeer != &awdlPeers[0] && !ch6Group && !secondChannel) {
+                            awdlPeer.scheduleRxUS = awdlPeer.lastUS;
+                            if (awdlPeerScheduleCurrent(awdlPeer))
+                                awdlPeer.schedule.notePeerFrame(awdlPeer.scheduleRxUS);
+                        }
+                    }
+                    itlAWDLObserveData(getController(), awdlCoexDataBuf, dataLen + 4);
+                    if (ch6Group)
+                        ++awdlCoexDataRxCh6Group;
+                    if (awdlSchedCh6Peer && (cf[4] & 1)) {   // group data per slot, on 6 and on our channel
+                        const uint32_t slot = ItlAWDL::clockEawAt(awdlSchedPlanClockNow, awdlUptimeUS(), nullptr) % 16;
+                        ++(ch6Group ? awdlGroupRxSlotCh6 : awdlGroupRxSlotListener)[slot];
+                    }
+                    if (!ch6Group && !secondChannel && awdlCoexScheduleCurrent() && ItlAWDL::sameAddress(cf + 10, awdlCoexSchedPeer)) {
+                        awdlCoexSchedPeerRxUS = awdlUptimeUS();
+                        awdlCoexPeerSchedule.notePeerFrame(awdlCoexSchedPeerRxUS);
+                    }
+                    ++awdlCoexDataRxDelivered;
+                    if (secondChannel)
+                        ++awdlSchedSecondRx;
+                    awdlCoexLastDataUS = awdlUptimeUS();
+                } else {
+                    ++awdlCoexDataRxMalformed;
+                }
+            }
+#endif
+        }
+        else
+            ++awdlCoexOther;
+        if (++awdlCoexPublished % 512 == 0)
+            awdlCoexPublish();
+        // Frames with AWDL's BSSID are never the station's, whatever the filter: they stop at the hand-off.
+        if ((awdlFrame || baToUs) && awdlCoexRx) {
+            mbuf_freem(m);
+            return;
+        }
+    }
+    // While a scan runs, beacons and probe responses go on to net80211 whatever channel they came in on: the
+    // scan's results come from them. Without this, the two rules below hid every network on channel 6 and on the
+    // listener's channel (an iPhone's hotspot, typically) from macOS's scans, unless the station was already there.
+    // AWDL's own frames carry its BSSID and stopped at the hand-off above.
+    // macOS's scan is the WCL request until finishWCLScan: ic_wcl_scan_requested. (ic_wcl_scan_active is the
+    // request's type, active or passive, and stays set after the scan, so it kept this open for good: #119.)
+    const uint8_t *scanFrame = mtod(m, const uint8_t *);
+    const bool scanResult = mbuf_len(m) >= 24 && (scanFrame[0] == 0x80 || scanFrame[0] == 0x50) &&
+        (ic->ic_state == IEEE80211_S_SCAN || (ic->ic_flags & IEEE80211_F_BGSCAN)
+#ifdef AIRPORT_WCL
+         || ic->ic_wcl_scan_requested
+#endif
+        );
+#ifdef AIRPORT_WCL
+    if (scanResult && itlScanDiagOn && chanValid)   // every one, before net80211 decides on it
+        itlScanDiag.noteHeard(unsigned(chanidx), scanFrame, mbuf_len(m));
+#endif
+    if (scanResult && ((awdlSchedCh6 && awdlSchedCh6Added && chanValid && unsigned(chanidx) == kAwdlSchedCh6Channel) ||
+                       (awdlCoexProbe && (awdlCoexPromiscLive || awdlCoexPromiscUncertain))))
+        ++awdlScanFramesPassed;
+    // channel 6's handle is always promiscuous. What it hears on 6 goes no further than the AWDL
+    // hand-off above, unless the station itself is on 6.
+    if (!scanResult && awdlSchedCh6 && awdlSchedCh6Added && chanValid && unsigned(chanidx) == kAwdlSchedCh6Channel) {
+        struct iwx_node *stationNode6 = (struct iwx_node *)ic->ic_bss;
+        const bool stationOn6 = stationNode6 && stationNode6->in_phyctxt && stationNode6->in_phyctxt->channel &&
+            ieee80211_chan2ieee(ic, stationNode6->in_phyctxt->channel) == kAwdlSchedCh6Channel;
+        if (!stationOn6) {
+            ++awdlSchedCh6Dropped;
+            mbuf_freem(m);
+            return;
+        }
+    }
+    // With promiscuous receive (or a filter state the firmware may hold), what the listener hears goes no
+    // further than the AWDL hand-off above, whatever its length. A frame is the listener's if the firmware's
+    // MAC mask names the listener and not the station, or if it came in on the listener's channel while the
+    // station is on another. A frame with neither usable is counted and left to the station.
+    if (!scanResult && awdlCoexProbe && (awdlCoexPromiscLive || awdlCoexPromiscUncertain)) {
+        if (awdlCoexListenerFrame(ic, chanValid, unsigned(chanidx), awdlRxMacMaskValid, awdlRxMacMask)) {
+            ++awdlCoexPromiscDropped;
+            mbuf_freem(m);
+            return;
+        }
+        if (!chanValid && !(awdlRxMacMaskValid && awdlRxMacMask))
+            ++awdlCoexPromiscAmbiguous;
+    }
+
+    if (awdlRx) {
+        awdlRxObserve(sc, m, chanidx, rxi->rxi_rssi, device_timestamp);
+        const uint8_t *frameBytes = mtod(m, const uint8_t *);
+        if (mbuf_len(m) >= 24 && (frameBytes[0] & 0x0c) == 8 && ItlAWDL::knownAddress(awdlOwnAddress) &&
+            ItlAWDL::sameAddress(frameBytes + 4, awdlOwnAddress))
+        {
+            if (awdlTx80 && awdlWide80Live && chanidx == 149 &&
+                (rate_n_flags & IWX_RATE_MCS_MOD_TYPE_MSK) == IWX_RATE_MCS_VHT_MSK &&
+                (rate_n_flags & IWX_RATE_MCS_CHAN_WIDTH_MSK) == IWX_RATE_MCS_CHAN_WIDTH_80 &&
+                ItlAWDL::knownAddress(awdlLastPeer) && ItlAWDL::sameAddress(frameBytes + 10, awdlLastPeer)) {
+                memcpy(awdlTx80Peer, frameBytes + 10, sizeof(awdlTx80Peer));
+                awdlTx80PeerUS = awdlUptimeUS();
+                awdlTx80PeerGeneration = sc->sc_generation;
+            }
+            ItlAWDL::noteRxRate(awdlRxRates, nitems(awdlRxRates), uint32_t(rate_n_flags), awdlRxRatesOverflow);
+            if (awdlRxPhyInfo & IWX_RX_MPDU_PHY_AMPDU)
+                ++awdlBaRxAmpdu;
+        }
+    }
     wh = mtod(m, struct ieee80211_frame *);
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
@@ -5253,6 +13046,11 @@ iwx_detect_duplicate(struct iwx_softc *sc, mbuf_t m,
         (hasqos && (subtype & IEEE80211_FC0_SUBTYPE_NODATA)) ||
         IEEE80211_IS_MULTICAST(wh->i_addr1))
         return 0;
+    // Unicast frames from anyone but the Wi-Fi network's AP (AWDL peers) keep their own sequence state per
+    // transmitter, so one peer's sequence numbers never drop or pass another's (AWDLRxDup.hpp). Looked up only here,
+    // after control and group frames return, so nearby networks' beacons and broadcasts don't take the records.
+    if (mbuf_len(m) >= 16 && !IEEE80211_ADDR_EQ(wh->i_addr2, in->in_ni.ni_macaddr))
+        dup_data = awdlRxDup.stateFor(wh->i_addr2);
 
     if (hasqos) {
         tid = (ieee80211_get_qos(wh) & IEEE80211_QOS_TID);
@@ -5464,7 +13262,9 @@ iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
         return 0;
 
     rxba = &sc->sc_rxba_data[baid];
-    if (rxba->reorder_buf.buf_size == 0 || tid != rxba->tid || rxba->sta_id != IWX_STATION_ID)
+    // Only a live infrastructure agreement on this BAID: never one that was cleared (its BAID may be reused).
+    if (rxba->reorder_buf.buf_size == 0 || rxba->reorder_buf.removed || rxba->baid != baid ||
+        tid != rxba->tid || rxba->sta_id != IWX_STATION_ID)
         return 0;
     
     if (rxba->timeout != 0)
@@ -5626,6 +13426,12 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     else
         desc_size = IWX_RX_DESC_SIZE_V1;
     
+    // The whole descriptor must be present before any field of it is read (security audit C02).
+    if (maxlen < desc_size) {
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
     if (!(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK)) ||
         !(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_OVERRUN_OK))) {
         mbuf_freem(m);
@@ -5633,16 +13439,30 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     }
     
     len = le16toh(desc->mpdu_len);
+    const bool rxDescAx = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+    const uint8_t rxDescChan = rxDescAx ? desc->v3.channel : desc->v1.channel;
+    const uint32_t rxDescRate = le32toh(rxDescAx ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
+    const uint8_t rxDescMask = rxDescAx ? desc->v3.mac_context : 0;
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
         /* Allow control frames in monitor mode. */
         if (len < sizeof(struct ieee80211_frame_cts)) {
             ic->ic_stats.is_rx_tooshort++;
+            if (len <= maxlen - desc_size)
+                itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
             IC2IFP(ic)->netStat->inputErrors++;
             mbuf_freem(m);
             return;
         }
     } else if (len < sizeof(struct ieee80211_frame)) {
+        if (awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx,
+                                  rxDescMask)) {
+            ++awdlCoexPromiscEarlyShort;
+            mbuf_freem(m);
+            return;
+        }
         ic->ic_stats.is_rx_tooshort++;
+        if (len <= maxlen - desc_size)
+            itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
         IC2IFP(ic)->netStat->inputErrors++;
         mbuf_freem(m);
         return;
@@ -5684,6 +13504,13 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
             /* Padding is inserted after the IV. */
             hdrlen += IEEE80211_CCMP_HDRLEN;
         }
+        // The header, its IV and the two padding bytes must all lie inside the frame.
+        if (hdrlen + 2 > len) {
+            ic->ic_stats.is_rx_tooshort++;
+            IC2IFP(ic)->netStat->inputErrors++;
+            mbuf_freem(m);
+            return;
+        }
         
         //        memmove(m->m_data + 2, m->m_data, hdrlen);
         memmove((uint8_t*)mbuf_data(m) + 2, mbuf_data(m), hdrlen);
@@ -5707,6 +13534,9 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
      */
     if (desc->mac_flags2 & IWX_RX_MPDU_MFLG2_AMSDU) {
         struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+        static const uint8_t kAwdlBssidAmsdu[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+        if (mbuf_len(m) >= 24 && !memcmp(wh->i_addr3, kAwdlBssidAmsdu, 6))
+            ++awdlAmsduRxSubframes;
         uint8_t subframe_idx = (desc->amsdu_info &
                                 IWX_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK);
         if (subframe_idx > 0)
@@ -5729,23 +13559,66 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
      * the TID supplied in QoS frame headers and this TID is implicitly
      * verified as part of the CCMP nonce.
      */
+    if ((mtod(m, const struct ieee80211_frame *)->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
+        awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx, rxDescMask)) {
+        ++awdlCoexPromiscEarlyProtected;
+        mbuf_freem(m);
+        return;
+    }
+    const uint32_t diagNotCcm = ic->ic_stats.is_ccmp_hw_notccm, diagMic = ic->ic_stats.is_ccmp_hw_micfail;
     if (iwx_rx_hwdecrypt(sc, m, le16toh(desc->status), &rxi)) {
+        if (itlRxDiag) {
+            const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
+                ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
+            itlRxDiagNote(kind, ic, mtod(m, const uint8_t *), (uint32_t)mbuf_len(m), rxDescAx, rxDescMask, rxDescChan,
+                          rxDescRate);
+        }
         mbuf_freem(m);
         return;
     }
     
+    bool awdlPeerData = false;
+    if (awdlRx && mbuf_len(m) >= 24 && ItlAWDL::knownAddress(awdlOwnAddress)) {
+        const uint8_t *f = mtod(m, const uint8_t *);
+        awdlPeerData = (f[0] & 0x0c) == 8 && !(f[0] & 0x40) && ItlAWDL::sameAddress(f + 4, awdlOwnAddress);
+        if (awdlPeerData) {
+            const bool qos = (f[0] & 0x80) && mbuf_len(m) >= 26;
+            if (!qos)
+                ++awdlRxSequences.counts.noQos;
+            awdlRxSequences.note(qos ? f[24] & 7U : 0U, uint16_t((f[22] | f[23] << 8) >> 4), f[1] & 0x08, mbuf_pkthdr_len(m));
+            const uint16_t framePhy = le16toh(desc->phy_info);
+            if (framePhy & IWX_RX_MPDU_PHY_AMPDU)
+                awdlRxSequences.noteAmpdu(framePhy & IWX_RX_MPDU_PHY_AMPDU_TOGGLE);
+        }
+    }
     if (iwx_detect_duplicate(sc, m, desc, &rxi)) {
+        if (awdlPeerData)
+            ++awdlRxSequences.counts.duplicatesDropped;
         mbuf_freem(m);
         return;
     }
     
     rssi = iwx_rxmq_get_signal_strength(sc, desc);
+    {
+        // Both antennas' signal, AWDL frames and the AP's apart (ITLAWDLChainRssi).
+        const uint8_t eA = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 ? desc->v3.energy_a : desc->v1.energy_a;
+        const uint8_t eB = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 ? desc->v3.energy_b : desc->v1.energy_b;
+        if (mbuf_len(m) >= 24) {
+            static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+            const uint8_t *hdr = mtod(m, const uint8_t *);
+            if (!memcmp(hdr + 16, awdlBssid, 6))
+                awdlChainAwdl.note(eA, eB);
+            else if (ic->ic_bss && ic->ic_state == IEEE80211_S_RUN && IEEE80211_ADDR_EQ(hdr + 10, ic->ic_bss->ni_macaddr))
+                awdlChainSta.note(eA, eB);
+        }
+    }
     rssi = (0 - IWX_MIN_DBM) + rssi;    /* normalize */
     rssi = MIN(rssi, ic->ic_max_rssi);    /* clip to max. 100% */
     
     rxi.rxi_rssi = rssi;
     
     phy_info = le16toh(desc->phy_info);
+    awdlRxPhyInfo = phy_info;
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
         rate_n_flags = le32toh(desc->v3.rate_n_flags);
         chanidx = desc->v3.channel;
@@ -5764,9 +13637,12 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                        rate_n_flags, device_timestamp, &rxi, ml))
         return;
     
+    awdlRxMacMaskValid = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+    awdlRxMacMask = awdlRxMacMaskValid ? desc->v3.mac_context : 0;
     iwx_rx_frame(sc, m, chanidx, le16toh(desc->status),
                  (phy_info & IWX_RX_MPDU_PHY_SHORT_PREAMBLE),
                  rate_n_flags, device_timestamp, &rxi, ml);
+    awdlRxMacMaskValid = false;
 }
 
 void ItlIwx::
@@ -5781,13 +13657,132 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     
     KASSERT(tx_resp->frame_count == 1, "tx_resp->frame_count == 1");
     
+    const bool coexFrame = (awdlCoexQueue >= 0 && tx_resp->tx_queue == awdlCoexQueue) ||
+        (awdlCoexOrphanQueue >= 0 && tx_resp->tx_queue == awdlCoexOrphanQueue) ||
+        (awdlCh6TxQueue >= 0 && tx_resp->tx_queue == awdlCh6TxQueue) ||
+        awdlPeerForTxQueue(tx_resp->tx_queue) != nullptr;   // a peer's aggregation queue is AWDL's too
+    bool burstFrame = false;
+    if (awdlWindow > 1 && !awdlMonitorPending && awdlBurst.count && awdlMonitorGeneration == sc->sc_generation &&
+        tx_resp->tx_queue == awdlMonitorQueue) {
+        // Single frames only go when none of these are in flight, so this is the oldest.
+        burstFrame = true;
+        const bool sentOK = status == IWX_TX_STATUS_SUCCESS;
+        const auto *sent = awdlBurst.front();
+        const bool resent = sent->isRetry;
+        if (sent->requestedWideRate) {
+            const uint32_t rate = le32toh(tx_resp->initial_rate);
+            const bool reportedWide = (rate & IWX_RATE_MCS_MOD_TYPE_MSK) == IWX_RATE_MCS_VHT_MSK &&
+                (rate & IWX_RATE_MCS_CHAN_WIDTH_MSK) == IWX_RATE_MCS_CHAN_WIDTH_80;
+            ++awdlTx80Completed;
+            if (reportedWide)
+                ++awdlTx80Reported;
+            if (sentOK && reportedWide) {
+                ++awdlTx80Acked;
+                if (awdlTx80ConsecutiveMisses < 8)
+                    awdlTx80ConsecutiveMisses = 0;
+            } else if (awdlTx80ConsecutiveMisses < 8) {
+                ++awdlTx80ConsecutiveMisses;
+            }
+        }
+        const uint64_t doneUS = awdlUptimeUS();
+        awdlTxTrace.noteCompletion(doneUS, sent->submitUS, awdlTxService.lastBusy, sentOK, sent->requestedWideRate,
+                                   le16toh(tx_resp->wireless_media_time), awdlBurst.count);
+        awdlTxService.note(doneUS, awdlBurst.count > 1, le16toh(tx_resp->wireless_media_time), tx_resp->failure_frame,
+                           tx_resp->failure_rts, tx_resp->bt_kill_count, le32toh(tx_resp->initial_rate),
+                           awdlRxAllFrames, awdlRxFromPeer);
+        if (doneUS >= sent->submitUS) {
+            const uint64_t flight = doneUS - sent->submitUS;
+            ++(sentOK ? awdlFlightOK : awdlFlightFail)[ItlAWDL::flightBin(flight)];
+            awdlFlightSumUS += flight;
+        }
+        awdlLastDoneUS = doneUS;
+        auto &results = awdlRateResults[sent->step];
+        ++results[sentOK ? 1 : 2];
+        results[3] += tx_resp->failure_frame;
+        if (!sentOK)
+            awdlDataLastFailure = unsigned(status);
+        if (resent) {
+            if (sentOK) {
+                ++awdlResendRecovered;
+                awdlResend = ItlAWDL::ResendState{};
+            } else {
+                const bool wasHeld = awdlResend.held;
+                if (!ItlAWDL::resendAfterFailure(awdlResend, doneUS) && wasHeld)
+                    ++awdlResendGaveUp;
+            }
+        } else {
+            ++(sentOK ? awdlDataOK : awdlDataFailed)[1];
+            ItlAWDL::noteDataResult(awdlDataRate, sentOK);
+        }
+        awdlBurst.complete(sentOK);
+        awdlKickTransmit = true;
+    }
+    if (awdlMonitorPending && awdlMonitorGeneration == sc->sc_generation &&
+        tx_resp->tx_queue == awdlMonitorQueue) {
+        awdlMonitorCompletedOK = status == IWX_TX_STATUS_SUCCESS;
+        ItlAWDL::recordAck(awdlAcks, int(awdlAckPending), unsigned(status), tx_resp->failure_frame);
+        if (awdlDataInFlight) {
+            const unsigned kind = awdlDataInFlight - 1;
+            const bool sentOK = status == IWX_TX_STATUS_SUCCESS;
+            // Resends have their own counters, so these stay per frame, on its first try.
+            const bool firstTry = kind == 0 || !awdlResend.attempts;
+            if (!sentOK)
+                awdlDataLastFailure = unsigned(status);
+            if (firstTry)
+                ++(sentOK ? awdlDataOK : awdlDataFailed)[kind];
+            if (kind == 1) {
+                const uint64_t doneUS = awdlUptimeUS();
+                if (doneUS >= awdlSubmitUS) {
+                    const uint64_t flight = doneUS - awdlSubmitUS;
+                    ++(sentOK ? awdlFlightOK : awdlFlightFail)[ItlAWDL::flightBin(flight)];
+                    awdlFlightSumUS += flight;
+                }
+                awdlLastDoneUS = doneUS;
+                if (firstTry)
+                    ItlAWDL::noteDataResult(awdlDataRate, sentOK);
+                auto &results = awdlRateResults[awdlDataStepInFlight];
+                ++results[sentOK ? 1 : 2];
+                results[3] += tx_resp->failure_frame;
+                if (sentOK) {
+                    if (!firstTry)
+                        ++awdlResendRecovered;
+                    awdlResend = ItlAWDL::ResendState{};
+                } else {
+                    const bool wasHeld = awdlResend.held;
+                    if (!ItlAWDL::resendAfterFailure(awdlResend, awdlUptimeUS()) && wasHeld)
+                        ++awdlResendGaveUp;
+                }
+            }
+        }
+        // Firmware can't credit ACKs to the foreign address, so it would skew this table.
+        if (ItlAWDL::ackProbeIsPeer(awdlAckPending) && awdlAckPending != ItlAWDL::AckProbe::PeerForeign)
+            ItlAWDL::recordPeerProbe(awdlPeerProbes, nitems(awdlPeerProbes), awdlPeerProbeCount, awdlAckTarget,
+                                     status == IWX_TX_STATUS_SUCCESS, awdlAckTargetRssi);
+        if (awdlBaResponseInFlight) {
+            awdlBaResponseInFlight = false;
+            ++awdlBaResponsesDone;
+            awdlBaResponseLastStatus = unsigned(status);
+            if (status == IWX_TX_STATUS_SUCCESS) {
+                ++awdlBaResponsesAcked;
+                awdlBaPeerAccepted = true;
+            }
+            awdlSessLog("addba answer sent, status %d\n", status);
+        }
+        awdlTxLog("single-frame firmware completion queue %d status %d\n", awdlMonitorQueue, status);
+    }
     txfail = (status != IWX_TX_STATUS_SUCCESS);
     
     if (txfail) {
-        XYLog("%s %d OUTPUT_ERROR type=%d status=%d\n", __FUNCTION__, __LINE__, txd->type, status);
-        ifp->netStat->outputErrors++;
-        if (txd->type == IEEE80211_FC0_TYPE_MGT)
-            iwx_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
+        // Unanswered probes are expected and would flush the startup log.
+        if (awdlAckPending == ItlAWDL::AckProbe::None && !awdlDataInFlight && !burstFrame)
+            XYLog("%s %d OUTPUT_ERROR type=%d status=%d\n", __FUNCTION__, __LINE__, txd->type, status);
+        // The second context's frames are AWDL's, not Wi-Fi's: they don't count against en0 or move
+        // the station's management antenna.
+        if (!coexFrame) {
+            ifp->netStat->outputErrors++;
+            if (txd->type == IEEE80211_FC0_TYPE_MGT)
+                iwx_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
+        }
     }
 }
 
@@ -5824,6 +13819,28 @@ iwx_txd_done(struct iwx_softc *sc, struct iwx_tx_data *txd)
     KASSERT(txd->in, "txd->in");
     ieee80211_release_node(ic, &txd->in->in_ni);
     txd->in = NULL;
+    if (txd == awdlMonitorPending) {
+        awdlMonitorPending = nullptr;
+        awdlTxLog("single-frame buffer and node reclaimed on completion\n");
+        // An unacknowledged probe is the measurement, not a transmit fault.
+        const bool ackProbeDone = awdlAckPending != ItlAWDL::AckProbe::None || awdlDataInFlight;
+        const bool dataFinished = awdlDataInFlight != 0;
+        awdlAckPending = ItlAWDL::AckProbe::None;
+        awdlDataInFlight = 0;
+        if (awdlSyncTrain && (awdlMonitorCompletedOK || ackProbeDone) && awdlMonitorSubmitted < awdlTrainLimit() &&
+            awdlMonitorGeneration == sc->sc_generation) {
+            awdlMonitorProbeStarted = false;
+            awdlMonitorTxAttempted = false;
+            // Only one frame is in flight, so waiting for the timer would limit throughput.
+            // The ring slot isn't reclaimed yet, so the next send waits for awdlAfterCompletion.
+            if (dataFinished && awdlDataTx)
+                awdlKickTransmit = true;
+        }
+        if (awdlSyncTrain)
+            awdlTxLog("sync train completed %u of %u success %u\n", awdlMonitorSubmitted,
+                      awdlTrainLimit(),
+                      awdlMonitorCompletedOK ? 1U : 0U);
+    }
 }
 
 void ItlIwx::
@@ -5833,8 +13850,8 @@ iwx_clear_oactive(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     struct _ifnet *ifp = &ic->ic_if;
 
     if (ring->queued < ring->low_mark) {
-        sc->qfullmsk &= ~(1 << ring->qid);
-        if (sc->qfullmsk == 0 && ifq_is_oactive(&ifp->if_snd)) {
+        sc->qfullmsk.clear(ring->qid);
+        if (sc->qfullmsk.empty() && ifq_is_oactive(&ifp->if_snd)) {
             ifq_clr_oactive(&ifp->if_snd);
             (*ifp->if_start)(ifp);
         }
@@ -5844,17 +13861,57 @@ iwx_clear_oactive(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     }
 }
 
+// Whether a firmware completion boundary may be reclaimed on this ring: the ring has to be allocated
+// (a power-of-two size that fits its slot array), the boundary inside it, and the slots it would free no
+// more than are outstanding. A stale or backward boundary would otherwise wrap and free newer frames,
+// and an unallocated ring would reclaim modulo zero.
+static bool
+iwx_txq_reclaim_ok(const struct iwx_tx_ring *ring, int idx)
+{
+    const unsigned n = ring->ring_count;
+    if (n == 0 || n > nitems(ring->data) || (n & (n - 1)) != 0 || ring->desc == NULL)
+        return false;
+    if (idx < 0 || unsigned(idx) >= n || ring->tail < 0 || unsigned(ring->tail) >= n)
+        return false;
+    const unsigned freed = (unsigned(idx) - unsigned(ring->tail) + n) % n;
+    const unsigned written = (unsigned(ring->cur) - unsigned(ring->tail) + n) % n;
+    const unsigned queued = ring->queued > 0 ? unsigned(ring->queued) : 0;
+    return freed <= (queued > written ? queued : written);
+}
+
+
 void ItlIwx::
 iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_rx_data *data)
 {
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_compressed_ba_notif *ba_res = (struct iwx_compressed_ba_notif *)pkt->data;
     uint8_t tid;
-    uint8_t qid;
+    uint16_t qid; // The full TVQM queue number; 8 bits would alias queue 256 onto queue 0.
     int i;
     struct iwx_tx_ring *ring;
 
-    sc->sc_tx_timer = 0;
+    // The firmware's entry count says how many TFD records follow. Nothing is read, the station watchdog
+    // isn't touched and no ring changes unless the payload holds them all and every record names an
+    // allocated queue with a boundary that is safe to reclaim. (The TID isn't used as an index here.)
+    {
+        const size_t payload = iwx_rx_packet_payload_len(pkt);
+        if (payload < offsetof(struct iwx_compressed_ba_notif, tfd))
+            return;
+        const size_t count = le16toh(ba_res->tfd_cnt);
+        if (payload < offsetof(struct iwx_compressed_ba_notif, tfd) + count * sizeof(ba_res->tfd[0]))
+            return;
+        for (size_t n = 0; n < count; ++n) {
+            const uint16_t q = le16toh(ba_res->tfd[n].q_num);
+            if (q >= nitems(sc->txq))
+                return;
+            const struct iwx_tx_ring *r = &sc->txq[q];
+            if (!iwx_txq_reclaim_ok(r, int(IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_res->tfd[n].tfd_index),
+                                                                   r->ring_count)))) {
+                ++awdlReclaimRefused;
+                return;
+            }
+        }
+    }
 
     if (le32toh(ba_res->flags) != IWX_BA_RESP_TX_BAR && le32toh(ba_res->flags) != IWX_BA_RESP_TX_AGG){
         DPRINTFN(3, ("BA_NOTIFICATION flags %x, sent:%d, acked:%d, tfd_cnt:%d, query_frame_cnt:%d, retry_cnt:%d\n",
@@ -5872,25 +13929,144 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
     if (!le16toh(ba_res->tfd_cnt))
         return;
 
+    bool coexReclaimed = false, coexNotified = false;
+    ItlAWDL::PeerSlot *peerReclaimed = nullptr;   // a further slot whose aggregation queue just drained some
     /* Free per TID */
     for (i = 0; i < le16toh(ba_res->tfd_cnt); i++) {
         struct iwx_compressed_ba_tfd *ba_tfd = &ba_res->tfd[i];
 
-        tid = ba_tfd->tid;
-
         qid = le16toh(ba_tfd->q_num);
+        if (qid >= nitems(sc->txq) || !sc->txq[qid].ring_count)
+            continue;
         ring = &sc->txq[qid];
+        const bool awdlBaQueue = int(qid) == awdlBaTxQueue;
+        ItlAWDL::PeerSlot *notifSlot = awdlPeerForTxQueue(int(qid));
+        const bool coexQueue = (awdlCoexQueue >= 0 && int(qid) == awdlCoexQueue) ||
+            (awdlCoexOrphanQueue >= 0 && int(qid) == awdlCoexOrphanQueue) || notifSlot ||
+            (awdlCh6TxQueue >= 0 && int(qid) == awdlCh6TxQueue);
+        // Slot 0's queue as before; a further slot's notifications note its queue draining and what it reclaimed,
+        // for the same refill slot 0 gets below.
+        const bool coexBaQueue = notifSlot == &awdlPeers[0];
+        if (notifSlot && !coexBaQueue) {
+            notifSlot->txLastNotifUS = awdlUptimeUS();
+            awdlPeerBaTxSentAir += le16toh(ba_res->txed);
+            awdlPeerBaTxAcked += le16toh(ba_res->done);
+        }
+        const int peerQueuedBefore = notifSlot && !coexBaQueue ? ring->queued : 0;
+        if (coexBaQueue) {
+            coexNotified = true;
+            ++awdlCoexBaTxNotifs;
+            awdlPeer.txLastNotifUS = awdlUptimeUS();
+            awdlCoexBaTxSentAir += le16toh(ba_res->txed);
+            awdlCoexBaTxAcked += le16toh(ba_res->done);
+            awdlCoexBaTxLastRate = le32toh(ba_res->tx_rate);
+            awdlCoexBaTxPeakReportedFrames = MAX(awdlCoexBaTxPeakReportedFrames, uint32_t(le16toh(ba_res->txed)));
+            if (awdlVht80TwoStream(awdlCoexBaTxLastRate))
+                ++awdlCoexBaTxVht80TwoStreamNotifs;
+        }
+        const int queuedBefore = ring->queued;
+        if (awdlBaQueue) {
+            ++awdlBaTxNotifs;
+            awdlBaTxSentAir += le16toh(ba_res->txed);
+            awdlBaTxAcked += le16toh(ba_res->done);
+            awdlKickTransmit = true;
+        }
 
-        sc->sc_tx_timer = 0;
+        // Only progress on a station queue says the station's transmit path is alive.
+        if (!awdlBaQueue && !coexQueue &&
+            int(IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count)) != ring->tail)
+            sc->sc_tx_timer = 0;
 
         iwx_ampdu_txq_advance(sc, ring, IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count));
+        if (awdlBaQueue || (coexBaQueue && awdlCoexBaTraceEnabled)) {
+            auto &trace = awdlBaQueue ? awdlBaTrace : awdlCoexBaTrace;
+            trace.note(awdlUptimeUS(), le32toh(ba_res->wireless_time), le32toh(ba_res->tx_rate),
+                       le16toh(ba_res->txed), le16toh(ba_res->done), ba_res->retry_cnt,
+                       unsigned(queuedBefore), unsigned(ring->queued), le32toh(ba_res->flags));
+        }
+        if (coexBaQueue && ring->queued < queuedBefore)
+            coexReclaimed = true;
+        if (notifSlot && !coexBaQueue && ring->queued < peerQueuedBefore)
+            peerReclaimed = notifSlot;
         iwx_clear_oactive(sc, ring);
+        awdlAfterCompletion(sc);
     }
+
+    // Refill only after the whole notification has been reclaimed, with a
+    // bounded budget so infrastructure RX and TX still get workloop time.
+    const int queue = awdlPeer.txQueue;
+    // Counted only in the gate, where awdl0's queue can be read.
+    const bool traceNotification = awdlCoexBaTraceEnabled && coexNotified;
+    const bool queueInGate = (coexReclaimed || traceNotification) && queue >= 0 && queue < int(nitems(sc->txq)) &&
+        getMainWorkLoop()->inGate();
+    const bool emptyAfterReclaim = coexReclaimed && queueInGate && sc->txq[queue].queued == 0;
+    const bool sampleRefill = traceNotification && queueInGate;
+    const unsigned readyAfterReclaim = emptyAfterReclaim || sampleRefill ? itlAWDLTransmitQueued(getController()) : 0;
+    const uint64_t baUS = sampleRefill ? awdlUptimeUS() : 0;
+    const uint16_t afterReclaim = sampleRefill ? uint16_t(sc->txq[queue].queued) : 0;
+    if (emptyAfterReclaim)
+        ++(readyAfterReclaim ? awdlCoexBaEmptyWithReady : awdlCoexBaEmptyNoReady);
+    const bool recentAggregate = awdlPeer.txLastAggUS &&
+        awdlUptimeUS() - awdlPeer.txLastAggUS < 300000ULL;
+    if (awdlCoexBaRefillEnabled && coexReclaimed && queueInGate &&
+        sc->txq[queue].queued < int((awdlCoexBaTxQueuedCap() + 1) / 2) &&
+        awdlPeer.txState == kCoexBaTxAgreed && (awdlPeer.txBulk.bulk || recentAggregate) &&
+        !awdlPeer.pause.paused && !awdlCoexMovePending) {
+        const uint32_t before = awdlCoexBaTxFrames;
+        awdlCoexDataPump(sc, 64);
+        ++awdlCoexBaRefillKicks;
+        awdlCoexBaRefillFrames += awdlCoexBaTxFrames - before;
+        if (sc->txq[queue].queued == 0 && itlAWDLTransmitQueued(getController()))
+            ++awdlCoexBaRefillStillEmptyReady;
+    }
+    // A further slot's queue gets the same refill, by the same rule (its own cap, bulk and pause), so its sends are
+    // fed from the completion and don't wait for the next timer pass. The pump drains that slot's hold first.
+    if (peerReclaimed && awdlCoexBaRefillEnabled && !awdlCoexMovePending && getMainWorkLoop()->inGate()) {
+        ItlAWDL::PeerSlot &p = *peerReclaimed;
+        const bool recent = p.txLastAggUS && awdlUptimeUS() - p.txLastAggUS < 300000ULL;
+        if (awdlPeerTxReady(p, sc) && sc->txq[p.txQueue].queued < int((awdlPeerTxCap(p) + 1) / 2) &&
+            (p.txBulk.bulk || recent) && !p.pause.paused) {
+            const uint32_t before = awdlPeerTxAggFrames;
+            awdlCoexDataPump(sc, 64);
+            ++awdlPeerBaRefillKicks;
+            awdlPeerBaRefillFrames += awdlPeerTxAggFrames - before;
+        }
+    }
+    if (sampleRefill)
+        awdlCoexBaLastRefillSample = {baUS, uint32_t(sc->sc_generation), awdlCoexToken, awdlPeer.epoch,
+                                     queue, uint16_t(readyAfterReclaim), afterReclaim,
+                                     uint16_t(sc->txq[queue].queued)};
+    if (coexNotified)
+        awdlAirtimeSample(sc);
+}
+
+// After a completion has been fully reclaimed. If the next frame can't go from here, the
+// timer still picks it up, as it always did.
+void ItlIwx::
+awdlAfterCompletion(struct iwx_softc *sc)
+{
+    if (!awdlKickTransmit)
+        return;
+    awdlKickTransmit = false;
+#if defined(ITL_AWDL_NATIVE)
+    // A busy link would otherwise never let the timer hand finished packets back.
+    (void)itlAWDLServiceTransmit(getController());
+#endif
+    const auto before = awdlMonitorSubmitted;
+    iwx_awdl_transport_probe(sc);
+    if (awdlMonitorSubmitted != before)
+        ++awdlTxKicks;
+    else if (!awdlStopping)
+        timeout_add_usec(&awdlRxTimer, 1000); // This timer has millisecond resolution.
 }
 
 void ItlIwx::
 iwx_ampdu_txq_advance(struct iwx_softc *sc, struct iwx_tx_ring *ring, int idx)
 {
+    if (!iwx_txq_reclaim_ok(ring, idx)) {
+        ++awdlReclaimRefused;
+        return;
+    }
     struct iwx_tx_data *txd;
 
     while (ring->tail != idx) {
@@ -5934,26 +14110,62 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     int idx;
     int tid;
     struct iwx_tx_resp *tx_resp = (struct iwx_tx_resp *)pkt->data;
+    // The firmware's frame count says how many statuses follow, with the SSN after them. Nothing is read
+    // unless the payload really holds all of that.
+    {
+        const size_t payload = iwx_rx_packet_payload_len(pkt);
+        if (payload < sizeof(*tx_resp) || tx_resp->frame_count < 1 ||
+            payload < sizeof(*tx_resp) + size_t(tx_resp->frame_count - 1) * sizeof(tx_resp->status) + sizeof(uint32_t))
+            return;
+    }
     int qid = tx_resp->tx_queue;
+    if (qid < 0 || qid >= int(nitems(sc->txq)))
+        return;
     struct iwx_tx_ring *ring = &sc->txq[qid];
     struct iwx_tx_data *txd;
+    // An in-range queue number can still name a ring that isn't allocated; nothing indexes it then.
+    if (ring->ring_count == 0 || ring->ring_count > nitems(ring->data) || ring->desc == NULL)
+        return;
 
     bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWX_RBUF_SIZE,
                     BUS_DMASYNC_POSTREAD);
     
-    sc->sc_tx_timer = 0;
+    // The listener's completions say nothing about the station's transmit path.
+    const bool coexQueue = (awdlCoexQueue >= 0 && qid == awdlCoexQueue) ||
+        (awdlCoexOrphanQueue >= 0 && qid == awdlCoexOrphanQueue) ||
+        (awdlCh6TxQueue >= 0 && qid == awdlCh6TxQueue);
+    const bool peerAggQueue = awdlPeerForTxQueue(qid) != nullptr;
+    if (!coexQueue && !peerAggQueue)
+        sc->sc_tx_timer = 0;
+    if (peerAggQueue) {
+        ++awdlCoexBaTxResponses;
+        awdlCoexBaTxResponseFrames += tx_resp->frame_count;
+        if (tx_resp->frame_count > 1)
+            ++awdlCoexBaTxAggResponses;
+        else if (ring->queued > 1)
+            ++awdlCoexBaTxSinglesWithBacklog;
+        if (tx_resp->frame_count == 1) {
+            const uint16_t respStatus = le16toh(tx_resp->status.status) & IWX_TX_STATUS_MSK;
+            if (respStatus == IWX_TX_STATUS_SUCCESS || respStatus == IWX_TX_STATUS_DIRECT_DONE) {
+                ++awdlCoexBaTxRespOK;
+            } else {
+                ++awdlCoexBaTxRespFailed;
+                awdlCoexBaTxRespLastFailStatus = respStatus;
+            }
+        }
+    }
 
     if (tx_resp->frame_count > 1) {
         for (int i = 0; i < tx_resp->frame_count; i++) {
             uint16_t fstatus = le16_to_cpu((&tx_resp->status)[i].status);
 
-            XYLog("status %s (0x%04x), try-count (%d) qid (%d) seq (0x%x)\n",
+            DPRINTFN(3, ("status %s (0x%04x), try-count (%d) qid (%d) seq (0x%x)\n",
                          iwx_get_agg_tx_status(fstatus),
                          fstatus & IWX_AGG_TX_STATE_STATUS_MSK,
                          (fstatus & IWX_AGG_TX_STATE_TRY_CNT_MSK) >>
                          IWX_AGG_TX_STATE_TRY_CNT_POS,
                          qid,
-                         le16_to_cpu((&tx_resp->status)[i].sequence));
+                         le16_to_cpu((&tx_resp->status)[i].sequence)));
         }
     } else {
         tid = tx_resp->ra_tid & 0x0f;
@@ -5961,12 +14173,182 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         ssn = le32toh(ssn) & 0xfff;
         idx = IWX_AGG_SSN_TO_TXQ_IDX(ssn, ring->ring_count);
         txd = &ring->data[idx];
+        // laobamac d695c97: on the station's own queues the SSN is the next frame to send, so the
+        // completed frame is the one before it. The AWDL queues keep their own accounting below.
+        if (!coexQueue && qid != awdlBaTxQueue && qid != awdlMonitorQueue && !peerAggQueue) {
+            if (!itlTxCompletionValid(ring->tail, ring->queued, idx, ring->ring_count))
+                return;
+            if (idx == ring->tail) {
+                awdlAfterCompletion(sc);
+                return;
+            }
+            txd = &ring->data[(idx + ring->ring_count - 1) % ring->ring_count];
+        }
+        if (coexQueue) {
+            // This completion frees slots from the tail up to, not including, idx. That has to be at least
+            // one and at most what is outstanding; anything else is a fault, and nothing is freed for it.
+            const int n = ring->ring_count;
+            const int freed = n > 0 ? (idx - ring->tail + n) % n : 0;
+            awdlCoexLastBoundary = idx;
+            awdlCoexLastSsn = ssn;
+            if (qid == awdlCoexQueue && n > 0 && freed >= 1 && freed <= ring->queued) {
+                awdlCoexLastCompletionUS = awdlUptimeUS();
+                awdlCoexStuckStreak = 0;
+            }
+            if (n <= 0 || freed < 1 || freed > ring->queued) {
+                ++awdlCoexBadCompletions;
+                snprintf(awdlCoexFaultSnapshot, sizeof(awdlCoexFaultSnapshot),
+                         "bad completion queue %d token %u gen %d ssn %u tail %d queued %d pending %d status 0x%x",
+                         qid, awdlCoexToken, sc->sc_generation, ssn, ring->tail, ring->queued, awdlCoexPendingSlot,
+                         unsigned(le16toh(tx_resp->status.status)));
+                awdlCoexPublish();
+                return;
+            }
+            // The status belongs to the descriptor the response header names (the index we put in the command
+            // header). The SSN is only the reclaim boundary. Every reclaimed slot is cleared; only the named one
+            // takes this status. A missing index identifies a candidate only when one descriptor was reclaimed.
+            const int status = le16toh(tx_resp->status.status) & IWX_TX_STATUS_MSK;
+            const bool ok = status == IWX_TX_STATUS_SUCCESS;
+            if (awdlCh6TxQueue >= 0 && int(qid) == awdlCh6TxQueue) {   // one frame in flight at a time
+                ++(ok ? awdlCh6TxOK : awdlCh6TxFailed);
+                if (ok)
+                    awdlAdvNote(1, awdlCh6TxTplUS, awdlUptimeUS());
+                awdlCh6TxTplUS = 0;
+            }
+            int statusSlot = ItlAWDL::reclaimStatusSlot(ring->tail, freed, n, pkt->hdr.idx);
+            const bool indexed = statusSlot >= 0;
+            if (indexed) {
+                ++awdlCoexStatusIdxHits;
+            } else {
+                ++awdlCoexStatusIdxMisses;
+                if (freed == 1)
+                    statusSlot = ring->tail;
+            }
+            const unsigned reclaimCount = MIN(unsigned(freed), 255U);
+            const unsigned statusSource = unsigned(pkt->hdr.idx) | (indexed ? 0U : 0x100U);
+            if (freed > 1)
+                ++awdlCoexMultiReclaims;
+            bool attributed = false;
+            for (int k = 0; k < freed; ++k) {
+                const int slot = (ring->tail + k) % n;
+                const bool own = slot == statusSlot;
+                if (qid == awdlCoexQueue && slot == awdlCoexPendingSlot && awdlCoexInFlight &&
+                    awdlCoexPendingGeneration == sc->sc_generation) {
+                    awdlCoexInFlight = false;
+                    awdlCoexPendingSlot = -1;
+                    if (awdlSchedSkew && ok && own && awdlSyncBuildUS) {   // build -> TX done
+                        const uint64_t doneUS = awdlUptimeUS();
+                        const uint64_t lat = doneUS > awdlSyncBuildUS ? doneUS - awdlSyncBuildUS : 0;
+                        ++awdlSyncTxLatN;
+                        awdlSyncTxLatSumUS += lat;
+                        if (lat > awdlSyncTxLatMaxUS) awdlSyncTxLatMaxUS = lat;
+                        ++(lat < 1000 ? awdlSyncTxLat1 : lat < 2000 ? awdlSyncTxLat2 : lat < 4000 ? awdlSyncTxLat4 :
+                           lat < 8000 ? awdlSyncTxLat8 : awdlSyncTxLatMore);
+                        awdlSyncBuildUS = 0;
+                        if (awdlSyncSubmitRing == 0) {
+                            ++awdlSyncLatEmptyN;
+                            awdlSyncLatEmptySumUS += lat;
+                            if (lat > awdlSyncLatEmptyMaxUS) awdlSyncLatEmptyMaxUS = lat;
+                        } else if (awdlSyncSubmitRing > 0) {
+                            ++awdlSyncLatBusyN;
+                            awdlSyncLatBusySumUS += lat;
+                            if (lat > awdlSyncLatBusyMaxUS) awdlSyncLatBusyMaxUS = lat;
+                        }
+                        if (awdlSyncSubmitAgg > 0) {
+                            ++awdlSyncLatAggBusyN;
+                            awdlSyncLatAggBusySumUS += lat;
+                        }
+                    }
+                    if (own) {
+                        ++(ok ? awdlCoexTxOK : awdlCoexTxFailed);
+                        if (ok)
+                            awdlAdvNote(0, awdlAdv149PendingTplUS, awdlUptimeUS());
+                        awdlAdv149PendingTplUS = 0;
+                        attributed = true;
+                    } else {
+                        ++awdlCoexSyncReclaimedUnknown; // Reclaimed; its own status isn't in this response.
+                    }
+                }
+                if (!awdlCoexDataTx || qid != awdlCoexQueue || slot >= int(nitems(awdlCoexSlotKind)) ||
+                    !awdlCoexSlotKind[slot])
+                    continue;
+                const uint8_t kind = awdlCoexSlotKind[slot];
+                awdlCoexSlotKind[slot] = 0;
+                ItlAWDL::PeerSlot &awdlPeer = awdlPeers[awdlCoexSlotPeer[slot] < ItlAWDL::kMaxPeerSlots ?
+                                                        awdlCoexSlotPeer[slot] : 0];
+                const bool sameEpoch = awdlPeer.added && awdlCoexSlotBaPeerEpoch[slot] == awdlPeer.epoch;
+                const bool delbaAttempt = kind == kCoexSlotDelba && sameEpoch &&
+                    awdlPeer.delbaWaitGen == sc->sc_generation && awdlPeer.delbaWaitEpoch == awdlPeer.epoch &&
+                    awdlPeer.delbaWaitTid == int(awdlCoexSlotToken[slot]) &&
+                    awdlPeer.delbaAttemptId == awdlCoexSlotEnqueueId[slot];
+                if (!own) {
+                    ++awdlCoexReclaimUnknown;
+                    if (kind >= kCoexSlotBaAnswer)
+                        awdlCoexBaEvent('u', kind, awdlCoexSlotToken[slot], reclaimCount, statusSource,
+                                        awdlCoexSlotEnqueueId[slot]);
+                    if (delbaAttempt)
+                        awdlPeer.delbaResult = 2; // Unknown result: eligible for a bounded retry.
+                    continue;
+                }
+                attributed = true;
+                if (kind < kCoexSlotBaAnswer)
+                    ++(ok ? awdlCoexDataOK : awdlCoexDataFailed);
+                if (kind == 2) {
+                    ++(ok ? awdlCoexUcastOK : awdlCoexUcastFailed);
+                    ++(ok ? awdlCoexRateWindowOK : awdlCoexRateWindowFailed);
+                    const uint32_t window = awdlCoexRateWindowOK + awdlCoexRateWindowFailed;
+                    if (window >= 64) {
+                        if (awdlCoexRateWindowFailed * 5 > window && awdlCoexRateStep > 0) {
+                            --awdlCoexRateStep;
+                            ++awdlCoexRateDowns;
+                        } else if (awdlCoexRateWindowFailed * 20 < window &&
+                                   awdlCoexRateStep + 1 < (awdlCoexOwnWidth == 80 ? nitems(kAwdlCoexRateMcs) : 4U)) {
+                            ++awdlCoexRateStep;
+                            ++awdlCoexRateUps;
+                        }
+                        awdlCoexRateWindowOK = awdlCoexRateWindowFailed = 0;
+                    }
+                } else if (kind == 1) {
+                    ++(ok ? awdlCoexGroupOK : awdlCoexGroupFailed);
+                } else if (kind >= kCoexSlotBaAnswer) {
+                    ++(ok ? awdlCoexMgmtOK : awdlCoexMgmtFailed);
+                    awdlCoexBaEvent(kind == kCoexSlotBaAsk ? 'a' : kind == kCoexSlotDelba ? 'd' : 'q',
+                                    awdlCoexSlotToken[slot], ok ? 1 : 0, reclaimCount, statusSource,
+                                    awdlCoexSlotEnqueueId[slot]);
+                    if (kind == kCoexSlotBaAsk)
+                        ++(ok ? awdlCoexBaAskOK : awdlCoexBaAskFailed);
+                    else if (kind == kCoexSlotBaAnswer && ok && sameEpoch)
+                        awdlPeer.accepted = true; // Only an acknowledged ADDBA answer opens the gate.
+                    else if (delbaAttempt) {
+                        awdlPeer.delbaResult = ok ? 1 : 2;
+                        if (!ok)
+                            ++awdlCoexDelbaFailedTx;
+                    }
+                }
+            }
+            if (!attributed)
+                ++awdlCoexLateCompletions;
+        }
+        if (qid == awdlBaTxQueue) {
+            ++awdlBaTxSingles;
+            awdlKickTransmit = true;
+        }
+        if (qid == awdlMonitorQueue) {
+            awdlTxLastCompletionUS = awdlUptimeUS();
+            awdlTxLastIndex = uint32_t(idx);
+            awdlTxLastStatus = le16toh(tx_resp->status.status);
+        }
         iwx_rx_tx_cmd_single(sc, pkt, txd);
         DPRINTFN(3, ("%s tid=%d ssn=%d idx=%d\n", __FUNCTION__, tid, ssn, idx));
         iwx_ampdu_txq_advance(sc, ring, idx);
         iwx_clear_oactive(sc, ring);
+        awdlAfterCompletion(sc);
     }
 }
+
+// Whether a notification's payload holds a whole T. The fixed-size notifications in iwx_rx_bmiss and iwx_rx_pkt were read without
+// checking, so a short record made the driver read past it or into the next one (audit HL05).
+#define IWX_NOTIF_FITS(pkt, T) (iwx_rx_packet_payload_len(pkt) >= sizeof(T))
 
 void ItlIwx::
 iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
@@ -5976,6 +14358,8 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     struct iwx_missed_beacons_notif *mbn = (struct iwx_missed_beacons_notif *)pkt->data;
     uint32_t missed;
     
+    if (!IWX_NOTIF_FITS(pkt, struct iwx_missed_beacons_notif))     // audit HL05
+        return;
     if ((ic->ic_opmode != IEEE80211_M_STA) ||
         (ic->ic_state != IEEE80211_S_RUN))
         return;
@@ -6060,13 +14444,34 @@ iwx_binding_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
     return err;
 }
 
+// -itlsimsta160: the station's own PHY (not the listener's or channel 6's), on its BSS channel, with an 80 MHz link in a
+// 160 MHz group (36-64 or 100-128).
+static bool awdlSimSta160Applies(struct ieee80211com *ic, struct ieee80211_channel *c)
+{
+    if (!ic->ic_bss || !ic->ic_bss->ni_chan || c != ic->ic_bss->ni_chan || ic->ic_bss->ni_chw != IEEE80211_CHAN_WIDTH_80 ||
+        awdlPhyBuildingId == kAwdlCoexPhyId || awdlPhyBuildingId == kAwdlSchedCh6PhyId)
+        return false;
+    const unsigned ch = ieee80211_chan2ieee(ic, c);
+    return (ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 128);
+}
+
 static uint8_t
 iwx_get_channel_width(struct ieee80211com *ic, struct ieee80211_channel *c)
 {
     uint8_t ret = IWX_PHY_VHT_CHANNEL_MODE20;
+    // channel 6's PHY is always 20 MHz. Without this it took the station's width (80 MHz on 36)
+    // and the UMAC asserted on the PHY command in testing. The control position follows (20 MHz: 1 below).
+    if (awdlSchedCh6 && awdlPhyBuildingId == kAwdlSchedCh6PhyId)
+        return ret;
+    if (awdlCoexPhyWidth >= 0 && awdlCoexMulti && awdlPhyBuildingId == kAwdlCoexPhyId)
+        return uint8_t(awdlCoexPhyWidth);
+    if (awdlWide80Applies(ic, c))
+        return IWX_PHY_VHT_CHANNEL_MODE80;
     if (ic->ic_bss == NULL || ic->ic_state < IEEE80211_S_ASSOC) {
         return ret;
     }
+    if (awdlSimSta160 && awdlSimSta160Applies(ic, c))
+        return IWX_PHY_VHT_CHANNEL_MODE160;
     switch (ic->ic_bss->ni_chw) {
         case IEEE80211_CHAN_WIDTH_20_NOHT:
         case IEEE80211_CHAN_WIDTH_20:
@@ -6086,8 +14491,34 @@ iwx_get_channel_width(struct ieee80211com *ic, struct ieee80211_channel *c)
 static uint8_t
 iwx_get_ctrl_pos(struct ieee80211com *ic, struct ieee80211_channel *c)
 {
+    // Control channel 149 is 30 MHz below the centre, 155.
+    if (awdlWide80Applies(ic, c))
+        return IWX_PHY_VHT_CTRL_POS_2_BELOW;
+    // The listener's own context at 80 MHz is only ever in 149-161, centred on 155.
+    if (awdlCoexPhyWidth == IWX_PHY_VHT_CHANNEL_MODE80 && awdlCoexMulti && awdlPhyBuildingId == kAwdlCoexPhyId) {
+        switch (ieee80211_chan2ieee(ic, c)) {
+            case 149: case 36: return IWX_PHY_VHT_CTRL_POS_2_BELOW;
+            case 153: case 40: return IWX_PHY_VHT_CTRL_POS_1_BELOW;
+            case 157: case 44: return IWX_PHY_VHT_CTRL_POS_1_ABOVE;
+            case 161: case 48: return IWX_PHY_VHT_CTRL_POS_2_ABOVE;
+            default: break;
+        }
+    }
     if (ic->ic_bss == NULL || ic->ic_state < IEEE80211_S_ASSOC || iwx_get_channel_width(ic, c) == IWX_PHY_VHT_CHANNEL_MODE20)
         return IWX_PHY_VHT_CTRL_POS_1_BELOW;
+    if (awdlSimSta160 && awdlSimSta160Applies(ic, c)) {   // 160 MHz centred on 50 or 114: 20 MHz steps from the centre
+        const int ch = int(ieee80211_chan2ieee(ic, c)), centre = ch <= 64 ? 50 : 114, off = (ch - centre) * 5;
+        switch (off) {
+            case -70: return IWX_PHY_VHT_CTRL_POS_4_BELOW;
+            case -50: return IWX_PHY_VHT_CTRL_POS_3_BELOW;
+            case -30: return IWX_PHY_VHT_CTRL_POS_2_BELOW;
+            case -10: return IWX_PHY_VHT_CTRL_POS_1_BELOW;
+            case 10: return IWX_PHY_VHT_CTRL_POS_1_ABOVE;
+            case 30: return IWX_PHY_VHT_CTRL_POS_2_ABOVE;
+            case 50: return IWX_PHY_VHT_CTRL_POS_3_ABOVE;
+            default: return IWX_PHY_VHT_CTRL_POS_4_ABOVE;
+        }
+    }
 
     signed int offset = ic->ic_bss->ni_chan->ic_freq - ic->ic_bss->ni_chan->ic_center_freq1;
     switch (offset) {
@@ -6229,11 +14660,42 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
                  uint32_t apply_time)
 {
     XYLog("%s\n", __FUNCTION__);
+    awdlPhyBuildingId = ctxt ? int(ctxt->id) : -1;
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_phy_context_cmd_v1 cmd;
     uint8_t active_cnt, idle_cnt;
     struct ieee80211_channel *chan = ctxt->channel;
     
+    static bool awdlWide80Trying;
+    static int awdlWide80Generation;
+    static uint32_t awdlWide80Starts;
+    if (!awdlWide80Trying && action != IWX_FW_CTXT_ACTION_REMOVE && awdlWide80Applies(ic, ctxt->channel) &&
+        awdlWide80Generation != sc->sc_generation) {
+        // A firmware that faults later, rather than refusing the command, would restart the card
+        // and try again. A few starts are normal, from channel moves, so stop after 3.
+        awdlWide80Generation = sc->sc_generation;
+        if (++awdlWide80Starts > 3) {
+            awdlWide80Refused = true;
+            awdlWide80State = 3;
+        }
+    }
+    if (!awdlWide80Trying && action != IWX_FW_CTXT_ACTION_REMOVE && awdlWide80Applies(ic, ctxt->channel)) {
+        awdlWide80Trying = true;
+        const int wideErr = iwx_phy_ctxt_cmd(sc, ctxt, chains_static, chains_dynamic, action, apply_time);
+        awdlWide80Trying = false;
+        if (!wideErr) {
+            awdlWide80State = 1;
+            awdlWide80Live = true;
+            return 0;
+        }
+        // Refused at 80 MHz: carry on at 20 MHz from here.
+        awdlWide80Refused = true;
+        awdlWide80State = 2;
+        awdlWide80Error = uint32_t(wideErr);
+    }
+    // Any other context set up from here is 20 MHz.
+    if (!awdlWide80Trying && action != IWX_FW_CTXT_ACTION_REMOVE)
+        awdlWide80Live = false;
     if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 3)
         return iwx_phy_ctxt_cmd_v3(sc, ctxt, chains_static,
                                    chains_dynamic, action, apply_time);
@@ -6276,6 +14738,14 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
 int ItlIwx::
 iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
 {
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *arg2, void *) -> IOReturn {
+                ItlIwx *that = (ItlIwx *)arg0;
+                return that->iwx_send_cmd((struct iwx_softc *)arg1, (struct iwx_host_cmd *)arg2);
+            }, this, sc, hcmd);
+    }
+
     struct iwx_tx_ring *ring = &sc->txq[IWX_DQA_CMD_QUEUE];
     struct iwx_tfh_tfd *desc;
     struct iwx_tx_data *txdata;
@@ -6283,17 +14753,42 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
     mbuf_t m;
     bus_addr_t paddr;
     uint64_t addr;
-    int err = 0, i, paylen, off, s;
+    int err = 0, i, paylen, off;
     int idx, code, async, group_id;
     size_t hdrlen, datasz;
     uint8_t *data;
     int generation = sc->sc_generation;
+#ifdef AIRPORT_VTD
+    uint64_t epoch = dmaEpoch;
+#endif
     unsigned int max_chunks = 1;
     IOPhysicalSegment seg;
-    
+    AbsoluteTime deadline;
+
+    hcmd->resp_pkt = NULL;
+    if (dmaDetaching)       // every build (audit HL01)
+        return ENXIO;
+    if ((sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+        ring->ring_count == 0)
+        return ENXIO;
+
     code = hcmd->id;
+    if (itlFwCrashRec) {   // command history for crash records
+        const unsigned slot = itlFwCmdHistNext++ % kItlFwCmdHist;
+        itlFwCmdHistCode[slot] = uint32_t(code);
+        itlFwCmdHistUS[slot] = awdlUptimeUS();
+        itlFwCmdHistLen[slot] = hcmd->len[0];
+    }
     async = hcmd->flags & IWX_CMD_ASYNC;
     idx = (ring->cur & (ring->ring_count - 1));
+    desc = &ring->desc[idx];
+    txdata = &ring->data[idx];
+    /* A completed synchronous command owns its slot until its caller wakes. */
+    if (ring->queued >= ring->ring_count - 1 ||
+        (txdata->flags & (IWX_TXDATA_FLAG_CMD_PENDING | IWX_TXDATA_FLAG_CMD_WAITING)))
+        return ENOSPC;
+    if ((hcmd->flags & IWX_CMD_WANT_RESP) && async)
+        return EINVAL;
     
     for (i = 0, paylen = 0; i < nitems(hcmd->len); i++) {
         paylen += hcmd->len[i];
@@ -6318,12 +14813,7 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
     } else {
         sc->sc_cmd_resp_pkt[idx] = NULL;
     }
-    
-    s = splnet();
-    
-    desc = &ring->desc[idx];
-    txdata = &ring->data[idx];
-    
+
     /*
      * XXX Intel inside (tm)
      * Firmware API versions >= 50 reject old-style commands in
@@ -6350,7 +14840,8 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
             err = EINVAL;
             goto out;
         }
-        mbuf_allocpacket(MBUF_WAITOK, totlen, &max_chunks, &m);
+        m = NULL;
+        mbuf_allocpacket(MBUF_DONTWAIT, totlen, &max_chunks, &m);
         if (m == NULL) {
             XYLog("%s: could not get fw cmd mbuf (%zd bytes)\n",
                   DEVNAME(sc), totlen);
@@ -6360,11 +14851,12 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
         mbuf_setlen(m, totlen);
         mbuf_pkthdr_setlen(m, totlen);
         cmd = mtod(m, struct iwx_device_cmd *);
-        txdata->map->dm_nsegs = txdata->map->cursor->getPhysicalSegmentsWithCoalesce(m, &seg, 1);
+        txdata->map->dm_nsegs = bus_dmamap_packet(txdata->map, m, &seg, 1, false);
         if (txdata->map->dm_nsegs == 0) {
             XYLog("%s: could not load fw cmd mbuf (%zd bytes)\n",
                   DEVNAME(sc), totlen);
             mbuf_freem(m);
+            err = EIO;
             goto out;
         }
 //                XYLog("map fw cmd dm_nsegs=%d\n", txdata->map->dm_nsegs);
@@ -6391,6 +14883,13 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
         off += hcmd->len[i];
     }
     KASSERT(off == paylen, "off == paylen");
+    if (paylen > datasz && !bus_dmamap_write(txdata->map, txdata->m)) {
+        mbuf_freem(txdata->m);
+        txdata->m = nullptr;
+        err = EIO;
+        goto out;
+    }
+
     
     desc->tbs[0].tb_len = htole16(MIN(hdrlen + paylen, IWX_FIRST_TB_SIZE));
     addr = htole64(paddr);
@@ -6418,30 +14917,51 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
     //        sizeof (*desc), BUS_DMASYNC_PREWRITE);
     /* Kick command ring. */
     DPRINTF(("%s: Sending command (%.2x.%.2x), %d bytes at [%d]:%d ver: %d\n", __func__, group_id, cmd->hdr.cmd, cmd->hdr_wide.length, cmd->hdr.idx, cmd->hdr.qid, cmd->hdr_wide.version));
+    txdata->flags |= IWX_TXDATA_FLAG_CMD_PENDING;
+    if (!async)
+        txdata->flags |= IWX_TXDATA_FLAG_CMD_WAITING;
     ring->queued++;
     ring->cur = (ring->cur + 1) % getTxQueueSize();
     IWX_WRITE(sc, IWX_HBUS_TARG_WRPTR, ring->qid << 16 | ring->cur);
     
     if (!async) {
-        err = tsleep_nsec(desc, PCATCH, "iwxcmd", SEC_TO_NSEC(1));
-        if (err == 0) {
-            /* if hardware is no longer up, return error */
-            if (generation != sc->sc_generation) {
-                err = ENXIO;
-                goto out;
+        clock_interval_to_deadline(1, kSecondScale,
+            reinterpret_cast<uint64_t *>(&deadline));
+        while (generation == sc->sc_generation &&
+            (txdata->flags & IWX_TXDATA_FLAG_CMD_PENDING)) {
+            int result = getMainCommandGate()->commandSleep(desc, deadline, THREAD_UNINT);
+            if (result != THREAD_AWAKENED) {
+                if (txdata->flags & IWX_TXDATA_FLAG_CMD_PENDING) {
+                    err = (result == THREAD_TIMED_OUT) ? EWOULDBLOCK : EINTR;
+                    if (itlFwCrashRec && result == THREAD_TIMED_OUT) {
+                        ++itlFwCmdTimeouts;
+                        itlFwLastTimeoutCmd = uint32_t(code);
+                        itlFwLastTimeoutUS = awdlUptimeUS();
+                    }
+                }
+                break;
             }
-            
-            /* Response buffer will be freed in iwx_free_resp(). */
+        }
+        /* Reset owns the old buffers, including after a timed-out sleep. */
+#ifdef AIRPORT_VTD
+        if (epoch != dmaEpoch)
+            return ENXIO;
+#endif
+        if (generation != sc->sc_generation)
+            return ENXIO;
+        txdata->flags &= ~IWX_TXDATA_FLAG_CMD_WAITING;
+        if (!err) {
             hcmd->resp_pkt = (struct iwx_rx_packet *)sc->sc_cmd_resp_pkt[idx];
             sc->sc_cmd_resp_pkt[idx] = NULL;
-        } else if (generation == sc->sc_generation) {
-            ::free(sc->sc_cmd_resp_pkt[idx]);
-            sc->sc_cmd_resp_pkt[idx] = NULL;
+            sc->sc_cmd_resp_len[idx] = 0;
         }
     }
 out:
-    splx(s);
-    
+    if (err) {
+        ::free(sc->sc_cmd_resp_pkt[idx]);
+        sc->sc_cmd_resp_pkt[idx] = NULL;
+        sc->sc_cmd_resp_len[idx] = 0;
+    }
     return err;
 }
 
@@ -6476,8 +14996,10 @@ iwx_send_cmd_status(struct iwx_softc *sc, struct iwx_host_cmd *cmd,
         return err;
     
     pkt = cmd->resp_pkt;
-    if (pkt == NULL || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK))
+    if (pkt == NULL || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)) {
+        iwx_free_resp(sc, cmd);
         return EIO;
+    }
     
     resp_len = iwx_rx_packet_payload_len(pkt);
     if (resp_len != sizeof(*resp)) {
@@ -6518,11 +15040,14 @@ iwx_cmd_done(struct iwx_softc *sc, int qid, int idx, int code)
     struct iwx_tx_ring *ring = &sc->txq[IWX_DQA_CMD_QUEUE];
     struct iwx_tx_data *data;
     
-    if (qid != IWX_DQA_CMD_QUEUE) {
+    if (qid != IWX_DQA_CMD_QUEUE || idx < 0 || idx >= ring->ring_count) {
         return;    /* Not a command ack. */
     }
     
     data = &ring->data[idx];
+    if (!(data->flags & IWX_TXDATA_FLAG_CMD_PENDING))
+        return;
+    data->flags &= ~IWX_TXDATA_FLAG_CMD_PENDING;
     
     if (data->m != NULL) {
         //        bus_dmamap_sync(sc->sc_dmat, data->map, 0,
@@ -6531,7 +15056,7 @@ iwx_cmd_done(struct iwx_softc *sc, int qid, int idx, int code)
         mbuf_freem(data->m);
         data->m = NULL;
     }
-    wakeupOn(&ring->desc[idx]);
+    getMainCommandGate()->commandWakeup(&ring->desc[idx]);
     
     DPRINTF(("%s: command 0x%x done\n", __func__, code));
     if (ring->queued == 0) {
@@ -6562,6 +15087,11 @@ iwx_toggle_tx_ant(struct iwx_softc *sc, uint8_t *ant)
             break;
         }
     }
+    if (ant == &sc->sc_mgmt_last_antenna_idx) {
+        awdlMgmtAntIdx = *ant;
+        awdlValidTxAnt = valid;
+        ++awdlMgmtAntToggles;
+    }
 }
 
 /*
@@ -6584,9 +15114,75 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
     uint8_t hwrate;
 
     *flags = 0;
-    if (IEEE80211_IS_MULTICAST(wh->i_addr1) ||
-        type != IEEE80211_FC0_TYPE_DATA) {
+    static const int awdlRateIndexes[ItlAWDL::kLegacyRateTop + 1] =
+        {IWX_RATE_12M_INDEX, IWX_RATE_24M_INDEX, IWX_RATE_36M_INDEX, IWX_RATE_54M_INDEX};
+    if ((ic->ic_opmode == IEEE80211_M_MONITOR && awdlDataInFlight == 3) || awdlCoexBaSendingAgg)
+        return &iwx_rates[IWX_RATE_MCS_7_INDEX];
+    const bool awdlUnicastData = ic->ic_opmode == IEEE80211_M_MONITOR && awdlDataInFlight == 2 &&
+        type == IEEE80211_FC0_TYPE_DATA && !IEEE80211_IS_MULTICAST(wh->i_addr1);
+    int awdlMcs = ItlAWDL::htMcsForStep(awdlDataRate.step);
+    if (awdlUnicastData && awdlMcs >= 0) {
+        // A fixed HT rate, 20 MHz, long guard interval. Two streams need both antennas.
+        const uint8_t antennas = IWX_RATE_MCS_ANT_AB_MSK >> IWX_RATE_MCS_ANT_POS;
+        if (awdlMcs > 7 && (iwx_fw_valid_tx_ant(sc) & antennas) != antennas)
+            awdlMcs = 7;
+        const iwx_rate *awdlInfo = &iwx_rates[iwx_mcs2ridx[awdlMcs]];
+        uint32_t awdlFlags = awdlMcs > 7 ? IWX_RATE_MCS_ANT_AB_MSK : iwx_get_tx_ant(sc, ni, awdlInfo, type, wh);
+        const uint8_t awdlCmdVer = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_TX_CMD);
+        if (awdlCmdVer > 8 && awdlCmdVer != IWX_FW_CMD_VER_UNKNOWN)
+            awdlFlags |= IWX_RATE_MCS_HT_MSK | (awdlMcs > 7 ? IWX_RATE_MCS_NSS_MSK : 0U) | uint32_t(awdlMcs & IWX_RATE_HT_MCS_CODE_MSK);
+        else
+            awdlFlags |= IWX_RATE_MCS_HT_MSK_V1 | uint32_t(awdlMcs);
+        *flags |= IWX_TX_FLAGS_CMD_RATE;
+        *rate_n_flags = htole32(awdlFlags);
+        return awdlInfo;
+    }
+    // Stays on this step's rate only if the station's rate set has it, otherwise the next lower.
+    unsigned awdlStep = awdlMcs >= 0 ? ItlAWDL::kLegacyRateTop : awdlDataRate.step;
+    while (awdlStep && !iwx_ridx2rate(rs, awdlRateIndexes[awdlStep]))
+        --awdlStep;
+    const int awdlDataRidx = awdlRateIndexes[awdlStep];
+    if (awdlCoexSending) {
+        // The listener's station has no rate table: a fixed OFDM rate valid on either band. 6 Mbit/s for
+        // group and management frames, 24 Mbit/s for unicast data.
+        ridx = (IEEE80211_IS_MULTICAST(wh->i_addr1) || type != IEEE80211_FC0_TYPE_DATA) ?
+            IWX_RATE_6M_INDEX : IWX_RATE_24M_INDEX;
+        *flags |= IWX_TX_FLAGS_CMD_RATE;
+        const uint8_t vhtCmdVer = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_TX_CMD);
+        const uint8_t bothAntennas = IWX_RATE_MCS_ANT_AB_MSK >> IWX_RATE_MCS_ANT_POS;
+        if (ridx == IWX_RATE_24M_INDEX && awdlCoexRateStep >= 4 && awdlCoexRateStep < nitems(kAwdlCoexRateMcs) &&
+            awdlCoexOwnWidth == 80 && vhtCmdVer > 8 && vhtCmdVer != IWX_FW_CMD_VER_UNKNOWN &&
+            (iwx_fw_valid_tx_ant(sc) & bothAntennas) == bothAntennas) {
+            // VHT, 80 MHz, two streams, as dedicated mode's fixed rate for its 80 MHz sends.
+            *rate_n_flags = htole32(IWX_RATE_MCS_VHT_MSK | IWX_RATE_MCS_CHAN_WIDTH_80 | IWX_RATE_MCS_NSS_MSK |
+                                    IWX_RATE_MCS_ANT_AB_MSK | uint32_t(kAwdlCoexRateMcs[awdlCoexRateStep]));
+            ++awdlCoexVhtFrames;
+            return &iwx_rates[IWX_RATE_MCS_7_INDEX];
+        }
+        if (ridx == IWX_RATE_24M_INDEX && awdlCoexRateStep >= 4)
+            awdlCoexRateStep = 3; // Not at 80 MHz any more, or no VHT command format: back to HT.
+        if (ridx == IWX_RATE_24M_INDEX && awdlCoexRateStep > 0 && awdlCoexRateStep < 4) {
+            // A fixed HT rate, 20 MHz, one stream, long guard interval, as dedicated mode sends.
+            const unsigned mcs = kAwdlCoexRateMcs[awdlCoexRateStep];
+            const iwx_rate *htInfo = &iwx_rates[iwx_mcs2ridx[mcs]];
+            uint32_t htFlags = iwx_get_tx_ant(sc, ni, htInfo, type, wh);
+            const uint8_t htCmdVer = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_TX_CMD);
+            if (htCmdVer > 8 && htCmdVer != IWX_FW_CMD_VER_UNKNOWN)
+                htFlags |= IWX_RATE_MCS_HT_MSK | uint32_t(mcs & IWX_RATE_HT_MCS_CODE_MSK);
+            else
+                htFlags |= IWX_RATE_MCS_HT_MSK_V1 | uint32_t(mcs);
+            *rate_n_flags = htole32(htFlags);
+            return htInfo;
+        }
+    } else if (awdlUnicastData && iwx_ridx2rate(rs, awdlDataRidx)) {
+        // macOS's unicast AWDL data, not a probe: the lowest rate would limit a transfer.
+        ridx = awdlDataRidx;
+        *flags |= IWX_TX_FLAGS_CMD_RATE;
+    // The monitor station has no rate table, so its unicast data needs a fixed rate too.
+    } else if (IEEE80211_IS_MULTICAST(wh->i_addr1) ||
+        type != IEEE80211_FC0_TYPE_DATA || ic->ic_opmode == IEEE80211_M_MONITOR) {
         /* for non-data, use the lowest supported rate */
+        // The listener's frames: OFDM 6 Mbit/s, valid on either band, whatever the BSS's lowest rate is.
         ridx = min_ridx;
         *flags |= IWX_TX_FLAGS_CMD_RATE;
     } else if (ic->ic_fixed_mcs != -1) {
@@ -6619,11 +15215,14 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
             hwrate = ridx;
         } else {
             rate_flags |= IWX_RATE_MCS_LEGACY_OFDM_MSK;
-            hwrate = iwx_rate2idx(iwx_ridx2rate(rs, ridx) & IEEE80211_RATE_VAL);
+            hwrate = awdlCoexSending ? iwx_rate2idx(iwx_rates[ridx].rate) :
+                iwx_rate2idx(iwx_ridx2rate(rs, ridx) & IEEE80211_RATE_VAL);
         }
     } else if (IWX_RIDX_IS_CCK(ridx))
         rate_flags |= IWX_RATE_MCS_CCK_MSK_V1;
-    XYLog("%s hwrate: %d ridx: %d rate: %d minrate: %d\n", __FUNCTION__, hwrate, ridx, iwx_ridx2rate(rs, ridx) & IEEE80211_RATE_VAL, ieee80211_min_basic_rate(ic));
+    // A per-frame line would flush the startup log during a monitor train.
+    if (ic->ic_opmode != IEEE80211_M_MONITOR && !awdlCoexSending)
+        XYLog("%s hwrate: %d ridx: %d rate: %d minrate: %d\n", __FUNCTION__, hwrate, ridx, iwx_ridx2rate(rs, ridx) & IEEE80211_RATE_VAL, ieee80211_min_basic_rate(ic));
     *rate_n_flags = htole32(rate_flags | hwrate);
     
     return rinfo;
@@ -6665,9 +15264,572 @@ iwx_tx_update_byte_tbl(struct iwx_softc *sc, struct iwx_tx_ring *txq, int idx, u
     }
 }
 
-int ItlIwx::
-iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
+// Only with the elicit flag (unicast) or data transmit: one well-formed AWDL IPv6 data frame.
+// An AWDL data frame macOS built for awdl0 (any destination), for the listener's queue.
+static bool awdlMonitorRequestValidCoex(mbuf_t m)
 {
+    ItlAWDL::DataFrameView data;
+    return ItlAWDL::parseDataFrame(mtod(m, const uint8_t *), mbuf_len(m), false, &data) == ItlAWDL::ParseResult::Valid;
+}
+
+static bool awdlMonitorRequestValid(mbuf_t m)
+{
+    ItlAWDL::DataFrameView data;
+    if (ItlAWDL::parseDataFrame(mtod(m, const uint8_t *), mbuf_len(m), false, &data) != ItlAWDL::ParseResult::Valid)
+        return false;
+    return awdlDataTx || (awdlElicit && !(*data.destination & 1));
+}
+
+// Once per driver load. The sender's frame is held across this synchronous
+// command; a firmware fault changes the generation, and the sender then refuses
+// it. A firmware reinitialization re-adds the context with the same address.
+void ItlIwx::awdlApplyMacAddress(struct iwx_softc *sc, const uint8_t *address)
+{
+    memcpy(awdlMacOverride, address, sizeof(awdlMacOverride));
+    const int result = iwx_mac_ctxt_cmd(sc, (struct iwx_node *)sc->sc_ic.ic_bss, IWX_FW_CTXT_ACTION_MODIFY, 0);
+    if (result)
+        memset(awdlMacOverride, 0, sizeof(awdlMacOverride));
+    ++(result ? awdlMacApplyFailures : awdlMacApplies);
+    awdlSessLog("firmware address set %s (%d)\n", result ? "failed" : "ok", result);
+    awdlTxLog("MAC context address change result %d\n", result);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLMacContextResult", uint64_t(result ? 1 : 0), 32);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLMacContextGeneration", sc->sc_generation, 32);
+}
+
+void ItlIwx::iwx_awdl_transport_probe(struct iwx_softc *sc)
+{
+    auto *ic = &sc->sc_ic;
+    auto *channel = sc->sc_phyctxt[0].channel;
+    // The radio is away on other channels, so anything sent now would be wasted.
+    if (awdlBackgroundScanActive)
+        return;
+    if (!awdlRx || !awdlRxChannel6 || !awdlMonitorTxArmed || awdlMonitorProbeStarted || awdlMonitorTxAttempted ||
+        !getMainWorkLoop() || !getMainWorkLoop()->inGate() ||
+        awdlMonitorGeneration != sc->sc_generation || awdlMonitorQueue < 0 ||
+        awdlMonitorPending || !ic->ic_bss || !channel ||
+        ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_MONITOR ||
+        !(sc->sc_flags & IWX_FLAG_MAC_ACTIVE) || !(sc->sc_flags & IWX_FLAG_STA_ACTIVE) ||
+        (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL)) ||
+        ieee80211_chan2ieee(ic, channel) != awdlFixedChannel || ic->ic_bss->ni_chan != channel ||
+        !ic->ic_bss->ni_rates.rs_nrates || !isset(ic->ic_chan_active, awdlFixedChannel) ||
+        (channel->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC)))
+        return;
+    const uint64_t syncNowUS = awdlUptimeUS();
+#if defined(ITL_AWDL_NATIVE)
+    if (awdlBaResponseLength && !awdlBurst.count && !awdlResend.held) {
+        mbuf_t answer = nullptr;
+        if (!mbuf_getpacket(MBUF_DONTWAIT, &answer) && answer && mbuf_maxlen(answer) >= awdlBaResponseLength) {
+            memcpy(mbuf_data(answer), awdlBaResponse, awdlBaResponseLength);
+            mbuf_setlen(answer, awdlBaResponseLength);
+            mbuf_pkthdr_setlen(answer, awdlBaResponseLength);
+            awdlBaResponseLength = 0;
+            awdlMonitorProbeStarted = true;
+            awdlDataInFlight = 1;
+            awdlBaResponseInFlight = true;
+            ++awdlBaResponsesSent;
+            if (iwx_tx_monitor_frame(sc, answer, ic->ic_bss) && !awdlMonitorPending) {
+                awdlMonitorProbeStarted = false;
+                awdlMonitorTxAttempted = false;
+                awdlDataInFlight = 0;
+                awdlBaResponseInFlight = false;
+                ++awdlBaResponsesRefused;
+            }
+            return;
+        }
+        if (answer)
+            mbuf_freem(answer);
+    }
+    if (awdlDataTx && !(awdlPeerTrain && awdlSyncProbe && ItlAWDL::syncBeforeData(awdlPeerAudible(), syncNowUS, awdlLastSyncUS))) {
+        // With a window, failed frames are resent through the single-frame path below.
+        if (awdlWindow > 1 && !awdlResend.held && awdlBurst.readyForRetry()) {
+            size_t retryLength = 0;
+            if (awdlBurst.takeRetry(awdlResendFrame, sizeof(awdlResendFrame), &retryLength)) {
+                awdlResendLength = retryLength;
+                awdlResend = ItlAWDL::ResendState{};
+                awdlResend.held = true;
+                awdlResend.pending = true;
+                awdlResend.attempts = 1;
+                awdlResend.firstUS = syncNowUS;
+                awdlResend.notBeforeUS = syncNowUS;
+            }
+        }
+        // A held frame goes before anything newer, so the order stays the same.
+        if (awdlResend.pending) {
+            if (ItlAWDL::resendExpired(awdlResend, syncNowUS)) {
+                awdlResend = ItlAWDL::ResendState{};
+                ++awdlResendGaveUp;
+            } else if (syncNowUS < awdlResend.notBeforeUS) {
+                return;
+            } else {
+                mbuf_t again = nullptr;
+                if (mbuf_getpacket(MBUF_DONTWAIT, &again) || !again || mbuf_maxlen(again) < awdlResendLength) {
+                    if (again)
+                        mbuf_freem(again);
+                    awdlResend = ItlAWDL::ResendState{};
+                    ++awdlResendGaveUp;
+                    return;
+                }
+                memcpy(mbuf_data(again), awdlResendFrame, awdlResendLength);
+                mbuf_setlen(again, awdlResendLength);
+                mbuf_pkthdr_setlen(again, awdlResendLength);
+                static_cast<uint8_t *>(mbuf_data(again))[1] |= 0x08; // The 802.11 retry bit.
+                awdlSubmitUS = syncNowUS;
+                awdlResend.pending = false;
+                if (awdlWindow > 1) {
+                    // Stays in the window's path, so completions keep their order.
+                    ++awdlResendSent;
+                    ++awdlRateResults[awdlDataRate.step][0];
+                    awdlLastDataUS = syncNowUS;
+                    if (!awdlBurst.push(static_cast<const uint8_t *>(mbuf_data(again)), awdlResendLength,
+                                        syncNowUS, uint8_t(awdlDataRate.step), true)) {
+                        mbuf_freem(again);
+                        awdlResend = ItlAWDL::ResendState{};
+                        ++awdlResendGaveUp;
+                        return;
+                    }
+                    if (iwx_tx_monitor_burst(sc, again, ic->ic_bss)) {
+                        awdlBurst.dropNewest();
+                        awdlResend = ItlAWDL::ResendState{};
+                        ++awdlResendGaveUp;
+                    }
+                    return;
+                }
+                awdlMonitorProbeStarted = true;
+                awdlDataInFlight = 2;
+                ++awdlResendSent;
+                awdlDataStepInFlight = awdlDataRate.step;
+                ++awdlRateResults[awdlDataStepInFlight][0];
+                awdlLastDataUS = syncNowUS;
+                if (iwx_tx_monitor_frame(sc, again, ic->ic_bss) && !awdlMonitorPending) {
+                    awdlMonitorProbeStarted = false;
+                    awdlMonitorTxAttempted = false;
+                    awdlDataInFlight = 0;
+                    awdlResend = ItlAWDL::ResendState{};
+                    ++awdlResendGaveUp;
+                }
+                return;
+            }
+        }
+        auto sendMulticast = [&](mbuf_t packet, bool isRepeat = false) {
+            if (!isRepeat)
+                awdlMulticastRepeats.add(static_cast<const uint8_t *>(mbuf_data(packet)), mbuf_len(packet), syncNowUS, awdlMulticastCopies);
+            awdlMonitorProbeStarted = true;
+            awdlDataInFlight = 1;
+            ++awdlDataSent[0];
+            if (iwx_tx_monitor_frame(sc, packet, ic->ic_bss) && !awdlMonitorPending) {
+                awdlMonitorProbeStarted = false;
+                awdlMonitorTxAttempted = false;
+                awdlDataInFlight = 0;
+            }
+        };
+        if (awdlWindow > 1) {
+            if (awdlResend.held)
+                return;
+            if (!awdlBurst.count) {
+                if (auto *repeat = awdlMulticastRepeats.due(syncNowUS)) {
+                    mbuf_t copy = nullptr;
+                    if (!mbuf_getpacket(MBUF_DONTWAIT, &copy) && copy && mbuf_maxlen(copy) >= repeat->length) {
+                        memcpy(mbuf_data(copy), repeat->bytes, repeat->length);
+                        mbuf_setlen(copy, repeat->length);
+                        mbuf_pkthdr_setlen(copy, repeat->length);
+                        ItlAWDL::MulticastRepeats::sent(*repeat, syncNowUS);
+                        ++awdlMulticastRepeatsSent;
+                        --awdlDataSent[0]; // sendMulticast counts it, and this is a repeat.
+                        sendMulticast(copy, true);
+                        return;
+                    }
+                    if (copy)
+                        mbuf_freem(copy);
+                    ItlAWDL::MulticastRepeats::sent(*repeat, syncNowUS);
+                }
+            }
+            if (awdlDeferredMulticast && !awdlBurst.count) {
+                mbuf_t held = awdlDeferredMulticast;
+                awdlDeferredMulticast = nullptr;
+                sendMulticast(held);
+                return;
+            }
+            while (!awdlDeferredMulticast && awdlBurst.canSend(awdlWindow)) {
+                // The peer is away: what macOS sends waits in the driver's queue.
+                if (awdlPeerPause && awdlPeerPauseState.paused) {
+                    ++awdlPeerPauseState.framesHeldBack;
+                    break;
+                }
+                mbuf_t next = nullptr;
+                if (itlAWDLBuildTransmit(getController(), &next) != kIOReturnSuccess || !next) {
+                    if (awdlBurst.count)
+                        ++awdlTxStackEmptyExits;
+                    break;
+                }
+                if (static_cast<const uint8_t *>(mbuf_data(next))[4] & 1) {
+                    if (awdlMcastUnicast && ItlAWDL::knownAddress(awdlLastPeer) && !mbuf_next(next) &&
+                        syncNowUS - awdlPeerLastHeardUS < kAwdlMcastPeerRecentUS) {
+                        mbuf_t copy = nullptr;
+                        if (!mbuf_getpacket(MBUF_DONTWAIT, &copy) && copy && mbuf_maxlen(copy) >= mbuf_len(next)) {
+                            const size_t copyLength = mbuf_len(next);
+                            memcpy(mbuf_data(copy), mbuf_data(next), copyLength);
+                            mbuf_setlen(copy, copyLength);
+                            mbuf_pkthdr_setlen(copy, copyLength);
+                            memcpy(static_cast<uint8_t *>(mbuf_data(copy)) + 4, awdlLastPeer, 6);
+                            if (awdlBaTxSend(sc, copy)) {
+                                ++awdlMcastUnicastCopies;
+                            } else if (awdlBurst.canSend(awdlWindow) &&
+                                       awdlBurst.push(static_cast<const uint8_t *>(mbuf_data(copy)), copyLength,
+                                                      syncNowUS, uint8_t(awdlDataRate.step))) {
+                                ++awdlMcastUnicastCopies;
+                                ++awdlRateResults[awdlDataRate.step][0];
+                                if (iwx_tx_monitor_burst(sc, copy, ic->ic_bss))
+                                    awdlBurst.dropNewest();
+                            } else {
+                                ++awdlMcastUnicastSkipped;
+                                mbuf_freem(copy);
+                            }
+                        } else {
+                            ++awdlMcastUnicastSkipped;
+                            if (copy)
+                                mbuf_freem(copy);
+                        }
+                    }
+                    // Group frames take the single-frame path, once this window has finished.
+                    if (!awdlBurst.count) {
+                        sendMulticast(next);
+                        return;
+                    }
+                    awdlDeferredMulticast = next;
+                    break;
+                }
+                if (awdlBaTxSend(sc, next)) {
+                    awdlDataEverActive = true;
+                    awdlLastDataUS = syncNowUS;
+                    if (awdlBaTxQueueFull(sc))
+                        break;
+                    continue;
+                }
+                // iwx_tx changes the packet, so the copy has to come first.
+                if (mbuf_next(next) || !awdlBurst.push(static_cast<const uint8_t *>(mbuf_data(next)), mbuf_len(next),
+                                                       syncNowUS, uint8_t(awdlDataRate.step))) {
+                    mbuf_freem(next);
+                    ++awdlResendGaveUp;
+                    continue;
+                }
+                ++awdlDataSent[1];
+                ++awdlRateResults[awdlDataRate.step][0];
+                if (awdlLastDoneUS && syncNowUS >= awdlLastDoneUS && syncNowUS - awdlLastDoneUS < 1000000)
+                    awdlIdleSumUS += syncNowUS - awdlLastDoneUS;
+                awdlLastDoneUS = 0;
+                awdlDataEverActive = true;
+                awdlLastDataUS = syncNowUS;
+                if (iwx_tx_monitor_burst(sc, next, ic->ic_bss)) {
+                    awdlBurst.dropNewest();
+                    ++awdlResendGaveUp;
+                    break;
+                }
+            }
+            if (!awdlBurst.canSend(awdlWindow))
+                ++awdlTxWindowFullExits;
+            if (awdlBurst.count || awdlDeferredMulticast || awdlBurst.retryCount)
+                return;
+        } else {
+        // macOS's output goes first, whether or not a peer is audible right now.
+        mbuf_t dataPacket = nullptr;
+        if (itlAWDLBuildTransmit(getController(), &dataPacket) == kIOReturnSuccess && dataPacket) {
+            const unsigned kind = (static_cast<const uint8_t *>(mbuf_data(dataPacket))[4] & 1) ? 0U : 1U;
+            awdlMonitorProbeStarted = true;
+            awdlDataInFlight = kind + 1;
+            ++awdlDataSent[kind];
+            if (kind == 1) {
+                awdlDataStepInFlight = awdlDataRate.step;
+                ++awdlRateResults[awdlDataStepInFlight][0];
+                if (awdlLastDoneUS && syncNowUS >= awdlLastDoneUS && syncNowUS - awdlLastDoneUS < 1000000)
+                    awdlIdleSumUS += syncNowUS - awdlLastDoneUS;
+                awdlSubmitUS = syncNowUS;
+                awdlDataEverActive = true;
+                awdlLastDataUS = syncNowUS;
+                // iwx_tx changes the packet, so the copy has to come first.
+                awdlResend = ItlAWDL::ResendState{};
+                const size_t dataLength = mbuf_len(dataPacket);
+                if (!mbuf_next(dataPacket) && dataLength <= sizeof(awdlResendFrame)) {
+                    memcpy(awdlResendFrame, mbuf_data(dataPacket), dataLength);
+                    awdlResendLength = dataLength;
+                    awdlResend.held = true;
+                    awdlResend.firstUS = syncNowUS;
+                }
+            }
+            // A refused frame has no completion, so it must not leave the gate closed.
+            if (iwx_tx_monitor_frame(sc, dataPacket, ic->ic_bss) && !awdlMonitorPending) {
+                awdlMonitorProbeStarted = false;
+                awdlMonitorTxAttempted = false;
+                awdlDataInFlight = 0;
+            }
+            return;
+        }
+        }
+    } else if (awdlWindow > 1 && awdlBurst.count) {
+        // A sync frame is due. It takes the single-frame path, so what's in flight finishes
+        // first. A frame waiting to be resent doesn't hold it back, or the peer would lose us.
+        return;
+    }
+#endif
+    if (awdlPeerTrain && !awdlPeerAudible())
+        return;
+#if defined(ITL_AWDL_NATIVE)
+    // The timer runs every millisecond around a transfer, so sync frames need their own pace.
+    if (awdlDataTx && awdlPeerTrain) {
+        // Only while no data has moved for a second: these frames take the single-frame path, and
+        // on iface106 they held back connection setup and the start of sends.
+        const bool awTimed = awdlAwSync && !ItlAWDL::dataRecentlyActive(awdlDataEverActive, syncNowUS, awdlLastDataUS) &&
+            syncNowUS - awdlLastSyncUS >= kAwdlAwSyncMinGapUS &&
+            awdlPeerSchedule.inPresentAwStart(syncNowUS, kAwdlAwSyncWindowUS);
+        if (awTimed)
+            ++awdlAwSyncFrames;
+        else if (!ItlAWDL::syncIdleDue(syncNowUS, awdlLastSyncUS))
+            return;
+    }
+#endif
+    // Once per driver load, including allocation/build failures and FW resets.
+    awdlMonitorProbeStarted = true;
+    awdlLastSyncUS = syncNowUS;
+    uint64_t uptime, ns;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &ns);
+#if defined(ITL_AWDL_NATIVE)
+    if (awdlSyncProbe) {
+        mbuf_t syncPacket = nullptr;
+        const auto result = itlAWDLBuildSyncProbe(getController(), &syncPacket, ns / 1000);
+        awdlTxLog("single-frame sync build result 0x%x bytes %u packet-length %u\n", unsigned(result),
+                  syncPacket ? unsigned(mbuf_len(syncPacket)) : 0U,
+                  syncPacket ? unsigned(mbuf_pkthdr_len(syncPacket)) : 0U);
+        // The data transmit timer polls every 50 ms, so 20 tries would last one second
+        // and permanently close transmit if a peer was already audible during boot.
+        if (result == kIOReturnNotReady && !syncPacket && ++awdlMonitorReadinessPolls < (awdlDataTx ? 2400U : 20U)) {
+            // Native AWDL configuration can arrive after the radio is ready.
+            // Retry only readiness, never a submitted frame or other failure.
+            awdlMonitorProbeStarted = false;
+            awdlTxLog("waiting for native configuration, poll %u\n", awdlMonitorReadinessPolls);
+        }
+        if (result == kIOReturnSuccess && syncPacket) {
+            const auto *built = static_cast<const uint8_t *>(mbuf_data(syncPacket));
+            if (mbuf_len(syncPacket) >= 24) {
+                if (ItlAWDL::knownAddress(awdlOwnAddress) && memcmp(awdlOwnAddress, built + 10, sizeof(awdlOwnAddress))) {
+                    ++awdlMacAddressChanges;
+                    awdlSessLog("our AWDL address changed\n");
+                }
+                memcpy(awdlOwnAddress, built + 10, sizeof(awdlOwnAddress));
+                awdlKeepSample("ITLAWDLSampleTX", built, mbuf_len(syncPacket));
+                awdlNoteServices(built, mbuf_len(syncPacket), false);
+                // First time, after a failure (the override is cleared), or after the address changed.
+                const bool macStale = memcmp(awdlMacOverride, awdlOwnAddress, sizeof(awdlMacOverride)) != 0;
+                if (awdlMacProbe && (!awdlMacTried || (macStale && syncNowUS - awdlMacLastTryUS >= 1000000))) {
+                    awdlMacTried = true;
+                    awdlMacLastTryUS = syncNowUS;
+                    awdlApplyMacAddress(sc, awdlOwnAddress);
+                }
+                const auto probe = awdlAckProbe ?
+                    ItlAWDL::ackProbeFor(awdlMonitorSubmitted, ItlAWDL::knownAddress(awdlLastPeer), awdlElicit, awdlForeignControl) : ItlAWDL::AckProbe::None;
+                if (probe != ItlAWDL::AckProbe::None) {
+                    // Locally administered and unused, so nothing should ACK it.
+                    static const uint8_t control[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+                    auto *editable = static_cast<uint8_t *>(mbuf_data(syncPacket));
+                    memcpy(editable + 4, ItlAWDL::ackProbeIsPeer(probe) ? awdlLastPeer : control, 6);
+                    memcpy(awdlAckTarget, editable + 4, 6);
+                    awdlAckTargetRssi = awdlLastPeerRssi;
+                    if (ItlAWDL::ackProbeUsesHardwareSource(probe))
+                        memcpy(editable + 10, ic->ic_myaddr, 6);
+                    awdlAckPending = probe;
+                    if (probe == ItlAWDL::AckProbe::PeerNeighbor || probe == ItlAWDL::AckProbe::PeerEcho ||
+                        probe == ItlAWDL::AckProbe::PeerForeign) {
+                        uint8_t peerIP[16];
+                        const bool learned = ItlAWDL::sameAddress(awdlLearnedPeer, awdlLastPeer);
+                        if (learned)
+                            memcpy(peerIP, awdlLearnedPeerIP, sizeof(peerIP));
+                        else
+                            ItlAWDL::linkLocalFromAddress(awdlLastPeer, peerIP);
+                        size_t written = 0;
+                        const auto request = probe == ItlAWDL::AckProbe::PeerEcho ?
+                            ItlAWDL::PeerRequest::Echo : ItlAWDL::PeerRequest::Neighbor;
+                        const uint8_t *requestSource = probe == ItlAWDL::AckProbe::PeerForeign ?
+                            ItlAWDL::foreignAddress() : awdlOwnAddress;
+                        if (ItlAWDL::buildPeerRequest(request, requestSource, awdlLastPeer, peerIP,
+                                awdlRequestSequence++, editable, mbuf_maxlen(syncPacket), &written) ==
+                            ItlAWDL::BuildResult::Ready) {
+                            mbuf_setlen(syncPacket, written);
+                            mbuf_pkthdr_setlen(syncPacket, written);
+                            awdlKeepSample(probe == ItlAWDL::AckProbe::PeerNeighbor ? "ITLAWDLSampleNeighbor" : "ITLAWDLSampleEcho",
+                                           editable, written);
+                        } else {
+                            // Still a valid sync frame; just don't count it as a request.
+                            memset(editable + 4, 0xff, 6);
+                            awdlAckPending = ItlAWDL::AckProbe::None;
+                        }
+                    }
+                }
+            }
+            (void)iwx_tx_monitor_frame(sc, syncPacket, ic->ic_bss);
+        }
+        else if (syncPacket) mbuf_freem(syncPacket);
+        return;
+    }
+#endif
+    uint8_t bytes[40];
+    size_t length = 0;
+    if (ItlAWDL::buildTransportProbe(ic->ic_myaddr, uint32_t(ns / 1000), bytes,
+            sizeof(bytes), &length) != ItlAWDL::BuildResult::Ready) {
+        awdlTxLog("single-frame transport probe construction failed\n");
+        return;
+    }
+    mbuf_t packet = nullptr;
+    if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &packet) || !packet) {
+        awdlTxLog("single-frame transport probe allocation failed\n");
+        return;
+    }
+    if (mbuf_maxlen(packet) < length) {
+        mbuf_freem(packet);
+        awdlTxLog("single-frame transport probe buffer too small\n");
+        return;
+    }
+    memcpy(mbuf_data(packet), bytes, length);
+    mbuf_setlen(packet, length);
+    mbuf_pkthdr_setlen(packet, length);
+    awdlTxLog("single-frame transport probe ready: %u bytes ch6 min-rate %d; no schedule TLVs\n",
+            unsigned(length), ieee80211_min_basic_rate(ic));
+    // The wrapper consumes packet on every path; never free it again here.
+    (void)iwx_tx_monitor_frame(sc, packet, ic->ic_bss);
+}
+
+// For frames in the window. Consumes the packet on every path. No single-frame state is
+// touched, and completions come back in iwx_rx_tx_cmd_single in send order.
+int ItlIwx::iwx_tx_monitor_burst(struct iwx_softc *sc, mbuf_t packet, struct ieee80211_node *node)
+{
+    if (!packet)
+        return EINVAL;
+    if (!awdlRx || !awdlMonitorTxArmed || !getMainWorkLoop() || !getMainWorkLoop()->inGate() || !node ||
+        node != sc->sc_ic.ic_bss || awdlMonitorGeneration != sc->sc_generation || awdlMonitorPending) {
+        mbuf_freem(packet);
+        return EOPNOTSUPP;
+    }
+    auto *retainedNode = ieee80211_ref_node(node);
+    awdlBurstSending = true;
+    awdlDataInFlight = 2; // Selects the data rate in iwx_tx_fill_cmd.
+    const int result = iwx_tx(sc, packet, retainedNode, EDCA_AC_BE, awdlMonitorQueue);
+    awdlDataInFlight = 0;
+    awdlBurstSending = false;
+    if (result)
+        ieee80211_release_node(&sc->sc_ic, retainedNode);
+    else {
+        ++awdlMonitorSubmitted;
+        sc->sc_tx_timer = 15;
+        IC2IFP(&sc->sc_ic)->if_timer = 1;
+    }
+    return result;
+}
+
+int ItlIwx::iwx_tx_monitor_frame(struct iwx_softc *sc, mbuf_t packet, struct ieee80211_node *node)
+{
+    // This API consumes the packet on every path; node is borrowed. It is not
+    // called by the ordinary network output path. The armed fixed-channel
+    // diagnostic timer can request exactly one header-only transport probe.
+    if (!packet)
+        return EINVAL;
+    if (!awdlRx || !awdlMonitorTxArmed || awdlMonitorTxAttempted ||
+        !getMainWorkLoop() || !getMainWorkLoop()->inGate() || !node || node != sc->sc_ic.ic_bss ||
+        awdlMonitorGeneration != sc->sc_generation || awdlMonitorPending) {
+        mbuf_freem(packet);
+        return EOPNOTSUPP;
+    }
+    awdlMonitorTxAttempted = true;
+    awdlMonitorCompletedOK = false;
+    auto *retainedNode = ieee80211_ref_node(node);
+    const int result = iwx_tx(sc, packet, retainedNode, EDCA_AC_BE, awdlMonitorQueue);
+    if (result)
+        ieee80211_release_node(&sc->sc_ic, retainedNode);
+    else {
+        ++awdlMonitorSubmitted;
+        sc->sc_tx_timer = 15;
+        IC2IFP(&sc->sc_ic)->if_timer = 1;
+    }
+    awdlTxLog("single-frame descriptor submission result %d queue %d\n", result, awdlMonitorQueue);
+    return result;
+}
+
+int ItlIwx::
+iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int monitorQueue)
+{
+    // Receive/queue-allocation experiments must not submit even incidental
+    // network traffic to a newly allocated firmware queue.
+    ItlAWDL::PeerSlot *aggSlot = awdlCoexData && !awdlRx ? awdlPeerForTxQueue(monitorQueue) : nullptr;
+    if ((aggSlot || (!awdlRx && awdlCoexTx && monitorQueue >= 0 && monitorQueue == awdlCoexQueue)) &&
+        !awdlSchedSecondTxAllowed(mbuf_len(m) >= 10 ? static_cast<const uint8_t *>(mbuf_data(m)) + 4 : nullptr,
+                                  !aggSlot && awdlCoexSending && !awdlCoexSendingData)) {
+        if (awdlSchedSecondTuned)
+            ++awdlSchedSecondTxRefused;
+        mbuf_freem(m);
+        return EAGAIN;
+    }
+    if (awdlSchedSecondTuned && (aggSlot || (!awdlRx && awdlCoexTx && monitorQueue == awdlCoexQueue))) {
+        if (!aggSlot && awdlCoexSending && !awdlCoexSendingData)
+            ++awdlSchedSecondSyncSent;
+        else
+            ++awdlSchedSecondTxSent;
+    }
+    // -itlawdlamsdutx: one of our A-MSDUs, to a peer that agreed to them (larger than 2304 bytes, up to the TX buffer).
+    const bool awdlAmsduFrame = aggSlot && awdlAmsduTx && aggSlot->txAmsduAgreed && !mbuf_next(m) &&
+        ItlAWDL::amsduWellFormed(mtod(m, const uint8_t *), mbuf_len(m), ItlAWDL::kAmsduMaxSubframes);
+    if (aggSlot) {
+        // A listener peer's aggregation queue: only AWDL data the pump converted, while the session is up.
+        ItlAWDL::PeerSlot &awdlPeer = *aggSlot;
+        if (!awdlCoexBaSendingAgg || awdlPeer.txState != kCoexBaTxAgreed || !awdlPeer.added ||
+            !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation || !getMainWorkLoop()->inGate() ||
+            sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) ||
+            mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) > (awdlAmsduFrame ? kAwdlAmsduTxBuffer : 2304U) ||
+            (!awdlAmsduFrame && !awdlMonitorRequestValidCoex(m))) {
+            mbuf_freem(m);
+            return EACCES;
+        }
+    } else if (!awdlRx && awdlCoexTx && monitorQueue >= 0 && monitorQueue == awdlCoexQueue) {
+        // The second context's frames: only valid AWDL action frames, in the gate, while it exists.
+        ItlAWDL::ActionFrame decoded;
+        if (!awdlCoexSending || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation ||
+            !getMainWorkLoop()->inGate() || sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
+            sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) || mbuf_len(m) != mbuf_pkthdr_len(m) ||
+            mbuf_len(m) > 2304 ||
+            (awdlCoexSendingData ? !awdlCoexData || (!awdlMonitorRequestValidCoex(m) &&
+                                                      !ItlAWDL::isAddbaFrame(mtod(m, const uint8_t *), mbuf_len(m)) &&
+                                                      !ItlAWDL::isDelbaFrame(mtod(m, const uint8_t *), mbuf_len(m))) :
+             ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid)) {
+            mbuf_freem(m);
+            return EACCES;
+        }
+    } else if (awdlCh6TxQueue >= 0 && monitorQueue == awdlCh6TxQueue) {
+        // channel 6's frames: only a valid AWDL action frame, in the gate, while its station exists.
+        ItlAWDL::ActionFrame decoded;
+        if (!awdlCh6TxSending || !awdlCh6TxStaAdded || awdlCh6TxGen != sc->sc_generation || !getMainWorkLoop()->inGate() ||
+            sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) ||
+            mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) > 2304 ||
+            ItlAWDL::parseAction(mtod(m, const uint8_t *), mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid) {
+            mbuf_freem(m);
+            return EACCES;
+        }
+    } else if (awdlRx || monitorQueue >= 0) {
+        auto *ic = &sc->sc_ic;
+        auto *channel = sc->sc_phyctxt[0].channel;
+        ItlAWDL::ActionFrame decoded;
+        if (!awdlRx || !awdlMonitorTxArmed || !getMainWorkLoop()->inGate() ||
+            monitorQueue < 0 || (monitorQueue != awdlMonitorQueue && monitorQueue != awdlBaTxQueue) ||
+            awdlMonitorGeneration != sc->sc_generation || (awdlMonitorPending && monitorQueue != awdlBaTxQueue) ||
+            ic->ic_opmode != IEEE80211_M_MONITOR || ic->ic_state != IEEE80211_S_RUN ||
+            !(sc->sc_flags & IWX_FLAG_MAC_ACTIVE) || !(sc->sc_flags & IWX_FLAG_STA_ACTIVE) ||
+            !ni || !channel || ni->ni_chan != channel || !channel->ic_freq ||
+            !ni->ni_rates.rs_nrates ||
+            (channel->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC)) ||
+            !isset(ic->ic_chan_active, ieee80211_chan2ieee(ic, channel)) ||
+            mbuf_next(m) || mbuf_len(m) != mbuf_pkthdr_len(m) ||
+            mbuf_len(m) > 2048 || (ItlAWDL::parseAction(mtod(m, const uint8_t *),
+                mbuf_len(m), &decoded) != ItlAWDL::ParseResult::Valid && !awdlMonitorRequestValid(m) &&
+                !(awdlBaResponseInFlight && ItlAWDL::isAddbaFrame(mtod(m, const uint8_t *), mbuf_len(m))))) {
+            mbuf_freem(m);
+            return EACCES;
+        }
+    }
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ni;
     struct iwx_tx_ring *ring;
@@ -6697,16 +15859,21 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     wh = mtod(m, struct ieee80211_frame *);
     type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
     subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+#ifdef AIRPORT_WCL
+    const int trafficAC = ieee80211_has_qos(wh) ?
+        ieee80211_wcl_ac(ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : EDCA_AC_BE;
+#endif
     if (type == IEEE80211_FC0_TYPE_CTL)
         hdrlen = sizeof(struct ieee80211_frame_min);
     else
         hdrlen = ieee80211_get_hdrlen(wh);
     
     tid = IWX_MGMT_TID;
-    qid = sc->first_data_qid;
+    qid = monitorQueue >= 0 ? monitorQueue : sc->first_data_qid;
 
     /* Put QoS frames on the data queue which maps to their TID. */
-    if (ieee80211_has_qos(wh)) {
+    // Not the listener's frames: the BSS node's aggregation queues belong to the station.
+    if (ieee80211_has_qos(wh) && monitorQueue < 0) {
         struct ieee80211_tx_ba *ba;
         uint16_t qos = ieee80211_get_qos(wh);
         uint8_t tid = qos & IEEE80211_QOS_TID;
@@ -6722,12 +15889,23 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
         }
     }
 
+    // In every build (audit HL01 / S02): a queue number outside the ring array, or a send during detach.
+    if (dmaDetaching || qid < 0 || qid >= nitems(sc->txq)) {
+        mbuf_freem(m);
+        return ENXIO;
+    }
     ring = &sc->txq[qid];
     if (ring->ring_count == 0) {
         mbuf_freem(m);
         return EINVAL;
     }
     idx = (ring->cur & (ring->ring_count - 1));
+#ifdef AIRPORT_VTD
+    if (!ring->desc || ring->data[idx].m || ring->queued >= ring->ring_count - 1) {
+        mbuf_freem(m);
+        return ENOBUFS;
+    }
+#endif
     desc = &ring->desc[idx];
     memset(desc, 0, sizeof(*desc));
     data = &ring->data[idx];
@@ -6739,6 +15917,39 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     cmd->hdr.idx = idx;
     
     rinfo = iwx_tx_fill_cmd(sc, in, wh, &flags, &rate_n_flags);
+
+    if (awdlBaTxFixedMcs >= 0 && awdlDataInFlight == 3 && awdlBaTx80Active && awdlWide80Live &&
+        !awdlWide80Refused && awdlFixedChannel == 149 && type == IEEE80211_FC0_TYPE_DATA) {
+        const uint8_t cmdVersion = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_TX_CMD);
+        const uint8_t antennas = IWX_RATE_MCS_ANT_AB_MSK >> IWX_RATE_MCS_ANT_POS;
+        if (cmdVersion > 8 && cmdVersion != IWX_FW_CMD_VER_UNKNOWN &&
+            (iwx_fw_valid_tx_ant(sc) & antennas) == antennas) {
+            flags |= IWX_TX_FLAGS_CMD_RATE;
+            rate_n_flags = htole32(IWX_RATE_MCS_VHT_MSK | IWX_RATE_MCS_CHAN_WIDTH_80 |
+                                    IWX_RATE_MCS_NSS_MSK | IWX_RATE_MCS_ANT_AB_MSK | uint32_t(awdlBaTxFixedMcs));
+            ++awdlBaTxFixedFrames;
+        }
+    }
+
+    // Probe only large first-attempt frames on the existing monitor window.
+    bool requestedWideRate = false;
+    if (awdlTx80 && !awdlBaTx && awdlTx80Bulk.bulk && awdlBurstSending && awdlBurst.count && awdlWide80Live &&
+        awdlFixedChannel == 149 && awdlTx80ConsecutiveMisses < 8 &&
+        awdlTx80PeerUS && awdlTx80PeerGeneration == sc->sc_generation &&
+        type == IEEE80211_FC0_TYPE_DATA && !(wh->i_fc[1] & IEEE80211_FC1_RETRY) &&
+        mbuf_pkthdr_len(m) >= 1200 && ItlAWDL::sameAddress(wh->i_addr1, awdlTx80Peer) &&
+        awdlUptimeUS() - awdlTx80PeerUS < 10000000) {
+        const uint8_t cmdVersion = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_TX_CMD);
+        const uint8_t antennas = IWX_RATE_MCS_ANT_AB_MSK >> IWX_RATE_MCS_ANT_POS;
+        if (cmdVersion > 8 && cmdVersion != IWX_FW_CMD_VER_UNKNOWN &&
+            (iwx_fw_valid_tx_ant(sc) & antennas) == antennas) {
+            flags |= IWX_TX_FLAGS_CMD_RATE;
+            // VHT MCS 4, two streams, 80 MHz, long guard interval.
+            rate_n_flags = htole32(IWX_RATE_MCS_VHT_MSK | IWX_RATE_MCS_CHAN_WIDTH_80 |
+                                    IWX_RATE_MCS_NSS_MSK | IWX_RATE_MCS_ANT_AB_MSK | 4U);
+            requestedWideRate = true;
+        }
+    }
     
 #if NBPFILTER > 0
     if (sc->sc_drvbpf != NULL) {
@@ -6784,8 +15995,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     //    totlen = m->m_pkthdr.len;
     totlen = mbuf_pkthdr_len(m);
     
-    if (hdrlen % 4)
-        offload_assist |= IWX_TX_CMD_OFFLD_PAD;
+    offload_assist = itlTxOffloadHeader(hdrlen);
+    if (awdlAmsduFrame) {
+        // A-MSDU subheaders provide alignment; Linux omits MAC-header padding.
+        offload_assist &= ~IWX_TX_CMD_OFFLD_PAD;
+        offload_assist |= IWX_TX_CMD_OFFLD_AMSDU;
+    }
     
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
         tx_gen3 = (struct iwx_tx_cmd_gen3 *)cmd->data;
@@ -6815,7 +16030,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     /* Trim 802.11 header. */
     mbuf_adj(m, hdrlen);
     
-    nsegs = data->map->cursor->getPhysicalSegmentsWithCoalesce(m, &segs[0], IWX_TFH_NUM_TBS - 2);
+    nsegs = bus_dmamap_packet(data->map, m, &segs[0], IWX_TFH_NUM_TBS - 2, false);
     if (nsegs == 0) {
         XYLog("%s: can't map mbuf (error %d)\n", DEVNAME(sc),
               nsegs);
@@ -6825,6 +16040,24 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     data->m = m;
     data->in = in;
     data->type = type;
+    if (monitorQueue >= 0 && monitorQueue == awdlCoexQueue && idx >= 0 && idx < int(nitems(awdlCoexSlotKind))) {
+        awdlCoexSlotKind[idx] = awdlCoexSendingMgmt ? awdlCoexSendingMgmt :
+            awdlCoexSendingData ? (IEEE80211_IS_MULTICAST(wh->i_addr1) ? 1 : 2) : 0;
+        awdlCoexSlotPeer[idx] = awdlCoexSendingPeer < ItlAWDL::kMaxPeerSlots ? awdlCoexSendingPeer : 0;
+        awdlCoexSlotBaPeerEpoch[idx] = awdlPeers[awdlCoexSlotPeer[idx]].epoch;
+        awdlCoexSlotToken[idx] = awdlCoexSendingMgmtToken;
+        awdlCoexSlotEnqueueId[idx] = 0;
+        if (awdlCoexSendingMgmt) {
+            if (++awdlCoexMgmtEnqueueId == 0)
+                awdlCoexMgmtEnqueueId = 1;
+            awdlCoexSlotEnqueueId[idx] = awdlCoexLastMgmtEnqueueId = awdlCoexMgmtEnqueueId;
+        }
+    }
+    if (monitorQueue >= 0 && monitorQueue == awdlCoexQueue && !awdlCoexSendingData) {
+        awdlCoexPendingSlot = idx;
+        awdlCoexLastSlot = idx;
+        awdlCoexPendingGeneration = sc->sc_generation;
+    }
 
     DPRINTFN(3, ("sending data: 嘤嘤嘤 tid=%d qid=%d idx=%d queued=%d len=%d nsegs=%d flags=0x%08x rate_n_flags=0x%08x offload_assist=%u\n",
           tid, ring->qid, ring->cur, ring->queued, totlen, nsegs, le32toh(flags),
@@ -6839,14 +16072,25 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     memcpy(&desc->tbs[0].addr, &paddr, sizeof(paddr));
     if (data->cmd_paddr >> 32 != (data->cmd_paddr + le32toh(desc->tbs[0].tb_len)) >> 32)
         DPRINTF(("%s: TB0 crosses 32bit boundary\n", __func__));
-    desc->tbs[1].tb_len = htole16(_ALIGN(sizeof(struct iwx_cmd_header) +
-                                  cmd_size + hdrlen - IWX_FIRST_TB_SIZE, 4));
+    const unsigned commandTbLength = sizeof(struct iwx_cmd_header) +
+        cmd_size + hdrlen - IWX_FIRST_TB_SIZE;
+    desc->tbs[1].tb_len = htole16(awdlAmsduFrame ? commandTbLength : _ALIGN(commandTbLength, 4));
     paddr = htole64(data->cmd_paddr + IWX_FIRST_TB_SIZE);
     memcpy(&desc->tbs[1].addr, &paddr, sizeof(paddr));
     
     if (data->cmd_paddr >> 32 != (data->cmd_paddr + le32toh(desc->tbs[1].tb_len)) >> 32)
         DPRINTF(("%s: TB1 crosses 32bit boundary\n", __func__));
     
+    if (awdlAmsduFrame) {
+        awdlAmsduTxLastLen = totlen;
+        awdlAmsduTxLastOffload = offload_assist;
+        awdlAmsduTxLastTb1 = le16toh(desc->tbs[1].tb_len);
+        awdlAmsduTxLastSegs = uint32_t(nsegs);
+        awdlAmsduTxLastSeg0 = nsegs > 0 ? uint32_t(segs[0].length) : 0;
+        awdlAmsduTxLastSeg1 = nsegs > 1 ? uint32_t(segs[1].length) : 0;
+        awdlAmsduTxLastQueue = uint32_t(ring->qid);
+    }
+
     /* Other DMA segments are for data payload. */
     for (i = 0; i < nsegs; i++) {
         seg = &segs[i];
@@ -6868,7 +16112,16 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     //        sizeof (*desc), BUS_DMASYNC_PREWRITE);
     
     iwx_tx_update_byte_tbl(sc, ring, idx, totlen, num_tbs);
+    if (requestedWideRate) {
+        awdlBurst.markNewestWideRate();
+        ++awdlTx80Requested;
+    }
     
+    if (monitorQueue >= 0 && monitorQueue != awdlCoexQueue && !(awdlCh6TxQueue >= 0 && monitorQueue == awdlCh6TxQueue) &&
+        !awdlBurstSending) {   // channel 6's frames aren't the monitor's
+        awdlMonitorPending = data;
+        awdlTxLog("single-frame descriptor prepared queue %d index %d bytes %d\n", qid, idx, totlen);
+    }
     /* Kick TX ring. */
     ring->cur = (ring->cur + 1) % getTxQueueSize();
     IWX_WRITE(sc, IWX_HBUS_TARG_WRPTR, ring->qid << 16 | ring->cur);
@@ -6876,9 +16129,13 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac)
     /* Mark TX ring as full if we reach a certain threshold. */
     if (++ring->queued > ring->hi_mark) {
 //        XYLog("%s sc->qfullmsk is FULL qid=%d ring->cur=%d ring->queued=%d\n", __FUNCTION__, ring->qid, ring->cur, ring->queued);
-        sc->qfullmsk |= 1 << ring->qid;
+        sc->qfullmsk.set(ring->qid);
     }
     
+#ifdef AIRPORT_WCL
+    if (type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA))
+        ++ic->ic_wcl_tx_packets[trafficAC];
+#endif
     return 0;
 }
 
@@ -6939,7 +16196,7 @@ iwx_flush_sta_tids(struct iwx_softc *sc, int sta_id, uint16_t tids)
         uint16_t qid = le16toh(queue_info->queue_num);
         struct iwx_tx_ring *txq;
         
-        if (qid >= nitems(sc->txq))
+        if (qid >= nitems(sc->txq) || tid >= nitems(sc->sc_tid_data))
             continue;
 
         if (sc->sc_tid_data[tid].qid != qid)
@@ -6956,7 +16213,7 @@ out:
 int ItlIwx::
 iwx_flush_sta(struct iwx_softc *sc, struct iwx_node *in)
 {
-    int err;
+    int err, generation = sc->sc_generation;
     
     splassert(IPL_NET);
     
@@ -6964,7 +16221,7 @@ iwx_flush_sta(struct iwx_softc *sc, struct iwx_node *in)
     
     err = iwx_drain_sta(sc, in, 1);
     
-    if (err == ENXIO)
+    if (err)
         goto done;
     
     err = iwx_flush_sta_tids(sc, IWX_STATION_ID, 0xffff);
@@ -6975,12 +16232,12 @@ iwx_flush_sta(struct iwx_softc *sc, struct iwx_node *in)
     }
     
     err = iwx_drain_sta(sc, in, 0);
-    if (err == ENXIO)
+    if (err)
         goto done;
-    else
-        err = 0;
+
 done:
-    sc->sc_flags &= ~IWX_FLAG_TXFLUSH;
+    if (generation == sc->sc_generation)
+        sc->sc_flags &= ~IWX_FLAG_TXFLUSH;
     return err;
 }
 
@@ -7331,7 +16588,8 @@ iwx_rm_sta_cmd(struct iwx_softc *sc, struct iwx_node *in)
     err = iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm_sta_cmd),
                            &rm_sta_cmd);
     
-    sc->sc_flags &= ~IWX_FLAG_STA_ACTIVE;
+    if (!err)
+        sc->sc_flags &= ~IWX_FLAG_STA_ACTIVE;
 
     return err;
 }
@@ -7348,6 +16606,24 @@ iwx_rm_sta(struct iwx_softc *sc, struct iwx_node *in)
         XYLog("%s: could not flush Tx path (error %d)\n",
             __FUNCTION__, err);
         return err;
+    }
+    if (awdlBaStationAdded && awdlBaGeneration == sc->sc_generation) {
+        struct iwx_rm_sta_cmd removePeer;
+        memset(&removePeer, 0, sizeof(removePeer));
+        removePeer.sta_id = kAwdlBaStationId;
+        (void)iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(removePeer), &removePeer);
+        awdlBaStationAdded = false;
+        awdlBaGeneration = 0;
+        awdlBaResponseLength = 0;
+        awdlBaPeerAccepted = false;
+        awdlBaFilterOff = false;
+        awdlBaFilter = ItlAWDL::BaFilterState{};
+        awdlBaTxState = kBaTxOff;
+        awdlBaTxQueue = -1;
+        awdlBaTxLastAskUS = 0;
+        awdlBaTxAsks = 0;
+        awdlBaTxRestUntilUS = 0;
+        ++awdlBaTxToken;
     }
     err = iwx_rm_sta_cmd(sc, in);
     if (err) {
@@ -7387,6 +16663,16 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
         
         if (c->ic_flags == 0)
             continue;
+#ifdef AIRPORT_WCL
+        if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
+                ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
+                ieee80211_chan2ieee(ic, c)))
+            continue;
+#else
+        if (nativeScan.pending && !ItlNativeScan::selected(nativeScan.request,
+                ieee80211_chan2ieee(ic, c)))
+            continue;
+#endif
         
         channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
         if (isset(sc->sc_ucode_api,
@@ -7404,8 +16690,16 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
             chan->v1.iter_interval = htole16(0);
         }
         
+#ifdef AIRPORT_WCL
+        if (AirportWCL::umacScanSelectsSsid(n_ssids != 0))
+#else
         if (n_ssids != 0 && !bgscan)
+#endif
             chan->flags = htole32(1 << 0); /* select SSID 0 */
+#ifndef AIRPORT_WCL
+        if (nativeScan.pending)
+            chan->flags = htole32(ItlNativeScan::ssidMask(nativeScan.request));
+#endif
         chan++;
         nchan++;
     }
@@ -7533,6 +16827,128 @@ iwx_fill_probe_req(struct iwx_softc *sc, struct iwx_scan_probe_req *preq)
     preq->common_data.len = htole16(frm - pos);
     
     return 0;
+}
+
+#ifdef AIRPORT_WCL
+// HAL: the station MAC address the interface now has (ac_enaddr, set by AirportItlwm::setHardwareAddress), applied
+// without restarting the firmware, as Apple's Broadcom driver applies its private scan addresses (#130). Only while
+// no station is set up (no MAC context, state INIT or SCAN): the firmware then holds our address only in the probe
+// request of each scan (built from ic_myaddr when the scan starts) and, without the reduced scan config, in the scan
+// config, sent again here. A join adds the MAC context with ic_myaddr. Anything else: kIOReturnUnsupported, and the
+// caller restarts the firmware as before.
+// WCL calls this from its own thread: everything here runs on the work loop, like iwx_init and iwx_stop.
+IOReturn ItlIwx::
+applyMacAddress()
+{
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate)
+        return kIOReturnUnsupported;
+    if (!loop->inGate())
+        return gate->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                return static_cast<ItlIwx *>(arg0)->applyMacAddress();
+            }, this);
+    struct iwx_softc *sc = &com;
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct _ifnet *ifp = IC2IFP(ic);
+    if (!(ifp->if_flags & IFF_RUNNING) || ic->ic_state > IEEE80211_S_SCAN ||
+        (sc->sc_flags & (IWX_FLAG_MAC_ACTIVE | IWX_FLAG_STA_ACTIVE | IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN |
+                         IWX_FLAG_RFKILL)))
+        return kIOReturnUnsupported;
+    const bool legacyConfig = !isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_REDUCED_SCAN_CONFIG);
+    // The scan config isn't replaced under a running scan.
+    if (legacyConfig && (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)))
+        return kIOReturnUnsupported;
+    uint8_t previous[ETHER_ADDR_LEN];
+    IEEE80211_ADDR_COPY(previous, ic->ic_myaddr);
+    IEEE80211_ADDR_COPY(ic->ic_myaddr, ((struct arpcom *)ifp)->ac_enaddr);
+    // The scan config command sleeps with the gate released. A firmware restart meanwhile (a new generation)
+    // takes the address from ac_enaddr itself when it starts again, so nothing is rolled back over it.
+    const int generation = sc->sc_generation;
+    if (legacyConfig && iwx_config_legacy_umac_scan(sc) != 0 && generation == sc->sc_generation) {
+        IEEE80211_ADDR_COPY(ic->ic_myaddr, previous);
+        return kIOReturnUnsupported;
+    }
+    return kIOReturnSuccess;
+}
+#endif
+
+// #130: the driver used to stop the firmware without telling the network, so the router kept the old connection.
+// With protected management frames on, it then answered the next association from the same address with status 30
+// ("try again later") for a few seconds after every reboot. Linux (on interface down) and Apple's driver
+// disconnect first. A deauthentication goes out while connected, and the firmware gets up to 100 ms to send it.
+static uint32_t itlLeaveSent, itlLeaveProtected, itlLeaveDrained, itlLeaveTimedOut;
+static int itlLeaveWait;
+// While one leave waits for its deauthentication with the gate released, another caller (a second iwx_stop, or
+// systemWillShutdown) gets no second deauthentication and no nested wait.
+static bool itlLeaving;
+
+void ItlIwx::
+leaveNetwork()
+{
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!loop || !gate)
+        return;
+    if (!loop->inGate()) {
+        gate->runAction(
+            // The gate belongs to the controller, so the HAL comes in arg0 (the first argument is the controller).
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                static_cast<ItlIwx *>(arg0)->leaveNetwork();
+                return kIOReturnSuccess;
+            }, this);
+        return;
+    }
+    iwx_leave_bss(&com);
+}
+
+void ItlIwx::
+iwx_leave_bss(struct iwx_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ieee80211_node *ni = ic->ic_bss;
+    struct _ifnet *ifp = IC2IFP(ic);
+    const int qid = sc->first_data_qid;
+    if (itlLeaving || ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN || !ni || !ni->ni_port_valid ||
+        !(ifp->if_flags & IFF_RUNNING) || !(sc->sc_flags & IWX_FLAG_STA_ACTIVE) ||
+        (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL | IWX_FLAG_SHUTDOWN)) || qid < 0 ||
+        qid >= int(nitems(sc->txq)))
+        return;
+    // macOS runs the handshake, so net80211 never turns on protection for the management frames it sends (its own
+    // supplicant does once the keys are in). With protected management frames negotiated the router drops an
+    // unprotected deauthentication, so this one is protected with the pairwise key, as a real Mac's is.
+    const uint32_t saved = ni->ni_flags;
+    const bool protect = (ni->ni_flags & IEEE80211_NODE_MFP) &&
+        (ni->ni_flags & IEEE80211_NODE_TXRXPROT) == IEEE80211_NODE_TXRXPROT &&
+        ni->ni_pairwise_key.k_cipher == IEEE80211_CIPHER_CCMP;
+    if (protect)
+        ni->ni_flags |= IEEE80211_NODE_TXMGMTPROT;
+    IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
+    ni->ni_flags = (ni->ni_flags & ~IEEE80211_NODE_TXMGMTPROT) | (saved & IEEE80211_NODE_TXMGMTPROT);
+    ++itlLeaveSent;
+    if (protect)
+        ++itlLeaveProtected;
+    // TX completions run while the gate is released.
+    const int generation = sc->sc_generation;
+    uint64_t limit = 0;
+    clock_interval_to_deadline(100, kMillisecondScale, &limit);
+    bool drained = !sc->txq[qid].queued;
+    itlLeaving = true;
+    while (!drained && generation == sc->sc_generation) {
+        AbsoluteTime step;
+        clock_interval_to_deadline(5, kMillisecondScale, reinterpret_cast<uint64_t *>(&step));
+        if (*reinterpret_cast<const uint64_t *>(&step) > limit)
+            break;
+        (void)getMainCommandGate()->commandSleep(&itlLeaveWait, step, THREAD_UNINT);
+        drained = !sc->txq[qid].queued;
+    }
+    itlLeaving = false;
+    ++(drained ? itlLeaveDrained : itlLeaveTimedOut);
+    char text[96];
+    snprintf(text, sizeof(text), "deauth sent %u (protected %u); sent in time %u, timed out %u", itlLeaveSent,
+             itlLeaveProtected, itlLeaveDrained, itlLeaveTimedOut);
+    IORegistryEntry::getRegistryRoot()->setProperty("ItlwmLeaveNetwork", text);
 }
 
 int ItlIwx::
@@ -7739,11 +17155,38 @@ iwx_get_scan_req_umac_data(struct iwx_softc *sc, struct iwx_scan_req_umac *req)
 /* minimal number of 2GHz and 5GHz channels in the regular scan request */
 #define IWX_MVM_6GHZ_PASSIVE_SCAN_MIN_CHANS 4
 
+#ifndef AIRPORT_WCL
+int ItlIwx::iwx_umac_scan(struct iwx_softc *sc, int bgscan)
+{
+    return iwx_umac_scan_owned(sc, bgscan, false);
+}
+int ItlIwx::iwx_umac_scan_owned(struct iwx_softc *sc, int bgscan, bool owned)
+{
+    if (nativeScan.busy() && !owned) return EBUSY;
+#else
 int ItlIwx::
 iwx_umac_scan(struct iwx_softc *sc, int bgscan)
 {
+#endif
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
+    int scanSSIDLength = ic->ic_des_esslen;
+    const uint8_t *scanSSID = ic->ic_des_essid;
+    bool scanActive = scanSSIDLength != 0 && !bgscan;
+#ifdef AIRPORT_WCL
+    scanActive = AirportWCL::scanUsesProbes(ic->ic_wcl_scan_requested,
+        ic->ic_wcl_scan_active);
+    if (ic->ic_wcl_scan_requested) {
+        scanSSIDLength = ic->ic_wcl_scan_ssid_length;
+        scanSSID = ic->ic_wcl_scan_ssid;
+    }
+#else
+    if (nativeScan.pending) {
+        scanActive = nativeScan.request.active;
+        scanSSIDLength = nativeScan.request.count ? nativeScan.request.ssids[0].length : 0;
+        scanSSID = nativeScan.request.ssids[0].bytes;
+    }
+#endif
     struct iwx_host_cmd hcmd = {
         .id = iwx_cmd_id(IWX_SCAN_REQ_UMAC, IWX_LONG_GROUP, 0),
         .len = { 0, },
@@ -7757,7 +17200,15 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     struct iwx_scan_umac_chan_param *chanparam;
     size_t req_len;
     int err, async = bgscan;
+#ifdef AIRPORT_WCL
+    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
+        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+    const uint32_t timeout = htole32(timing.suspendTU);
+    const uint32_t maxOut = htole32(timing.maxOutTU);
+#else
     const uint32_t timeout = bgscan ?  htole32(120) : htole32(0);
+    const uint32_t maxOut = timeout;
+#endif
     uint8_t scan_ver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_SCAN_REQ_UMAC);
     
     if (scan_ver == 12)
@@ -7778,6 +17229,9 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     hcmd.len[0] = (uint16_t)req_len;
     hcmd.data[0] = (void *)req;
     hcmd.flags |= async ? IWX_CMD_ASYNC : 0;
+#ifndef AIRPORT_WCL
+    req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
+#endif
     
     if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_ADAPTIVE_DWELL)) {
         req->v7.adwell_default_n_aps_social =
@@ -7788,7 +17242,7 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
         if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_ADWELL_HB_DEF_N_AP))
             req->v9.adwell_default_hb_n_aps = IWX_SCAN_ADWELL_DEFAULT_HB_N_APS;
         
-        if (ic->ic_des_esslen != 0 && !bgscan)
+        if (scanActive && scanSSIDLength != 0)
             req->v7.adwell_max_budget =
             htole16(IWX_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN);
         else
@@ -7796,12 +17250,12 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
             htole16(IWX_SCAN_ADWELL_MAX_BUDGET_FULL_SCAN);
         
         req->v7.scan_priority = htole32(IWX_SCAN_PRIORITY_EXT_6);
-        req->v7.max_out_time[IWX_SCAN_LB_LMAC_IDX] = timeout;
+        req->v7.max_out_time[IWX_SCAN_LB_LMAC_IDX] = maxOut;
         req->v7.suspend_time[IWX_SCAN_LB_LMAC_IDX] = timeout;
         
         if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT)) {
             req->v7.max_out_time[IWX_SCAN_HB_LMAC_IDX] =
-                timeout;
+                maxOut;
             req->v7.suspend_time[IWX_SCAN_HB_LMAC_IDX] =
                 timeout;
         }
@@ -7830,7 +17284,7 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
         
         if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT)) {
             req->v6.max_out_time[IWX_SCAN_HB_LMAC_IDX] =
-                timeout;
+                maxOut;
             req->v6.suspend_time[IWX_SCAN_HB_LMAC_IDX] =
                 timeout;
         }
@@ -7838,7 +17292,7 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
         req->v6.scan_priority =
             htole32(IWX_SCAN_PRIORITY_EXT_6);
         req->v6.max_out_time[IWX_SCAN_LB_LMAC_IDX] =
-            timeout;
+            maxOut;
         req->v6.suspend_time[IWX_SCAN_LB_LMAC_IDX] =
             timeout;
     }
@@ -7849,7 +17303,7 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     chanparam = iwx_get_scan_req_umac_chan_param(sc, req);
     chanparam->count = iwx_umac_scan_fill_channels(sc,
                                                    (struct iwx_scan_channel_cfg_umac *)cmd_data,
-                                                   ic->ic_des_esslen != 0, bgscan);
+                                                   scanActive, bgscan);
     chanparam->flags = 0;
     
     tail_data = (uint8_t*)cmd_data + sizeof(struct iwx_scan_channel_cfg_umac) *
@@ -7866,20 +17320,44 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     }
     
     /* Check if we're doing an active directed scan. */
-    if (ic->ic_des_esslen != 0 && !bgscan) {
+    if (scanActive) {
         if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
             tail->direct_scan[0].id = IEEE80211_ELEMID_SSID;
-            tail->direct_scan[0].len = ic->ic_des_esslen;
-            memcpy(tail->direct_scan[0].ssid, ic->ic_des_essid,
-                   ic->ic_des_esslen);
+            tail->direct_scan[0].len = scanSSIDLength;
+            memcpy(tail->direct_scan[0].ssid, scanSSID,
+                   scanSSIDLength);
+#ifndef AIRPORT_WCL
+            if (nativeScan.pending) {
+                for (unsigned i = 0; i < nativeScan.request.count; ++i) {
+                    tail->direct_scan[i].id = IEEE80211_ELEMID_SSID;
+                    tail->direct_scan[i].len = nativeScan.request.ssids[i].length;
+                    memcpy(tail->direct_scan[i].ssid, nativeScan.request.ssids[i].bytes,
+                           nativeScan.request.ssids[i].length);
+                }
+            }
+#endif
         } else {
             tailv1->direct_scan[0].id = IEEE80211_ELEMID_SSID;
-            tailv1->direct_scan[0].len = ic->ic_des_esslen;
-            memcpy(tailv1->direct_scan[0].ssid, ic->ic_des_essid,
-                   ic->ic_des_esslen);
+            tailv1->direct_scan[0].len = scanSSIDLength;
+            memcpy(tailv1->direct_scan[0].ssid, scanSSID,
+                   scanSSIDLength);
+#ifndef AIRPORT_WCL
+            if (nativeScan.pending) {
+                for (unsigned i = 0; i < nativeScan.request.count; ++i) {
+                    tailv1->direct_scan[i].id = IEEE80211_ELEMID_SSID;
+                    tailv1->direct_scan[i].len = nativeScan.request.ssids[i].length;
+                    memcpy(tailv1->direct_scan[i].ssid, nativeScan.request.ssids[i].bytes,
+                           nativeScan.request.ssids[i].length);
+                }
+            }
+#endif
         }
-        req->general_flags |=
-        htole32(IWX_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT);
+        if (scanSSIDLength != 0
+#ifndef AIRPORT_WCL
+            && (!nativeScan.pending || nativeScan.request.count == 1)
+#endif
+           )
+            req->general_flags |= htole32(IWX_UMAC_SCAN_GEN_FLAGS_PRE_CONNECT);
     } else
         req->general_flags |= htole32(IWX_UMAC_SCAN_GEN_FLAGS_PASSIVE);
     
@@ -7896,6 +17374,21 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
         htole32(IWX_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL);
     }
     
+#ifdef AIRPORT_WCL
+    if (timing.fragmented) {
+        req->general_flags &= ~htole16(IWX_UMAC_SCAN_GEN_FLAGS_EXTENDED_DWELL);
+        req->general_flags |= htole16(IWX_UMAC_SCAN_GEN_FLAGS_FRAGMENTED);
+        bool cdb = isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT);
+        if (cdb)
+            req->general_flags |= htole16(IWX_UMAC_SCAN_GEN_FLAGS_LMAC2_FRAGMENTED);
+        if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_ADAPTIVE_DWELL_V2)) {
+            req->v8.num_of_fragments[IWX_SCAN_LB_LMAC_IDX] = IWL_SCAN_NUM_OF_FRAGS;
+            if (cdb)
+                req->v8.num_of_fragments[IWX_SCAN_HB_LMAC_IDX] = IWL_SCAN_NUM_OF_FRAGS;
+        }
+    }
+#endif
+
     if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER))
         err = iwx_fill_probe_req(sc, &tail->preq);
     else
@@ -7909,7 +17402,16 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     tail->schedule[0].interval = 0;
     tail->schedule[0].iter_count = 1;
     
+#ifndef AIRPORT_WCL
+    const bool normalScan = le32toh(req->uid) == 0;
+    const int scanGeneration = sc->sc_generation;
+    if (normalScan) nativeNormalScanInFlight = true;
+#endif
     err = iwx_send_cmd(sc, &hcmd);
+#ifndef AIRPORT_WCL
+    if (err && normalScan && scanGeneration == sc->sc_generation)
+        nativeNormalScanInFlight = false;
+#endif
     ::free(req);
     return err;
 }
@@ -7919,11 +17421,36 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
 {
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
+    int scanSSIDLength = ic->ic_des_esslen;
+    const uint8_t *scanSSID = ic->ic_des_essid;
+    bool scanActive = scanSSIDLength != 0 && !bgscan;
+#ifdef AIRPORT_WCL
+    scanActive = AirportWCL::scanUsesProbes(ic->ic_wcl_scan_requested,
+        ic->ic_wcl_scan_active);
+    if (ic->ic_wcl_scan_requested) {
+        scanSSIDLength = ic->ic_wcl_scan_ssid_length;
+        scanSSID = ic->ic_wcl_scan_ssid;
+    }
+#else
+    if (nativeScan.pending) {
+        scanActive = nativeScan.request.active;
+        scanSSIDLength = nativeScan.request.count ? nativeScan.request.ssids[0].length : 0;
+        scanSSID = nativeScan.request.ssids[0].bytes;
+    }
+#endif
     int err = 0, async = bgscan;
     struct iwx_scan_req_umac_v12 *req;
     size_t req_len;
     uint16_t gen_flags = 0;
+#ifdef AIRPORT_WCL
+    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
+        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+    const uint32_t timeout = htole32(timing.suspendTU);
+    const uint32_t maxOut = htole32(timing.maxOutTU);
+#else
     const uint32_t timeout = bgscan ?  htole32(120) : htole32(0);
+    const uint32_t maxOut = timeout;
+#endif
     struct iwx_scan_general_params_v10 *general_params;
     struct iwx_scan_channel_params_v4 *cp;
     struct iwx_host_cmd hcmd = {
@@ -7942,17 +17469,30 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     hcmd.len[0] = (uint16_t)req_len;
     hcmd.data[0] = (void *)req;
     hcmd.flags |= async ? IWX_CMD_ASYNC : 0;
+#ifndef AIRPORT_WCL
+    req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
+#endif
     
     general_params = &req->scan_params.general_params;
     
     req->ooc_priority = htole32(IWX_SCAN_PRIORITY_EXT_6);
     
-    if (ic->ic_des_esslen == 0 || bgscan)
+    if (!scanActive)
         gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE;
     
     gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL |
     IWX_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL;
     
+#ifdef AIRPORT_WCL
+    if (timing.fragmented) {
+        gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_FRAGMENTED_LMAC1;
+        general_params->num_of_fragments[IWX_SCAN_LB_LMAC_IDX] = IWL_SCAN_NUM_OF_FRAGS;
+        if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT)) {
+            gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_FRAGMENTED_LMAC2;
+            general_params->num_of_fragments[IWX_SCAN_HB_LMAC_IDX] = IWL_SCAN_NUM_OF_FRAGS;
+        }
+    }
+#endif
     req->scan_params.general_params.flags = gen_flags;
     
     general_params->adwell_default_social_chn =
@@ -7960,7 +17500,7 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     general_params->adwell_default_2g = IWX_SCAN_ADWELL_DEFAULT_LB_N_APS;
     general_params->adwell_default_5g = IWX_SCAN_ADWELL_DEFAULT_HB_N_APS;
 
-    if (ic->ic_des_esslen != 0 && !bgscan)
+    if (scanActive && scanSSIDLength != 0)
         general_params->adwell_max_budget =
             cpu_to_le16(IWX_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN);
     else
@@ -7969,14 +17509,14 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     
     general_params->scan_priority = htole32(IWX_SCAN_PRIORITY_EXT_6);
     general_params->max_out_of_time[IWX_SCAN_LB_LMAC_IDX] =
-        timeout;
+        maxOut;
     general_params->suspend_time[IWX_SCAN_LB_LMAC_IDX] =
         timeout;
     
-    general_params->max_out_of_time[IWX_SCAN_HB_LMAC_IDX] =
-        timeout;
-    general_params->suspend_time[IWX_SCAN_HB_LMAC_IDX] =
-        timeout;
+    if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT)) {
+        general_params->max_out_of_time[IWX_SCAN_HB_LMAC_IDX] = maxOut;
+        general_params->suspend_time[IWX_SCAN_HB_LMAC_IDX] = timeout;
+    }
 
     general_params->active_dwell[IWX_SCAN_LB_LMAC_IDX] = IWL_SCAN_DWELL_ACTIVE;
     general_params->passive_dwell[IWX_SCAN_LB_LMAC_IDX] = IWL_SCAN_DWELL_PASSIVE;
@@ -7988,15 +17528,33 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     req->scan_params.periodic_params.schedule[0].iter_count = 1;
     
     err = iwx_fill_probe_req(sc, &req->scan_params.probe_params.preq);
-    if (err)
+    if (err) {
+#ifndef AIRPORT_WCL
+        ::free(req);
+#endif
         return err;
+    }
 
-    if (ic->ic_des_esslen != 0 && !bgscan) {
+    if (scanActive) {
         req->scan_params.probe_params.ssid_num = 1;
+#ifndef AIRPORT_WCL
+        if (nativeScan.pending)
+            req->scan_params.probe_params.ssid_num = nativeScan.request.count ? nativeScan.request.count : 1;
+#endif
         req->scan_params.probe_params.direct_scan[0].id = IEEE80211_ELEMID_SSID;
-        req->scan_params.probe_params.direct_scan[0].len = ic->ic_des_esslen;
-        memcpy(req->scan_params.probe_params.direct_scan[0].ssid, ic->ic_des_essid,
-               ic->ic_des_esslen);
+        req->scan_params.probe_params.direct_scan[0].len = scanSSIDLength;
+        memcpy(req->scan_params.probe_params.direct_scan[0].ssid, scanSSID,
+               scanSSIDLength);
+#ifndef AIRPORT_WCL
+        if (nativeScan.pending) {
+            for (unsigned i = 0; i < nativeScan.request.count; ++i) {
+                req->scan_params.probe_params.direct_scan[i].id = IEEE80211_ELEMID_SSID;
+                req->scan_params.probe_params.direct_scan[i].len = nativeScan.request.ssids[i].length;
+                memcpy(req->scan_params.probe_params.direct_scan[i].ssid, nativeScan.request.ssids[i].bytes,
+                       nativeScan.request.ssids[i].length);
+            }
+        }
+#endif
     } else
         req->scan_params.probe_params.ssid_num = 0;
     
@@ -8005,10 +17563,19 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     cp->flags = IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
     cp->count = iwx_umac_scan_fill_channels(sc,
                                             (struct iwx_scan_channel_cfg_umac *)cp->channel_config,
-                                            ic->ic_des_esslen != 0, bgscan);
+                                            scanActive, bgscan);
     cp->num_of_aps_override = IWX_SCAN_ADWELL_N_APS_GO_FRIENDLY;
     
+#ifndef AIRPORT_WCL
+    const bool normalScan = le32toh(req->uid) == 0;
+    const int scanGeneration = sc->sc_generation;
+    if (normalScan) nativeNormalScanInFlight = true;
+#endif
     err = iwx_send_cmd(sc, &hcmd);
+#ifndef AIRPORT_WCL
+    if (err && normalScan && scanGeneration == sc->sc_generation)
+        nativeNormalScanInFlight = false;
+#endif
     ::free(req);
     return err;
 }
@@ -8018,13 +17585,38 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
 {
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
+    int scanSSIDLength = ic->ic_des_esslen;
+    const uint8_t *scanSSID = ic->ic_des_essid;
+    bool scanActive = scanSSIDLength != 0 && !bgscan;
+#ifdef AIRPORT_WCL
+    scanActive = AirportWCL::scanUsesProbes(ic->ic_wcl_scan_requested,
+        ic->ic_wcl_scan_active);
+    if (ic->ic_wcl_scan_requested) {
+        scanSSIDLength = ic->ic_wcl_scan_ssid_length;
+        scanSSID = ic->ic_wcl_scan_ssid;
+    }
+#else
+    if (nativeScan.pending) {
+        scanActive = nativeScan.request.active;
+        scanSSIDLength = nativeScan.request.count ? nativeScan.request.ssids[0].length : 0;
+        scanSSID = nativeScan.request.ssids[0].bytes;
+    }
+#endif
     int err = 0, async = bgscan;
     struct iwx_scan_req_umac_v14 *req;
     size_t req_len;
     uint16_t gen_flags = 0;
     struct iwx_scan_general_params_v10 *general_params;
     struct iwx_scan_channel_params_v6 *cp;
+#ifdef AIRPORT_WCL
+    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
+        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+    const uint32_t timeout = htole32(timing.suspendTU);
+    const uint32_t maxOut = htole32(timing.maxOutTU);
+#else
     const uint32_t timeout = bgscan ?  htole32(120) : htole32(0);
+    const uint32_t maxOut = timeout;
+#endif
     struct iwx_host_cmd hcmd = {
         .id = iwx_cmd_id(IWX_SCAN_REQ_UMAC, IWX_LONG_GROUP, 0),
         .len = { 0, },
@@ -8041,24 +17633,37 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     hcmd.len[0] = (uint16_t)req_len;
     hcmd.data[0] = (void *)req;
     hcmd.flags |= async ? IWX_CMD_ASYNC : 0;
+#ifndef AIRPORT_WCL
+    req->uid = htole32(nativeScan.pending ? nativeScan.uid : 0);
+#endif
     
     general_params = &req->scan_params.general_params;
     
     req->ooc_priority = htole32(IWX_SCAN_PRIORITY_EXT_6);
     
-    if (ic->ic_des_esslen == 0 || bgscan)
+    if (!scanActive)
         gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_FORCE_PASSIVE;
     
     gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_PASS_ALL |
     IWX_UMAC_SCAN_GEN_FLAGS_V2_ADAPTIVE_DWELL;
     
+#ifdef AIRPORT_WCL
+    if (timing.fragmented) {
+        gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_FRAGMENTED_LMAC1;
+        general_params->num_of_fragments[IWX_SCAN_LB_LMAC_IDX] = IWL_SCAN_NUM_OF_FRAGS;
+        if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT)) {
+            gen_flags |= IWX_UMAC_SCAN_GEN_FLAGS_V2_FRAGMENTED_LMAC2;
+            general_params->num_of_fragments[IWX_SCAN_HB_LMAC_IDX] = IWL_SCAN_NUM_OF_FRAGS;
+        }
+    }
+#endif
     req->scan_params.general_params.flags = gen_flags;
     
     general_params->adwell_default_social_chn =
         IWX_SCAN_ADWELL_DEFAULT_N_APS_SOCIAL;
     general_params->adwell_default_2g = IWX_SCAN_ADWELL_DEFAULT_LB_N_APS;
     general_params->adwell_default_5g = IWX_SCAN_ADWELL_DEFAULT_HB_N_APS;
-    if (ic->ic_des_esslen != 0 && !bgscan)
+    if (scanActive && scanSSIDLength != 0)
         general_params->adwell_max_budget =
             cpu_to_le16(IWX_SCAN_ADWELL_MAX_BUDGET_DIRECTED_SCAN);
     else
@@ -8067,14 +17672,14 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     
     general_params->scan_priority = htole32(IWX_SCAN_PRIORITY_EXT_6);
     general_params->max_out_of_time[IWX_SCAN_LB_LMAC_IDX] =
-        timeout;
+        maxOut;
     general_params->suspend_time[IWX_SCAN_LB_LMAC_IDX] =
         timeout;
     
-    general_params->max_out_of_time[IWX_SCAN_HB_LMAC_IDX] =
-        timeout;
-    general_params->suspend_time[IWX_SCAN_HB_LMAC_IDX] =
-        timeout;
+    if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT)) {
+        general_params->max_out_of_time[IWX_SCAN_HB_LMAC_IDX] = maxOut;
+        general_params->suspend_time[IWX_SCAN_HB_LMAC_IDX] = timeout;
+    }
 
     general_params->active_dwell[IWX_SCAN_LB_LMAC_IDX] = IWL_SCAN_DWELL_ACTIVE;
     general_params->passive_dwell[IWX_SCAN_LB_LMAC_IDX] = IWL_SCAN_DWELL_PASSIVE;
@@ -8086,13 +17691,27 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     req->scan_params.periodic_params.schedule[0].iter_count = 1;
     
     err = iwx_fill_probe_req(sc, &req->scan_params.probe_params.preq);
-    if (err)
+    if (err) {
+#ifndef AIRPORT_WCL
+        ::free(req);
+#endif
         return err;
-    if (ic->ic_des_esslen != 0 && !bgscan) {
+    }
+    if (scanActive) {
         req->scan_params.probe_params.direct_scan[0].id = IEEE80211_ELEMID_SSID;
-        req->scan_params.probe_params.direct_scan[0].len = ic->ic_des_esslen;
-        memcpy(req->scan_params.probe_params.direct_scan[0].ssid, ic->ic_des_essid,
-               ic->ic_des_esslen);
+        req->scan_params.probe_params.direct_scan[0].len = scanSSIDLength;
+        memcpy(req->scan_params.probe_params.direct_scan[0].ssid, scanSSID,
+               scanSSIDLength);
+#ifndef AIRPORT_WCL
+        if (nativeScan.pending) {
+            for (unsigned i = 0; i < nativeScan.request.count; ++i) {
+                req->scan_params.probe_params.direct_scan[i].id = IEEE80211_ELEMID_SSID;
+                req->scan_params.probe_params.direct_scan[i].len = nativeScan.request.ssids[i].length;
+                memcpy(req->scan_params.probe_params.direct_scan[i].ssid, nativeScan.request.ssids[i].bytes,
+                       nativeScan.request.ssids[i].length);
+            }
+        }
+#endif
     }
     
     cp = &req->scan_params.channel_params;
@@ -8100,11 +17719,20 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     cp->flags = IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
     cp->count = iwx_umac_scan_fill_channels(sc,
                                             (struct iwx_scan_channel_cfg_umac *)cp->channel_config,
-                                            ic->ic_des_esslen != 0, bgscan);
+                                            scanActive, bgscan);
     cp->n_aps_override[0] = IWX_SCAN_ADWELL_N_APS_GO_FRIENDLY;
     cp->n_aps_override[1] = IWX_SCAN_ADWELL_N_APS_SOCIAL_CHS;
     
+#ifndef AIRPORT_WCL
+    const bool normalScan = le32toh(req->uid) == 0;
+    const int scanGeneration = sc->sc_generation;
+    if (normalScan) nativeNormalScanInFlight = true;
+#endif
     err = iwx_send_cmd(sc, &hcmd);
+#ifndef AIRPORT_WCL
+    if (err && normalScan && scanGeneration == sc->sc_generation)
+        nativeNormalScanInFlight = false;
+#endif
     ::free(req);
     return err;
 }
@@ -8112,6 +17740,81 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
 void ItlIwx::
 iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
 {
+    if (mccHostApplied && mccHostAppliedGen == sc->sc_generation &&
+        notif->source_id == IWX_MCC_SOURCE_WIFI && le16toh(notif->mcc) != mccHostApplied)
+        return;
+
+    if (awdlRx && awdlWant149) {
+        const uint16_t reported = le16toh(notif->mcc);
+        ++awdlCountryNotices;
+        if (awdlCountryDiscovery) {
+            if (ItlAWDL::countryNoticeUsable(reported, notif->source_id) && !awdlCountryNoticeSeen) {
+                awdlCountryNotice = reported;
+                awdlCountryNoticeSource = notif->source_id;
+                awdlCountryNoticeSeen = true;
+                getMainCommandGate()->commandWakeup(&awdlCountryDiscovery);
+            }
+        } else if (awdlFixedChannel == 149 && notif->source_id == ItlAWDL::kMccSourceWifi &&
+                   reported != awdlCountryLastAnswered &&
+                   ItlAWDL::mccEchoDue(awdlCountryAnswers != 0, mccUptimeSeconds(), awdlCountryAnswerSeconds)) {
+            // The domain can be taken back, and that has to reach the channel map too.
+            awdlCountryNotice = reported;
+            awdlCountryNoticeSource = notif->source_id;
+            awdlCountryAnswerPending = true;
+        } else if (awdlBackgroundScan && awdlFixedChannel != 149 && !awdlCountryDiscovery &&
+                   ItlAWDL::countryNoticeUsable(reported, notif->source_id)) {
+            awdlChannelMove.upNoticed = true;
+        }
+    }
+    if (awdlCoexMulti && awdlCoexRx && !awdlRx) {
+        // Station mode with the listener's own channel: answered from the coex task, which can wait on the
+        // firmware. A newly learned country at most every 30 s; a change after an answer (a withdrawal
+        // included) at once, so the map never stays more permissive than the firmware.
+        const uint16_t reported = le16toh(notif->mcc);
+        ++awdlCoexCountryNotices;
+        if (awdlCoexCountryGen != sc->sc_generation) {
+            // A restart: nothing from the old generation is answered or replayed.
+            awdlCoexCountryGen = sc->sc_generation;
+            awdlCoexCountryAnswered = 0;
+            awdlCoexCountrySourceAnswered = 0;
+            awdlCoexCountryLearned = false;
+            awdlCoexCountryPending = false;
+            awdlCoexCountryRetryUS = 0;
+        }
+        // Any change is answered, not only a usable country: after a firmware restart the map is the firmware's
+        // current one (it keeps a learned country), and a later withdrawal has to reach it even though this
+        // generation never answered a country itself.
+        const bool changed = reported != awdlCoexCountryAnswered || notif->source_id != awdlCoexCountrySourceAnswered;
+        // Only the latest notice is ever answered: one that matches the last answer supersedes anything
+        // still pending.
+        if (changed) {
+            awdlCoexCountryNotice = reported;
+            awdlCoexCountrySource = notif->source_id;
+            awdlCoexCountryPending = true;
+        } else {
+            awdlCoexCountryPending = false;
+        }
+    }
+    if (mccProbe) {
+        ItlAWDL::regulatoryAppend(mccNotices, nitems(mccNotices), mccNoticeCount,
+            ItlAWDL::MccNotice{mccUptimeSeconds(), le16toh(notif->mcc), notif->source_id, 0});
+        ++mccNoticeTotal;
+        mccNoticeLastSeconds = mccUptimeSeconds();
+        mccProbePublish();
+        // Answering needs a reply from the firmware, so it can't happen in this handler.
+        if (ItlAWDL::mccEchoDue(mccEchoAnswered, mccNoticeLastSeconds, mccEchoLastSeconds)) {
+            mccEchoCountry = le16toh(notif->mcc);
+            mccEchoSource = notif->source_id;
+            mccProbeNoticePending = true;
+            timeout_add_msec(&mccProbeTimer, 100);
+        }
+    }
+    {
+        const uint16_t wanted = mccUserCountry ? mccUserCountry :
+            uint16_t(__atomic_load_n(&mccHostCountry, __ATOMIC_ACQUIRE));
+        if (wanted && le16toh(notif->mcc) != wanted && !awdlStopping && mccProbeTimer)
+            timeout_add_msec(&mccProbeTimer, 100);
+    }
    struct ieee80211com *ic = &sc->sc_ic;
    struct _ifnet *ifp = IC2IFP(ic);
 
@@ -8289,17 +17992,32 @@ iwx_mac_ctxt_cmd_common(struct iwx_softc *sc, struct iwx_node *in,
     if (action == IWX_FW_CTXT_ACTION_REMOVE)
         return;
 
-    if (ic->ic_opmode == IEEE80211_M_MONITOR)
-        cmd->mac_type = htole32(IWX_FW_MAC_TYPE_LISTENER);
+    if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+        if (awdlBaMacType && action == IWX_FW_CTXT_ACTION_ADD && ++awdlBaMacAdds > kAwdlBaMacAddsMax) {
+            awdlBaMacType = 0;
+            awdlBaMacFellBack = 1;
+        }
+        cmd->mac_type = htole32(awdlBaMacType ? awdlBaMacType : uint32_t(IWX_FW_MAC_TYPE_LISTENER));
+    }
     else if (ic->ic_opmode == IEEE80211_M_STA)
         cmd->mac_type = htole32(IWX_FW_MAC_TYPE_BSS_STA);
     else
         panic("unsupported operating mode %d\n", ic->ic_opmode);
     cmd->tsf_id = htole32(IWX_TSF_ID_A);
     
-    IEEE80211_ADDR_COPY(cmd->node_addr, ic->ic_myaddr);
+    IEEE80211_ADDR_COPY(cmd->node_addr, ic->ic_opmode == IEEE80211_M_MONITOR &&
+                        ItlAWDL::knownAddress(awdlMacOverride) ? awdlMacOverride : ic->ic_myaddr);
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
-        IEEE80211_ADDR_COPY(cmd->bssid_addr, etherbroadcastaddr);
+        IEEE80211_ADDR_COPY(cmd->bssid_addr, awdlBaMacType ? kAwdlBssid :
+                            awdlBaProbe && ItlAWDL::knownAddress(awdlBaBssid) ? awdlBaBssid : etherbroadcastaddr);
+        if (awdlBaProbe) {
+            // Block Acks are HT control responses, so the firmware may need to know that HT is
+            // on and which rates to answer at. Nothing else about this context changes.
+            iwx_ack_rates(sc, in, &cck_ack_rates, &ofdm_ack_rates);
+            cmd->cck_rates = htole32(cck_ack_rates);
+            cmd->ofdm_rates = htole32(ofdm_ack_rates);
+            cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
+        }
         return;
     }
     
@@ -8424,6 +18142,23 @@ iwx_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action,
                                     IWX_MAC_FILTER_IN_BEACON |
                                     IWX_MAC_FILTER_IN_PROBE_REQUEST |
                                     IWX_MAC_FILTER_IN_CRC32);
+        if (awdlBaFilterOff)
+            cmd.filter_flags &= ~htole32(IWX_MAC_FILTER_IN_PROMISC);
+        if (awdlBaMacType == IWX_FW_MAC_TYPE_IBSS) {
+            // No beacon template is ever sent, so this context shouldn't beacon.
+            cmd.ibss.bi = htole32(100);
+            cmd.ibss.bi_reciprocal = htole32(iwx_reciprocal(100));
+        } else if (awdlBaMacType) {
+            // Associated, so the firmware treats the peer's sessions as live. No AP exists
+            // here, so there are no beacons, and nothing in monitor mode acts on missing them.
+            cmd.sta.is_assoc = htole32(action != IWX_FW_CTXT_ACTION_ADD);
+            cmd.sta.bi = htole32(100);
+            cmd.sta.bi_reciprocal = htole32(iwx_reciprocal(100));
+            cmd.sta.dtim_interval = htole32(100);
+            cmd.sta.dtim_reciprocal = htole32(iwx_reciprocal(100));
+            cmd.sta.listen_interval = htole32(10);
+            cmd.sta.assoc_id = htole32(1);
+        }
     } else if (!assoc || !ni->ni_associd || !ni->ni_dtimperiod)
     /*
      * Allow beacons to pass through as long as we are not
@@ -8553,6 +18288,88 @@ iwx_del_task(struct iwx_softc *sc, struct taskq *taskq, struct task *task)
     }
 }
 
+#ifndef AIRPORT_WCL
+IOReturn ItlIwx::startNativeScan(const ItlNativeScan::Request &request)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *owner, void *input, void *, void *) -> IOReturn {
+                return static_cast<ItlIwx *>(owner)->startNativeScan(
+                    *static_cast<const ItlNativeScan::Request *>(input));
+            }, this, const_cast<ItlNativeScan::Request *>(&request));
+    }
+    auto *sc = &com;
+    auto *ic = &sc->sc_ic;
+    if (dmaDetaching || isShutDown() || (sc->sc_flags & IWX_FLAG_SHUTDOWN) ||
+        !(ic->ic_if.if_flags & IFF_RUNNING) || ic->ic_state <= IEEE80211_S_INIT)
+        return kIOReturnNotReady;
+    if (nativeScan.busy() || nativeScanSubmitting || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
+        return kIOReturnBusy;
+    bool usable = false;
+    for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
+        if (ic->ic_channels[i].ic_flags && ItlNativeScan::selected(request, i)) usable = true;
+    if (!usable) return kIOReturnUnsupported;
+    nativeScan.begin(request);
+    // Let an existing scan finish. Its terminal event, not the iteration event,
+    // releases the firmware scan engine. Auto-scan tasks cannot replace this request.
+    if (nativeNormalScanInFlight || (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)))
+        return kIOReturnSuccess;
+    const int error = submitNativeScan();
+    return error ? kIOReturnError : kIOReturnSuccess;
+}
+
+int ItlIwx::submitNativeScan()
+{
+    auto *sc = &com;
+    const uint32_t uid = nativeScan.uid;
+    const int generation = sc->sc_generation;
+    nativeScan.submitted = true;
+    const bool connected = sc->sc_ic.ic_state == IEEE80211_S_RUN;
+    sc->sc_flags |= connected ? IWX_FLAG_BGSCAN : IWX_FLAG_SCANNING;
+    // bgscan controls the firmware's off-channel budget. Names and active/passive
+    // policy come from the native request, independently of association state.
+    nativeScanSubmitting = true;
+    const int error = iwx_umac_scan_owned(sc, connected ? 1 : 0, true);
+    if (generation != sc->sc_generation || uid != nativeScan.uid)
+        return EIO;
+    nativeScanSubmitting = false;
+    if (error && nativeScan.pending) {
+        nativeScan.submitted = false;
+        nativeScan.finish(error);
+        sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+    }
+    return error;
+}
+
+IOReturn ItlIwx::pollNativeScan(bool cancel)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *owner, void *stop, void *, void *) -> IOReturn {
+                return static_cast<ItlIwx *>(owner)->pollNativeScan(stop != nullptr);
+            }, this, cancel ? this : nullptr);
+    }
+    auto *sc = &com;
+    if (nativeScan.pending && cancel) {
+        const uint32_t uid = nativeScan.uid;
+        const bool submitted = nativeScan.submitted;
+        nativeScan.cancel(ETIMEDOUT);
+        if (submitted) {
+            struct iwx_umac_scan_abort command = {};
+            command.uid = htole32(uid);
+            // Keep the engine quarantined until its terminal event or reset.
+            (void)iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC),
+                                   0, sizeof(command), &command);
+        }
+    }
+    if (nativeScan.pending && !nativeScan.submitted && !nativeNormalScanInFlight &&
+        !(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)))
+        (void)submitNativeScan();
+    if (nativeScan.pending) return kIOReturnBusy;
+    return nativeScan.result ? kIOReturnAborted : kIOReturnSuccess;
+}
+#endif
+
 int ItlIwx::
 iwx_scan(struct iwx_softc *sc)
 {
@@ -8561,6 +18378,9 @@ iwx_scan(struct iwx_softc *sc)
     struct _ifnet *ifp = IC2IFP(ic);
     int err;
     
+#ifndef AIRPORT_WCL
+    if (nativeScan.busy()) return EBUSY;
+#endif
     if (sc->sc_flags & IWX_FLAG_BGSCAN) {
         err = iwx_scan_abort(sc);
         if (err) {
@@ -8569,6 +18389,12 @@ iwx_scan(struct iwx_softc *sc)
             return err;
         }
     }
+    // A foreground scan replaces any background scan, so net80211's flag goes too. Aborting the firmware's
+    // background scan clears only the driver's own flags, and if this scan then finds nothing to join (after a
+    // disconnect, say), ieee80211_end_scan just scans again without clearing IEEE80211_F_BGSCAN. The flag then
+    // stayed set until the next firmware stop, and the WCL scan path refused every macOS scan as busy, so Wi-Fi
+    // never reconnected until it was turned off and on.
+    ic->ic_flags &= ~IEEE80211_F_BGSCAN;
     
     err = iwx_umac_scan(sc, 0);
     if (err) {
@@ -8593,7 +18419,7 @@ iwx_scan(struct iwx_softc *sc)
         ieee80211_node_cleanup(ic, ic->ic_bss);
     }
     ic->ic_state = IEEE80211_S_SCAN;
-    wakeupOn(&ic->ic_state); /* wake iwx_init() */
+    getMainCommandGate()->commandWakeup(&ic->ic_state); /* wake iwx_init() */
     
     return 0;
 }
@@ -8606,6 +18432,9 @@ iwx_bgscan(struct ieee80211com *ic)
     ItlIwx *that = container_of(sc, ItlIwx, com);
     int err;
     
+#ifndef AIRPORT_WCL
+    if (that->nativeScan.busy()) return EBUSY;
+#endif
     if (sc->sc_flags & IWX_FLAG_SCANNING)
         return 0;
     
@@ -8734,10 +18563,9 @@ iwx_rs_fw_get_config_flags(struct iwx_softc *sc)
     }
     
     if (iwx_num_of_ant(iwx_fw_valid_tx_ant(sc)) > 1) {
-        if ((ni->ni_flags & IEEE80211_NODE_HE) &&
-            ni->ni_he_cap_elem.phy_cap_info[2] &
-            IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ) {
-            flags |= IWX_TLC_MNG_CFG_FLAGS_STBC_MSK;
+        if (ni->ni_flags & IEEE80211_NODE_HE) {
+            if (ni->ni_he_cap_elem.phy_cap_info[2] & IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ)
+                flags |= IWX_TLC_MNG_CFG_FLAGS_STBC_MSK;
         } else if (ni->ni_vhtcaps & IEEE80211_VHTCAP_RXSTBC_MASK)
             flags |= IWX_TLC_MNG_CFG_FLAGS_STBC_MSK;
         else if (ni->ni_htcaps & IEEE80211_HTCAP_RXSTBC_MASK)
@@ -8760,6 +18588,7 @@ iwx_rs_fw_get_config_flags(struct iwx_softc *sc)
         flags &= ~IWX_TLC_MNG_CFG_FLAGS_LDPC_MSK;
 
     if ((ni->ni_flags & IEEE80211_NODE_HE) &&
+        (ic->ic_he_cap_elem.phy_cap_info[3] & IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_TX_MASK) &&
         (ni->ni_he_cap_elem.phy_cap_info[3] &
          IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_RX_MASK))
         flags |= IWX_TLC_MNG_CFG_FLAGS_HE_DCM_NSS_1_MSK;
@@ -8844,46 +18673,121 @@ static uint8_t iwx_rs_fw_set_active_chains(uint8_t chains)
 
 static void
 iwx_rs_fw_he_set_enabled_rates(struct iwx_softc *sc,
-                           struct iwx_tlc_config_cmd_v4 *cmd)
+    struct iwx_tlc_config_cmd_v4 *cmd)
 {
     struct ieee80211com *ic = &sc->sc_ic;
-    uint16_t mcs_160 = le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_160);
-    uint16_t mcs_80 = le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80);
-    uint16_t tx_mcs_80 =
-    le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80);
-    uint16_t tx_mcs_160 =
-    le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160);
-    int i;
-    uint8_t nss = ic->ic_bss->ni_rx_nss;
-
-    for (i = 0; i < nss && i < IWX_TLC_NSS_MAX; i++) {
-        uint16_t _mcs_160 = (mcs_160 >> (2 * i)) & 0x3;
-        uint16_t _mcs_80 = (mcs_80 >> (2 * i)) & 0x3;
-        uint16_t _tx_mcs_160 = (tx_mcs_160 >> (2 * i)) & 0x3;
-        uint16_t _tx_mcs_80 = (tx_mcs_80 >> (2 * i)) & 0x3;
-
-        /* If one side doesn't support - mark both as not supporting */
-        if (_mcs_80 == IEEE80211_HE_MCS_NOT_SUPPORTED ||
-            _tx_mcs_80 == IEEE80211_HE_MCS_NOT_SUPPORTED) {
-            _mcs_80 = IEEE80211_HE_MCS_NOT_SUPPORTED;
-            _tx_mcs_80 = IEEE80211_HE_MCS_NOT_SUPPORTED;
+    struct ieee80211_node *ni = ic->ic_bss;
+    uint16_t maps[2] = {
+        ieee80211_he_mcs_intersection(le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80),
+            le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80)),
+        ieee80211_he_mcs_intersection(le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160),
+            le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160))
+    };
+    if (ni->ni_chw != IEEE80211_CHAN_WIDTH_160)
+        maps[IWX_TLC_MCS_PER_BW_160] = 0xffff;
+    bool ldpc = ni->ni_he_cap_elem.phy_cap_info[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+    for (unsigned ss = 0; ss < IWX_TLC_NSS_MAX; ss++) {
+        for (unsigned bw = 0; bw < 2; bw++) {
+            uint16_t mask = ss < ni->ni_rx_nss ?
+                rs_fw_he_ieee80211_mcs_to_rs_mcs((maps[bw] >> (2 * ss)) & 3) : 0;
+            if (!ldpc)
+                mask &= 0x03ff; /* HE MCS10/11 requires LDPC. */
+            cmd->ht_rates[ss][bw] = htole16(mask);
         }
-        if (_mcs_80 > _tx_mcs_80)
-            _mcs_80 = _tx_mcs_80;
-        cmd->ht_rates[i][IWX_TLC_MCS_PER_BW_80] =
-            htole16(rs_fw_he_ieee80211_mcs_to_rs_mcs(_mcs_80));
-
-        /* If one side doesn't support - mark both as not supporting */
-        if (_mcs_160 == IEEE80211_HE_MCS_NOT_SUPPORTED ||
-            _tx_mcs_160 == IEEE80211_HE_MCS_NOT_SUPPORTED) {
-            _mcs_160 = IEEE80211_HE_MCS_NOT_SUPPORTED;
-            _tx_mcs_160 = IEEE80211_HE_MCS_NOT_SUPPORTED;
-        }
-        if (_mcs_160 > _tx_mcs_160)
-            _mcs_160 = _tx_mcs_160;
-        cmd->ht_rates[i][IWX_TLC_MCS_PER_BW_160] =
-        htole16(rs_fw_he_ieee80211_mcs_to_rs_mcs(_mcs_160));
     }
+}
+
+static uint8_t
+iwx_he_ppe_value(const uint8_t *ppe, unsigned bit)
+{
+    unsigned value = ppe[bit / 8] >> (bit % 8);
+    if (bit % 8 > 5)
+        value |= unsigned(ppe[bit / 8 + 1]) << (8 - bit % 8);
+    return value & 7;
+}
+
+static void
+iwx_build_he_sta(const struct ieee80211_node *ni, struct iwx_he_sta_context_cmd *cmd)
+{
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->sta_id = IWX_STATION_ID;
+    cmd->tid_limit = 1; /* single TID aggregation */
+    uint32_t flags = IWX_HE_NIC_NOT_ACK_ENABLED;
+    uint32_t op = ni->ni_he_oper_params;
+    cmd->bss_color = (op >> 24) & 0x3f;
+    if (op & IEEE80211_HE_OPERATION_BSS_COLOR_DISABLED)
+        flags |= IWX_HE_BSS_COLOR_DIS;
+    if (op & IEEE80211_HE_OPERATION_PARTIAL_BSS_COLOR)
+        flags |= IWX_HE_PARTIAL_BSS_COLOR;
+    cmd->htc_trig_based_pkt_ext = op & 7;
+    cmd->frame_time_rts_th = htole16((op >> 4) & 0x3ff);
+    const uint8_t *mac = ni->ni_he_cap_elem.mac_cap_info;
+    uint32_t htc = (mac[0] & IEEE80211_HE_MAC_CAP0_HTC_HE) ? 1 : 0;
+    if (mac[2] & IEEE80211_HE_MAC_CAP2_BSR) htc |= 1U << 4;
+    if (mac[3] & IEEE80211_HE_MAC_CAP3_OMI_CONTROL) htc |= 1U << 5;
+    if (mac[4] & IEEE80211_HE_MAC_CAP4_BQR) htc |= 1U << 6;
+    cmd->htc_flags = htole32(htc);
+    if (mac[2] & IEEE80211_HE_MAC_CAP2_32BIT_BA_BITMAP) flags |= IWX_HE_32BIT_BA_BITMAP;
+    if (mac[2] & IEEE80211_HE_MAC_CAP2_ACK_EN) flags |= IWX_HE_ACK_ENABLED;
+    memset(cmd->pkt_ext, 7, sizeof(cmd->pkt_ext));
+    if (ni->ni_he_cap_elem.phy_cap_info[6] & IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT) {
+        unsigned nss = (ni->ni_ppe_thres[0] & 7) + 1;
+        unsigned mask = (ni->ni_ppe_thres[0] >> 3) & 15;
+        unsigned bit = 7;
+        for (unsigned ss = 0; ss < nss && ss < 2; ss++) {
+            for (unsigned bw = 0; bw < 4; bw++) {
+                if (!(mask & (1U << bw))) continue;
+                cmd->pkt_ext[ss][bw][1] = iwx_he_ppe_value(ni->ni_ppe_thres, bit);
+                cmd->pkt_ext[ss][bw][0] = iwx_he_ppe_value(ni->ni_ppe_thres, bit + 3);
+                bit += 6;
+            }
+        }
+        flags |= IWX_HE_PACKET_EXT;
+    } else {
+        unsigned padding = (ni->ni_he_cap_elem.phy_cap_info[9] >> 6) & 3;
+        if (padding != 3) {
+            for (unsigned ss = 0; ss < 2; ss++)
+                for (unsigned bw = 0; bw < 4; bw++) {
+                    cmd->pkt_ext[ss][bw][0] = padding == 1 ? 0 : 7;
+                    cmd->pkt_ext[ss][bw][1] = padding == 2 ? 0 : 7;
+                }
+            flags |= IWX_HE_PACKET_EXT;
+        }
+    }
+    if (ni->ni_flags & IEEE80211_NODE_HE_MU_EDCA) {
+        flags |= IWX_HE_MU_EDCA_CW;
+        for (unsigned ac = 0; ac < 4; ac++) {
+            const uint8_t *rec = ni->ni_he_mu_edca + 1 + 3 * ac;
+            unsigned fw_ac = iwx_mvm_mac80211_ac_to_ucode_ac((enum ieee80211_edca_ac)ac);
+            cmd->trig_based_txf[fw_ac].cwmin = htole16(rec[1] & 15);
+            cmd->trig_based_txf[fw_ac].cwmax = htole16(rec[1] >> 4);
+            cmd->trig_based_txf[fw_ac].aifsn = htole16(rec[0] & 15);
+            cmd->trig_based_txf[fw_ac].mu_time = htole16(rec[2]);
+        }
+    }
+    cmd->flags = htole32(flags);
+}
+
+int ItlIwx::
+iwx_config_he_sta(struct iwx_softc *sc, struct ieee80211_node *ni)
+{
+    if (!(ni->ni_flags & IEEE80211_NODE_HE))
+        return 0;
+    if ((ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
+        (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP))
+        return EINVAL;
+    struct iwx_he_sta_context_cmd cmd;
+    static_assert(sizeof(cmd) == 88, "HE context v2 ABI");
+    static_assert(__offsetof(struct iwx_he_sta_context_cmd, max_bssid_indicator) == 80, "HE context v1 ABI");
+    uint8_t ver = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_STA_HE_CTXT_CMD);
+    if (ver != 1 && ver != 2)
+        return EOPNOTSUPP;
+    iwx_build_he_sta(ni, &cmd);
+    int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_STA_HE_CTXT_CMD, IWX_DATA_PATH_GROUP, 0),
+        0, ver == 1 ? 80 : sizeof(cmd), &cmd);
+    XYLog("HE context: version=%u color=%u flags=%08x result=%d\n",
+        ver, cmd.bss_color, le32toh(cmd.flags), err);
+    return err;
 }
 
 int ItlIwx::
@@ -8920,6 +18824,45 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
     } else
         cfg_cmd.mode = IWX_TLC_MNG_MODE_NON_HT;
 
+    if (ni->ni_flags & IEEE80211_NODE_HE)
+        XYLog("HE TLC: mode=%u width=%s nss=%u rates80=%04x/%04x rates160=%04x/%04x\n",
+            cfg_cmd.mode, ieee80211_chan_width_name[ni->ni_chw], ni->ni_rx_nss,
+            le16toh(cfg_cmd.ht_rates[0][0]), le16toh(cfg_cmd.ht_rates[1][0]),
+            le16toh(cfg_cmd.ht_rates[0][1]), le16toh(cfg_cmd.ht_rates[1][1]));
+    if (awdlBaTlc) {
+        // The peer has no node here. High HT rates only: it leaves the channel often, and rate
+        // control would otherwise take that for a bad link and drop far down.
+        // Start from an empty rate table: the HE and VHT helpers above filled it from the BSS node,
+        // including the 160 MHz entries of a 160 MHz router, which the firmware rejects for this
+        // 80 MHz-or-narrower peer with a UMAC assert (#83).
+        memset(cfg_cmd.ht_rates, 0, sizeof(cfg_cmd.ht_rates));
+        cfg_cmd.mode = IWX_TLC_MNG_MODE_HT;
+        // Two-stream rates only on a card with two streams (MCS 8-15 supported), as for the router's station and as
+        // Linux does. A one-antenna card (AX101, #97) asserted in the firmware's TX path once these were offered.
+        const bool twoStreams = sc->sc_ic.ic_sup_mcs[1] != 0;
+        cfg_cmd.ht_rates[IWX_TLC_NSS_1][IWX_TLC_MCS_PER_BW_80] = htole16(0xf0);
+        cfg_cmd.ht_rates[IWX_TLC_NSS_2][IWX_TLC_MCS_PER_BW_80] = twoStreams ? htole16(0xf0) : 0;
+        cfg_cmd.sta_id = awdlBaTlcStation;
+        // -itlawdlamsdutx: the VHT baseline maximum MPDU length lets the firmware enable A-MSDU per TID for this
+        // peer (it reports the limits in TLC updates); 0, as before, leaves A-MSDU off.
+        cfg_cmd.max_mpdu_len = awdlAmsduTx ? htole16(kAwdlAmsduTxMaxMpdu) : 0;
+        cfg_cmd.max_ch_width = IWX_TLC_MNG_CH_WIDTH_20MHZ;
+        // The listener's peer: legacy fallback rates from the listener's band, not the BSS's.
+        if (awdlCoexOwnChan)
+            cfg_cmd.non_ht_rates = htole16(IEEE80211_IS_CHAN_2GHZ(awdlCoexOwnChan) ? 0xfff : 0xff0);
+        if (awdlBaTx80Active) {
+            // The same high-rates-only rule, at VHT: MCS 4 to 9.
+            cfg_cmd.mode = IWX_TLC_MNG_MODE_VHT;
+            const uint16_t vhtMask = uint16_t(0x3ffU & ~((1U << awdlBaTxMinMcs) - 1U));
+            cfg_cmd.ht_rates[IWX_TLC_NSS_1][IWX_TLC_MCS_PER_BW_80] = htole16(vhtMask);
+            cfg_cmd.ht_rates[IWX_TLC_NSS_2][IWX_TLC_MCS_PER_BW_80] = twoStreams ? htole16(vhtMask) : 0;
+            cfg_cmd.max_ch_width = IWX_TLC_MNG_CH_WIDTH_80MHZ;
+        }
+        cfg_cmd.chains = iwx_rs_fw_set_active_chains(iwx_fw_valid_tx_ant(sc));
+        cfg_cmd.flags = iwx_rs_fw_get_config_flags(sc);
+        cfg_cmd.sgi_ch_width_supp = (1 << IWX_TLC_MNG_CH_WIDTH_20MHZ);
+        goto send;
+    }
     cfg_cmd.sta_id = IWX_STATION_ID;
     cfg_cmd.max_ch_width = update ? iwx_rs_fw_bw_from_sta_bw(ni->ni_chw) : IWX_RATE_MCS_CHAN_WIDTH_20;
     cfg_cmd.chains = iwx_rs_fw_set_active_chains(iwx_fw_valid_tx_ant(sc));
@@ -8940,6 +18883,7 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
         }
     }
 
+send:
     cmd_id = iwx_cmd_id(IWX_TLC_MNG_CONFIG_CMD, IWX_DATA_PATH_GROUP, 0);
     cmdver = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_TLC_MNG_CONFIG_CMD);
     XYLog("%s cmdver %d\n", __FUNCTION__, cmdver);
@@ -9007,8 +18951,8 @@ static uint32_t iwx_new_rate_from_v1(uint32_t rate_v1)
             uint32_t he_gi_ltf = (rate_v1 & IWX_RATE_MCS_HE_GI_LTF_MSK_V1) >>
             IWX_RATE_MCS_HE_GI_LTF_POS;
             
-            if ((he_type_bits == IWX_RATE_MCS_HE_TYPE_SU ||
-                 he_type_bits == IWX_RATE_MCS_HE_TYPE_EXT_SU) &&
+            if ((he_type_bits == IWX_RATE_MCS_HE_TYPE_SU_V1 ||
+                 he_type_bits == IWX_RATE_MCS_HE_TYPE_EXT_SU_V1) &&
                 he_gi_ltf == IWX_RATE_MCS_HE_SU_4_LTF)
             /* the new rate have an additional bit to
              * represent the value 4 rather then using SGI
@@ -9056,6 +19000,31 @@ static uint32_t iwx_new_rate_from_v1(uint32_t rate_v1)
     return rate_v2;
 }
 
+/* HE SU bitrate from firmware-selected MCS/NSS/BW/GI, in kbit/s.
+ * MU/TB needs an RU allocation absent from TLC notifications: report unknown. */
+static uint32_t
+iwx_he_rate_kbps(uint32_t rate)
+{
+    if ((rate & IWX_RATE_MCS_MOD_TYPE_MSK) != IWX_RATE_MCS_HE_MSK)
+        return 0;
+    unsigned type = (rate & IWX_RATE_MCS_HE_TYPE_MSK) >> IWX_RATE_MCS_HE_TYPE_POS;
+    unsigned bw = (rate & IWX_RATE_MCS_CHAN_WIDTH_MSK) >> IWX_RATE_MCS_CHAN_WIDTH_POS;
+    unsigned mcs = rate & IWX_RATE_MCS_CODE_MSK;
+    unsigned gi = (rate & IWX_RATE_MCS_HE_GI_LTF_MSK) >> IWX_RATE_MCS_HE_GI_LTF_POS;
+    unsigned nss = ((rate & IWX_RATE_MCS_NSS_MSK) >> IWX_RATE_MCS_NSS_POS) + 1;
+    if (type > 1 || bw > 3 || mcs > 11 || gi > 4)
+        return 0;
+    static const unsigned tones[] = {234, 468, 980, 1960};
+    static const unsigned bits[] = {1, 2, 2, 4, 4, 6, 6, 6, 8, 8, 10, 10};
+    static const unsigned num[] = {1, 1, 3, 1, 3, 2, 3, 5, 3, 5, 3, 5};
+    static const unsigned den[] = {2, 2, 4, 2, 4, 3, 4, 6, 4, 6, 4, 6};
+    unsigned symbol = 128 + (gi == 2 ? 16 : gi == 3 ? 32 : 8);
+    unsigned nsd = (rate & IWX_RATE_MCS_HE_106T_MSK) ? 102 : tones[bw];
+    unsigned divisor = den[mcs] * symbol;
+    if (rate & IWX_RATE_HE_DUAL_CARRIER_MODE_MSK) divisor *= 2;
+    return nsd * nss * bits[mcs] * num[mcs] * 10000 / divisor;
+}
+
 void ItlIwx::
 iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
 {
@@ -9068,6 +19037,22 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
     uint8_t notifver;
     uint32_t format;
 
+    // -itlawdlamsdutx: an AWDL peer station's A-MSDU limits, kept per slot. The AMSDU bit is handled apart from the
+    // RATE bit (an update may carry either); the station's rate itself stays the firmware's business, as before.
+    if (awdlAmsduTx && notif->sta_id != IWX_STATION_ID) {
+        if (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_AMSDU) {
+            ItlAWDL::PeerSlot *slot = nullptr;
+            for (unsigned i = 0; i < awdlPeerSlotsUsable && i < ItlAWDL::kMaxPeerSlots && !slot; ++i)
+                if (awdlPeers[i].added && awdlPeers[i].station == notif->sta_id)
+                    slot = &awdlPeers[i];
+            if (slot && ItlAWDL::amsduTlcNote(slot->amsduTlc, le32toh(notif->flags), le32toh(notif->amsdu_size),
+                                              le32toh(notif->amsdu_enabled)))
+                ++awdlAmsduTxTlcUpdates;
+            else if (!slot)
+                ++awdlAmsduTxTlcUnmatched;
+        }
+        return;
+    }
     if (notif->sta_id != IWX_STATION_ID ||
         (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_RATE) == 0)
         return;
@@ -9084,6 +19069,9 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
     }
     XYLog("%s new rate: %s\n", __FUNCTION__, pretty_rate);
     format = rate_n_flags & IWX_RATE_MCS_MOD_TYPE_MSK;
+    ni->ni_he_txrate_kbps = iwx_he_rate_kbps(rate_n_flags);
+    ni->ni_he_tx_nss = format == IWX_RATE_MCS_HE_MSK ?
+        ((rate_n_flags & IWX_RATE_MCS_NSS_MSK) >> IWX_RATE_MCS_NSS_POS) + 1 : 0;
     if (format == IWX_RATE_MCS_VHT_MSK ||
         format == IWX_RATE_MCS_HE_MSK ||
         format == IWX_RATE_MCS_EHT_MSK) {
@@ -9153,6 +19141,44 @@ iwx_phy_ctxt_update(struct iwx_softc *sc, struct iwx_phy_ctxt *phyctxt,
     return 0;
 }
 
+// RX monitor retunes may visit passive channels. This does not grant transmit
+// eligibility: the sender separately checks passive/DFS/no-adhoc restrictions.
+int ItlIwx::iwx_awdl_monitor_channel(struct iwx_softc *sc, unsigned number)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    if (!awdlRx || !getMainWorkLoop() || !getMainWorkLoop()->inGate() ||
+        ic->ic_opmode != IEEE80211_M_MONITOR || !ic->ic_bss ||
+        awdlMonitorPending || number > IEEE80211_CHAN_MAX)
+        return EBUSY;
+    auto *channel = &ic->ic_channels[number];
+    if (!channel->ic_freq || !isset(ic->ic_chan_active, number))
+        return EINVAL;
+    const auto *current = sc->sc_phyctxt[0].channel;
+    const unsigned bands = IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ;
+    // The generic updater removes/re-adds PHY contexts on CDB band changes.
+    // Removing one while its monitor station/MAC binding is live asserts FW.
+    // Full station/queue/binding teardown is not implemented by this helper.
+    if ((sc->sc_flags & IWX_FLAG_BINDING_ACTIVE) && current &&
+        (current->ic_flags & bands) != (channel->ic_flags & bands))
+        return EOPNOTSUPP;
+    const auto mode = ieee80211_chan2mode(ic, channel);
+    const auto &rates = ic->ic_sup_rates[mode];
+    if (!rates.rs_nrates)
+        return EINVAL;
+    const int error = iwx_phy_ctxt_update(sc, &sc->sc_phyctxt[0], channel, 1, 1, 0);
+    if (error) {
+        // Firmware state is uncertain after a failed command; forbid TX even
+        // if the PHY helper has already changed its software channel pointer.
+        ic->ic_bss->ni_rates.rs_nrates = 0;
+        return error;
+    }
+    ic->ic_ibss_chan = channel;
+    ic->ic_bss->ni_chan = channel;
+    ic->ic_bss->ni_rates = rates;
+    ic->ic_bss->ni_txrate = 0;
+    return 0;
+}
+
 int ItlIwx::
 iwx_auth(struct iwx_softc *sc)
 {
@@ -9211,6 +19237,47 @@ iwx_auth(struct iwx_softc *sc)
     }
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+        // This firmware assigns its own queue number, which iwx_enable_txq
+        // treats as fatal, restarting the driver. The receive test sends nothing.
+        if (awdlRx) {
+            if (awdlQueueProbe && ItlAWDL::monitorQueueShouldAllocate(awdlQueueProbeAttempted,
+                    awdlMonitorQueue, awdlMonitorGeneration, sc->sc_generation)) {
+                // A failed setup can trigger firmware reinitialization, so a failure
+                // is never retried. A success is repeated once per firmware start,
+                // because a restart (such as a Wi-Fi toggle) invalidates the queue.
+                awdlQueueProbeAttempted = true;
+                awdlMonitorProbeStarted = false;
+                awdlMonitorTxAttempted = false;
+                awdlMonitorReadinessPolls = 0;
+                awdlDataInFlight = 0;
+                awdlBurst.reset();
+                awdlMulticastRepeats.reset();
+                awdlBackgroundScanActive = false;
+                awdlResend = ItlAWDL::ResendState{};
+                if (awdlDeferredMulticast) {
+                    mbuf_freem(awdlDeferredMulticast);
+                    awdlDeferredMulticast = nullptr;
+                }
+                awdlAckPending = ItlAWDL::AckProbe::None;
+                awdlMacTried = false;
+                // Allocate through the existing firmware-selected queue path.
+                // Do not set first_data_qid or submit/doorbell any frame.
+                const int queue = iwx_tvqm_enable_txq(sc, IWX_MGMT_TID, 0,
+                    IWX_DEFAULT_QUEUE_SIZE, IWX_MONITOR_STA_ID);
+                awdlLog("monitor queue allocation result %d station %d tid %d; no TX submitted\n",
+                        queue, IWX_MONITOR_STA_ID, IWX_MGMT_TID);
+                if (queue < 0) {
+                    awdlMonitorQueue = -1;
+                    err = -queue;
+                    goto rm_sta;
+                }
+                awdlMonitorQueue = queue;
+                awdlMonitorGeneration = sc->sc_generation;
+                int txArgument = 0;
+                awdlMonitorTxArmed = PE_parse_boot_argn("-itlawdloneshot", &txArgument, sizeof(txArgument));
+            }
+            return 0;
+        }
         err = iwx_enable_txq(sc, IWX_MONITOR_STA_ID,
                              IWX_DQA_INJECT_MONITOR_QUEUE, IWX_MGMT_TID,
                              sc->txq[IWX_DQA_INJECT_MONITOR_QUEUE].ring_count);
@@ -9274,14 +19341,19 @@ iwx_deauth(struct iwx_softc *sc)
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
-    int err;
+    int err, generation = sc->sc_generation;
     
     splassert(IPL_NET);
     
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
         iwx_unprotect_session(sc, in);
-    else
-        iwx_cancel_session_protection(sc, in);
+    else {
+        err = iwx_cancel_session_protection(sc, in);
+        if (err)
+            return err;
+    }
+    if (generation != sc->sc_generation)
+        return ENXIO;
     
     if (sc->sc_flags & IWX_FLAG_STA_ACTIVE) {
         err = iwx_rm_sta(sc, in);
@@ -9434,13 +19506,3059 @@ iwx_run(struct iwx_softc *sc)
         return err;
     }
     
+    err = iwx_config_he_sta(sc, &in->in_ni);
+    if (err)
+        return err;
     err = iwx_rs_init(sc, in, true);
     if (err) {
         XYLog("%s: could not update rate scaling (error %d)\n",
               DEVNAME(sc), err);
         return err;
     }
+    // Listener restoration follows the RUN commit in iwx_newstate_task: until
+    // then the station transition still excludes the periodic coex cycle task.
     return 0;
+}
+
+// Sends the listener's MAC context command: add, modify or remove. Its address is our AWDL address
+// once macOS's first frame shows it, before that a locally administered one, never the station's.
+int ItlIwx::
+awdlCoexMacSend(struct iwx_softc *sc, uint32_t action)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    struct iwx_mac_ctx_cmd mac;
+    memset(&mac, 0, sizeof(mac));
+    mac.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+    mac.action = htole32(action);
+    bool promiscWanted = false;
+    const bool sameChannelProbe = action != IWX_FW_CTXT_ACTION_REMOVE &&
+        awdlCoexSameChannelProbeWanted(sc, awdlUptimeUS());
+    if (sameChannelProbe)
+        awdlCoexSameChannelProbe.restorePending = true; // Even an uncertain open needs a later close.
+    if (action != IWX_FW_CTXT_ACTION_REMOVE) {
+        mac.mac_type = htole32(IWX_FW_MAC_TYPE_LISTENER);
+        mac.tsf_id = htole32(IWX_TSF_ID_B);
+        if (awdlCoexAddrKnown) {
+            IEEE80211_ADDR_COPY(mac.node_addr, awdlCoexAddr);
+        } else {
+            IEEE80211_ADDR_COPY(mac.node_addr, ic->ic_myaddr);
+            mac.node_addr[0] |= 0x02;
+            mac.node_addr[5] ^= 0x5a;
+        }
+        static const uint8_t awdlBssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+        IEEE80211_ADDR_COPY(mac.bssid_addr, (awdlCoexFilter == 1 || awdlCoexFilter == 3) ? awdlBssid : etherbroadcastaddr);
+        int cck = 0, ofdm = 0;
+        if (awdlCoexOwnChan) {
+            // Its own channel's band, not the BSS's: the mandatory OFDM rates (6, 12, 24 Mbit/s) on both
+            // bands, CCK only on 2.4 GHz.
+            cck = IEEE80211_IS_CHAN_2GHZ(awdlCoexOwnChan) ? 0x0f : 0;
+            ofdm = 0x15;
+        } else {
+            iwx_ack_rates(sc, in, &cck, &ofdm);
+        }
+        mac.cck_rates = htole32(cck);
+        mac.ofdm_rates = htole32(ofdm);
+        // Filter 3 (the default with -itlawdlcoexdata): AWDL's BSSID and group frames, plus promiscuous
+        // receive while the listener is on its own channel, different from the station's. A LISTENER
+        // context without it passes AWDL's broadcast action frames but no data (iface130: AwdlData 0 on
+        // both channels), and dedicated mode, where data arrives, is always promiscuous. On the station's
+        // own channel it would take the station's frames from it (iface108), so not there.
+        struct ieee80211_channel *stationChan = in && in->in_phyctxt ? in->in_phyctxt->channel : nullptr;
+        promiscWanted = awdlCoexFilter == 3 && !awdlCoexBaFilterOff && awdlCoexOwnChan && stationChan &&
+            (ieee80211_chan2ieee(ic, awdlCoexOwnChan) != ieee80211_chan2ieee(ic, stationChan) ||
+             sameChannelProbe);
+        mac.filter_flags = htole32(awdlCoexFilter == 0 ?
+            IWX_MAC_FILTER_IN_PROMISC | IWX_MAC_FILTER_IN_CONTROL_AND_MGMT | IWX_MAC_FILTER_ACCEPT_GRP |
+            IWX_MAC_FILTER_IN_BEACON | IWX_MAC_FILTER_IN_PROBE_REQUEST :
+            promiscWanted ? IWX_MAC_FILTER_IN_PROMISC | IWX_MAC_FILTER_IN_CONTROL_AND_MGMT |
+                IWX_MAC_FILTER_ACCEPT_GRP :
+            IWX_MAC_FILTER_ACCEPT_GRP);
+    }
+    // The state is recorded only once the firmware has taken the command. A failure leaves it unknown, and
+    // the RX isolation then treats the listener as promiscuous until a later command succeeds.
+    // An answer that comes back after the listener changed belongs to no one: isolation stays on
+    // (uncertain) until a current command settles it. A firmware restart clears everything anyway.
+    const uint32_t macTok = awdlCoexToken;
+    const int macGen = sc->sc_generation;
+    const int result = iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD, 0, sizeof(mac), &mac);
+    if (macGen != sc->sc_generation)
+        return result;
+    if (!result && macTok == awdlCoexToken) {
+        if (!sameChannelProbe)
+            awdlCoexSameChannelProbe.restorePending = false;
+        awdlCoexSameChannelProbe.noteApplied(promiscWanted && sameChannelProbe, awdlUptimeUS());
+        if (awdlSlotDiag && promiscWanted != awdlCoexPromiscLive)
+            awdlSlotDiagState.noteEvent(awdlUptimeUS(), promiscWanted ? 'P' : 'p', 0);
+        awdlCoexPromiscLive = promiscWanted;
+        awdlCoexPromiscUncertain = false;
+    } else {
+        if (awdlCoexSameChannelProbe.applied && !sameChannelProbe)
+            ++awdlCoexSameChannelProbe.restoreFailures;
+        awdlCoexPromiscUncertain = true;
+    }
+    return result;
+}
+
+// The listener's own channel. Apple's AWDL uses 149 or 44 on 5 GHz, and each phone picks one by its own rules
+// (Japan: 44; Germany and Russia: 44 although 149 is allowed). The listener follows the phone (PR #21, the min
+// rule): while a phone was heard in the last 10 minutes and its AWDL slots name 44, the listener takes 44 (at
+// 80 MHz over 36-48, else 20 MHz), and 149 only if the phone names 149 too. Otherwise (no phone heard, or it
+// names 149) 149 at 80 MHz as before. Either needs the firmware's current channel map to allow starting there
+// (no passive, no radar, ad hoc allowed; at 80 MHz on the whole block). Then 6 at 20 MHz. The station's own
+// 80 MHz block with another primary makes it 20 MHz; a 160 MHz station channel over it skips it (#26). 80 MHz is
+// not tried again in a generation where its PHY command failed.
+// Whether the firmware's channel map lets the listener use ch at all (any width).
+static bool
+awdlCoexChannelUsable(struct ieee80211com *ic, unsigned ch)
+{
+    const auto &c = ic->ic_channels[ch];
+    return c.ic_freq && isset(ic->ic_chan_active, ch) && !awdlCoexNoIr(ic, ch) &&
+        !(c.ic_flags & (IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC));
+}
+
+// The scheduler really runs in firmware generation gen: switched on, its handle added in that generation, and a
+// listener session started in it. 80 MHz over an overlap needs this, not just the flags: before the first session
+// and after the scheduler stops, the listener uses 20 MHz there (inside a 160 MHz station channel only while the
+// scheduler is switched on, so its first sessions can start).
+static bool
+awdlSchedOverlapReady(int gen)
+{
+    return awdlSchedSp && !awdlSchedSpOff && awdlSchedHandleAdded && awdlSchedHandleGen == gen &&
+        awdlSchedStartedGen == gen;
+}
+
+// The width the listener may use on the 5 GHz channel c beside the station (the rules below), or false when it
+// can't use c. allow20: 20 MHz is acceptable without an overlap (the phone is known to use c). overlapOut gets
+// how the station overlaps c. Shared by the listener's pick and -itlschedsecond's visits to a second channel.
+static bool
+awdlCoexWidthFor(struct iwx_softc *sc, unsigned c, bool allow20, uint8_t *w, uint8_t *overlapOut)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    auto usable = [ic](unsigned ch) { return awdlCoexChannelUsable(ic, ch); };
+    // How the station's channel overlaps a 5 GHz candidate (149 or 44): 1 when the station is at 20, 40 or 80 MHz in
+    // the candidate's 80 MHz block with another primary (#26: 157/80; #113: 157/40), 2 when a 160 MHz (or 80+80)
+    // station channel covers the candidate's 160 MHz group (a listener inside it got the station disconnected during
+    // transfers, AX201, PR #21). With the station on the candidate itself (at 80 MHz or less) the listener shares its
+    // channel as before.
+    const bool stationKnown = !awdlCoexOverlap80 && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss &&
+        ic->ic_bss->ni_chan;
+    const unsigned stationPrimary = stationKnown ? ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0U;
+    const uint8_t stationChw = !stationKnown ? 0 :
+        awdlSimSta160 && ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_80 && ItlAWDL::group160(stationPrimary) &&
+        ItlAWDL::group160(stationPrimary) != 3 ? IEEE80211_CHAN_WIDTH_160 : ic->ic_bss->ni_chw;
+    const bool stationIs160 = stationChw == IEEE80211_CHAN_WIDTH_160 || stationChw == IEEE80211_CHAN_WIDTH_80P80;
+    auto overlapFor = [&](unsigned ch) -> uint8_t {
+        return ItlAWDL::stationChannelOverlap(stationKnown, stationPrimary, stationIs160, ch);
+    };
+    // A 5 GHz candidate: 80 MHz over its whole block when allowed; 20 MHz when the station's block overlaps,
+    // or (allow20) when the phone is known to use this channel.
+    {
+        const uint8_t overlap = overlapFor(c);
+        if (overlapOut)
+            *overlapOut = overlap;
+        // Taking the channel at 20 MHz inside the station's 160 MHz channel needs the scheduler switched on: its
+        // sessions can only start once the listener is on macOS's channel, so this can't wait for them. 80 MHz
+        // over an overlap needs it really running (a session in this generation).
+        const bool schedIntent = awdlSchedSp && !awdlSchedSpOff;
+        const bool schedOn = awdlSchedOverlapReady(sc->sc_generation);
+        if (overlap == 2 && !(awdlSched160 && schedIntent))
+            return false;
+        const unsigned f = awdlCoex80BlockFirst(c);
+        // -itlsched80: overlap 1 (and, with -itlsched160, overlap 2) may still use the whole block at 80 MHz.
+        const bool wideAllowed = !overlap || (awdlSched80 && schedOn);
+        if (overlap == 2 && !wideAllowed) {   // -itlsched160: inside the station's 160 MHz channel, at 20 MHz
+            if (!usable(c))
+                return false;
+            *w = IWX_PHY_VHT_CHANNEL_MODE20;
+            return true;
+        }
+        if (wideAllowed && f && awdlCoexWide80FailedGen != sc->sc_generation &&
+            (ic->ic_channels[c].ic_flags & IEEE80211_CHAN_VHT80)) {
+            bool all = true;
+            for (unsigned ch = f; ch <= f + 12; ch += 4)
+                all = all && usable(ch);
+            if (all) {
+                *w = IWX_PHY_VHT_CHANNEL_MODE80;
+                return true;
+            }
+        }
+        if ((overlap == 1 || allow20) && usable(c)) {
+            *w = IWX_PHY_VHT_CHANNEL_MODE20;
+            return true;
+        }
+        return false;
+    }
+}
+
+static int
+awdlCoexPickOwn(struct iwx_softc *sc, uint8_t *width)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    auto usable = [ic](unsigned ch) { return awdlCoexChannelUsable(ic, ch); };
+    uint32_t hints = isset(ic->ic_beacon_hint, 6) ? 16U : 0U;
+    for (unsigned ch = 149, bit = 1; ch <= 161; ch += 4, bit <<= 1)
+        if (isset(ic->ic_beacon_hint, ch))
+            hints |= bit;
+    for (unsigned ch = 36, bit = 256; ch <= 48; ch += 4, bit <<= 1)
+        if (isset(ic->ic_beacon_hint, ch))
+            hints |= bit;
+    if (hints != awdlCoexBeaconHints) {
+        awdlCoexBeaconHints = hints;
+        awdlCoexPublish();
+    }
+    if (awdlCoexSameBand && ic->ic_bss && ic->ic_bss->ni_chan && IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan) &&
+        usable(6)) {
+        *width = IWX_PHY_VHT_CHANNEL_MODE20;
+        return 6;
+    }
+    uint8_t overlap = 0;
+    auto tryChannel = [&](unsigned c, bool allow20, uint8_t *w) -> bool {
+        return awdlCoexWidthFor(sc, c, allow20, w, &overlap);
+    };
+    // The min rule (PR #21): what the phone's AWDL slots name, while it was heard in the last 10 minutes.
+    const bool peerFresh = awdlCoexPeer5G && awdlUptimeUS() - awdlCoexPeer5GUS < kAwdlCoexPeer5GLifeUS;
+    const unsigned peerCh = peerFresh ? awdlCoexPeerChannel(awdlCoexPeerSeq) : 0U;
+    // On merge: only while the peer itself is seen on 44, in any slot (its Wi-Fi slots count here), so the
+    // flag never keeps the listener on 44 for a peer that never comes there.
+    const bool stationOn44 = awdlCoexStation44 && peerFresh && awdlCoexPeerVisits(awdlCoexPeerSeq, 44) &&
+        ic->ic_state == IEEE80211_S_RUN && ic->ic_bss && ic->ic_bss->ni_chan &&
+        ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) == 44;
+    const bool names44 = peerCh == 44 || stationOn44;
+    const bool names149 = peerFresh && awdlCoexPeerNames(awdlCoexPeerSeq, 149);
+    int pick = 0;
+    uint8_t w = IWX_PHY_VHT_CHANNEL_MODE20;
+    // Search on 6 (#35): with no device's schedule heard, a listener on 149 never hears a phone that uses only
+    // 44 (Russia, Germany), so it never follows it there. Every device spends a slot on 6, so for a while in each
+    // cycle the listener waits there; once a schedule is heard, the rules below take over at once (moves from 6
+    // aren't held). Not while a schedule is fresh, and not in the first kAwdlCoexSearch6StartUS.
+    const uint64_t searchNowUS = awdlUptimeUS();
+    if (awdlCoexSearch6Gen != awdlCoexGeneration) {   // a new listener: its search clock starts now
+        awdlCoexSearch6Gen = awdlCoexGeneration;
+        awdlCoexAddedAtUS = searchNowUS;
+    }
+    const bool search6 = !awdlCoexNoSearch6 && !peerFresh && awdlCoexAddedAtUS &&
+        searchNowUS - awdlCoexAddedAtUS >= kAwdlCoexSearch6StartUS && usable(6) &&
+        (searchNowUS - awdlCoexAddedAtUS - kAwdlCoexSearch6StartUS) % kAwdlCoexSearch6CycleUS < kAwdlCoexSearch6DwellUS;
+    if (search6 != awdlCoexSearch6Active) {
+        awdlCoexSearch6Active = search6;
+        if (search6)
+            ++awdlCoexSearch6Dwells;
+        awdlCoexPublish();
+    }
+    // macOS's choice first (see awdlSchedMacChan). The secondary master channel when it is a 5 GHz channel, else
+    // the 5 GHz channel macOS's plan names most in its AWDL slots (slots 6, 7, 14 and 15 are its Wi-Fi slots).
+    unsigned macCh = 0;
+    bool macFromPlan = false;
+    if (awdlSchedMacChan) {
+        const uint32_t sec = itlAWDLReqSecondaryMaster;
+        if (sec >= 36 && sec <= 177)
+            macCh = sec;
+        else {
+            uint8_t plan[16];
+            const uint32_t before = itlAWDLPlanVersion;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (before && !(before & 1) && before == itlAWDLPlanVersion) {
+                unsigned best = 0, bestCount = 0;
+                for (unsigned n = 0; n < 16; ++n) {
+                    const unsigned c = plan[n];
+                    if ((n & 7) >= 6 || c < 36 || c > 177)
+                        continue;
+                    unsigned count = 0;
+                    for (unsigned m = 0; m < 16; ++m)
+                        count += (m & 7) < 6 && plan[m] == c;
+                    if (count > bestCount) {
+                        best = c;
+                        bestCount = count;
+                    }
+                }
+                macCh = best;
+                macFromPlan = best != 0;
+            }
+        }
+    }
+    if (awdlSimMacChan)
+        macCh = awdlSimMacChan, macFromPlan = false;
+    bool macFollowed = false;
+    if (macCh && !awdlSimUnusable && tryChannel(macCh, true, &w)) {
+        pick = int(macCh);
+        macFollowed = true;
+    } else if (search6) {
+        w = IWX_PHY_VHT_CHANNEL_MODE20;
+        pick = 6;
+    } else if (names44 && tryChannel(44, true, &w))
+        pick = 44;
+    // 149 as before, unless the phone uses only 44: then it never comes to 149 (#35), and 6 is better.
+    else if ((names149 || !names44) && tryChannel(149, names149, &w))
+        pick = 149;
+    else if (usable(6)) {
+        w = IWX_PHY_VHT_CHANNEL_MODE20;
+        pick = 6;
+    }
+    if (overlap != awdlCoexOverlapState) {
+        awdlCoexOverlapState = overlap;
+        awdlCoexPublish();
+    }
+    if (awdlSchedMacChan) {
+        if (macFollowed)
+            ++awdlSchedMacChanFollowed;
+        else if (macCh)
+            ++awdlSchedMacChanUnusable;
+        else
+            ++awdlSchedMacChanNone;
+        if (macFollowed && macFromPlan)
+            ++awdlSchedMacChanFromPlan;
+        // #122: substitute the listener's channel for macOS's unusable one (see awdlSchedSub).
+        const unsigned subPick = pick > 0 ? unsigned(pick) : 0U;
+        if (ItlAWDL::substitutionUpdate(awdlSchedSubst, awdlSchedSub, macCh, macFollowed, subPick,
+                                        subPick && peerFresh && awdlCoexPeerNames(awdlCoexPeerSeq, subPick),
+                                        awdlUptimeUS(), kAwdlSchedSubHoldUS))
+            awdlSchedSpPublish();
+        if (macCh != awdlSchedMacChanWant || unsigned(pick) != awdlSchedMacChanPicked) {
+            awdlSchedMacChanWant = macCh;
+            awdlSchedMacChanPicked = unsigned(pick);
+            awdlSchedSpPublish();
+        }
+    }
+    if (pick)
+        *width = w;
+    return pick;
+}
+
+// Station mode: the firmware's country notice answered with its own country and source, and its channel map
+// applied, as dedicated mode and Linux do. Nothing is invented: the firmware's reply is the map.
+void ItlIwx::
+awdlCoexCountryAnswer(struct iwx_softc *sc)
+{
+    awdlCoexCountryPending = false;
+    const uint16_t mcc = awdlCoexCountryNotice;
+    const uint8_t source = awdlCoexCountrySource;
+    const int gen = sc->sc_generation;
+    ItlAWDL::MccSample reply{};
+    const int err = iwx_mcc_request(sc, mcc, source, &reply, true);
+    if (gen != sc->sc_generation)
+        return;
+    awdlCoexCountryLastStatus = err ? 0x80000000U | uint32_t(err) : reply.status;
+    if (err) {
+        // Not answered: the pair isn't recorded, and the latest notice is tried again in 5 s, unless a newer
+        // one replaced it meanwhile (the handler keeps only the latest).
+        ++awdlCoexCountryFailures;
+        awdlCoexCountryRetryUS = awdlUptimeUS() + 5000000ULL;
+        if (awdlCoexCountryNotice == mcc && awdlCoexCountrySource == source)
+            awdlCoexCountryPending = true;
+        awdlCoexPublish();
+        return;
+    }
+    // Beacon hints belong to the old country's rules. A detour through the firmware's world code isn't a
+    // change of country: the hints stay until a different usable country is answered. Then only the hints
+    // for channels the new country's map (applied above) still has, and not as radar channels, are kept
+    // (#21: JP and CN both have 36-48, so a hint on 44 survives a JP-CN switch); the rest are dropped. A
+    // kept hint only lifts the passive flag, as it does today; the firmware's flags still apply on every use.
+    const bool usableCountry = ItlAWDL::countryNoticeUsable(mcc, source);
+    if (!usableCountry)
+        ++awdlCoexCountryUnusableAnswers;
+    else if (mcc != awdlCoexHintCountry) {
+        if (awdlCoexHintCountry)
+            ++awdlCoexHintClears;
+        struct ieee80211com *hic = &sc->sc_ic;
+        uint32_t kept = 0;
+        // The hint bitmap holds IEEE80211_CHAN_MAX bits (ieee80211_var.h).
+        for (unsigned ch = 0; ch < IEEE80211_CHAN_MAX; ++ch) {
+            if (!isset(hic->ic_beacon_hint, ch))
+                continue;
+            const struct ieee80211_channel &c = hic->ic_channels[ch];
+            if (c.ic_freq && !(c.ic_flags & IEEE80211_CHAN_DFS))
+                ++kept;
+            else
+                clrbit(hic->ic_beacon_hint, ch);
+        }
+        awdlCoexHintsKept = kept;
+        awdlCoexHintCountry = mcc;
+    }
+    awdlCoexCountryAnswered = mcc;
+    awdlCoexCountrySourceAnswered = source;
+    awdlCoexCountryAnswerSeconds = mccUptimeSeconds();
+    awdlCoexCountryRetryUS = 0;
+    ++awdlCoexCountryAnswers;
+    awdlCoexCountryLearned = ItlAWDL::countryNoticeUsable(mcc, source);
+    // A newer notice that arrived while this one waited on the firmware is still pending, and goes next.
+    if (awdlCoexCountryNotice == mcc && awdlCoexCountrySource == source)
+        awdlCoexCountryPending = false;
+    awdlCoexPublish();
+}
+
+// Moves the listener's own context when the firmware's channel map changes: up to 149 at 80 MHz when it is
+// allowed (at most every 10 s), back down to 6 at once when it is withdrawn. The binding stays; only the PHY
+// context moves, then the listener's MAC context takes the new band's rates.
+// publish the crash record, restart causes and the P2P Device listener's state, at most once a
+// second and only when something changed. Called from the coex task, never from the interrupt path.
+static void itlFwDiagPublish()
+{
+    const uint64_t now = awdlUptimeUS();
+    if (now < itlFwNextPublishUS)
+        return;
+    itlFwNextPublishUS = now + 1000000ULL;
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    if (!itlFwCrashRec)
+        return;
+    const uint32_t stamp = itlFwCrashCount * 131 + itlFwDisables * 31 + itlFwCmdTimeouts * 7 + itlFwLastRestartSite +
+        uint32_t(itlFwLastRestartUS);
+    if (stamp == itlFwPublishedStamp && itlFwPublishedStamp)
+        return;
+    itlFwPublishedStamp = stamp ? stamp : 1;
+    char text[256] = {};
+    size_t used = 0;
+    awdlAppendFmt(text, sizeof(text), used, "last site %u at %llu ms; disables %u last %llu ms; timeouts %u "
+                  "last cmd 0x%x at %llu ms; sites", itlFwLastRestartSite,
+                  (unsigned long long)(itlFwLastRestartUS / 1000), itlFwDisables,
+                  (unsigned long long)(itlFwLastDisableUS / 1000), itlFwCmdTimeouts,
+                  itlFwLastTimeoutCmd, (unsigned long long)(itlFwLastTimeoutUS / 1000));
+    for (unsigned i = 1; i < 13 && used + 1 < sizeof(text); ++i)
+        awdlAppendFmt(text, sizeof(text), used, " %u", itlFwRestartSites[i]);
+    root->setProperty("ITLFwRestarts", text);
+    char rec[1400] = {};
+    used = 0;
+    const uint32_t n = itlFwCrashCount < 4 ? itlFwCrashCount : 4;
+    awdlAppendFmt(rec, sizeof(rec), used, "count %u", itlFwCrashCount);
+    for (uint32_t i = 0; i < n && used + 1 < sizeof(rec); ++i) {
+        const ItlFwCrashRecord &r = itlFwCrashRecords[(itlFwCrashCount - 1 - i) % 4];
+        awdlAppendFmt(rec, sizeof(rec), used,
+            "; at %llu ms gen %d valid %u id 0x%08x trm 0x%08x/0x%08x blink2 0x%08x ilink 0x%08x/0x%08x "
+            "data 0x%08x/0x%08x/0x%08x lastcmd 0x%08x hcmd 0x%08x gp2 0x%08x; umac valid %u id 0x%08x blink "
+            "0x%08x/0x%08x ilink 0x%08x/0x%08x data 0x%08x/0x%08x/0x%08x cmd 0x%08x", (unsigned long long)(r.upUS / 1000),
+            r.gen, r.valid, r.id, r.trm0, r.trm1, r.blink2, r.ilink1, r.ilink2, r.d1, r.d2, r.d3, r.lastCmd, r.hcmd,
+            r.gp2, r.uvalid, r.uid, r.ublink1, r.ublink2, r.uilink1, r.uilink2, r.ud1, r.ud2, r.ud3, r.ucmd);
+    }
+    root->setProperty("ITLFwCrashRecords", rec);
+    if (itlFwCrashCount) {   // the newest crash's command history, oldest first: id/len@ms-before
+        const ItlFwCrashRecord &r = itlFwCrashRecords[(itlFwCrashCount - 1) % 4];
+        char hist[640] = {};
+        size_t hu = 0;
+        awdlAppendFmt(hist, sizeof(hist), hu, "crash at %llu ms:", (unsigned long long)(r.upUS / 1000));
+        for (uint32_t k = 0; k < r.histCount && hu + 1 < sizeof(hist); ++k)
+            awdlAppendFmt(hist, sizeof(hist), hu, " 0x%x/%u@-%u", r.histCode[k], r.histLen[k],
+                          r.histMsBefore[k]);
+        root->setProperty("ITLFwCrashCmds", hist);
+        // The newest crash's full tables, raw (a word that read 0 is printed as 0).
+        static char raw[1024];   // static: this runs only from the coex task, and the stack already holds rec and hist
+        raw[0] = '\0';
+        size_t ru = 0;
+        awdlAppendFmt(raw, sizeof(raw), ru, "crash at %llu ms: lmac %u words", (unsigned long long)(itlFwRawUS / 1000),
+                      itlFwRawLmacCount);
+        for (unsigned k = 0; k < itlFwRawLmacCount && ru + 1 < sizeof(raw); ++k)
+            awdlAppendFmt(raw, sizeof(raw), ru, " %x", itlFwRawLmac[k]);
+        awdlAppendFmt(raw, sizeof(raw), ru, "; umac %u words", itlFwRawUmacCount);
+        for (unsigned k = 0; k < itlFwRawUmacCount && ru + 1 < sizeof(raw); ++k)
+            awdlAppendFmt(raw, sizeof(raw), ru, " %x", itlFwRawUmac[k]);
+        root->setProperty("ITLFwCrashRaw", raw);
+    }
+}
+
+// -itlschedsp: its registry text, shared by the tick, the sender and the follower.
+// After a pause (a crash loop, AWDLSchedRestart.hpp): once its time is up, the scheduler starts over in the current
+// generation as after a restart, with the start delay and the settle rule. Faults during the pause weren't the
+// scheduler's (it was off), so they don't count.
+static void awdlSchedResumeCheck(int gen)
+{
+    if (!awdlSchedResumeAtUS || awdlUptimeUS() < awdlSchedResumeAtUS)
+        return;
+    awdlSchedResumeAtUS = 0;
+    awdlSchedSpActive = false;
+    awdlSchedSpAwaitStart = false;
+    awdlSchedFollowArmed = false;
+    awdlSchedSpRunStartUS = 0;
+    awdlSchedSpPlannedEndUS = 0;
+    awdlSchedSpNextUS = 0;
+    awdlSchedSettledAtUS = 0;
+    awdlSchedSecondTuned = nullptr;
+    awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+    awdlSchedSpGen = gen;
+    awdlSchedSpGenFaults = itlFwFaultRestarts;
+    ++awdlSchedPauseResumes;
+    awdlSchedSpOff = false;
+    awdlSchedSpState = "running (resumed after a pause)";
+    awdlSchedSpPublish();
+}
+
+// ITLAWDLSchedStatus, always published: whether the scheduler runs, and if not, why and since when. A stop or pause
+// also writes one line to the system log, so a fallback to the firmware's own timing is never silent.
+static void awdlSchedStatusPublish()
+{
+    char st[256];
+    static const char *const kSource[] = {"default", "itlawdlsched set", "-itlawdlnosched", "-itlawdlnodefaults"};
+    const char *source = kSource[itlAwdlSchedSource < 4 ? itlAwdlSchedSource : 0];
+    if (!awdlSchedSp)
+        snprintf(st, sizeof(st), "off (%s): AirDrop uses the firmware's own timing, as in 0.6.0-beta.4", source);
+    else if (!awdlSchedSpOff)
+        snprintf(st, sizeof(st), "on (%s); fallbacks %u, resumed after a pause %u, firmware faults %u", source,
+                 awdlSchedFallbacks, awdlSchedPauseResumes, awdlSchedFaultPolicy.faults);
+    else {
+        // Uptimes rather than durations: the key is only rewritten when the state changes.
+        char next[48];
+        if (awdlSchedResumeAtUS)
+            snprintf(next, sizeof(next), "next try at %llu s uptime",
+                     (unsigned long long)(awdlSchedResumeAtUS / 1000000));
+        else
+            snprintf(next, sizeof(next), "off until the next boot");
+        snprintf(st, sizeof(st), "FALLBACK since %llu s uptime: %s; %s; fallbacks %u, firmware faults %u",
+                 (unsigned long long)(awdlSchedFallbackSinceUS / 1000000), awdlSchedSpState, next,
+                 awdlSchedFallbacks, awdlSchedFaultPolicy.faults);
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedStatus", st);
+}
+
+static void awdlSchedSpPublish()
+{
+    if (awdlSchedSp && awdlSchedSpOff && !awdlSchedFallbackSinceUS) {
+        awdlSchedFallbackSinceUS = awdlUptimeUS() ? awdlUptimeUS() : 1;
+        ++awdlSchedFallbacks;
+        IOLog("ForbiddenItlwm: AirDrop scheduler %s. AirDrop keeps working on the firmware's own timing, as in "
+              "0.6.0-beta.4 (ITLAWDLSchedStatus).\n", awdlSchedSpState);
+    } else if (awdlSchedSp && !awdlSchedSpOff && awdlSchedFallbackSinceUS) {
+        awdlSchedFallbackSinceUS = 0;
+        IOLog("ForbiddenItlwm: AirDrop scheduler %s.\n", awdlSchedSpState);
+    }
+    awdlSchedStatusPublish();
+    const uint64_t total = awdlSchedSpFirstUS ? awdlUptimeUS() - awdlSchedSpFirstUS : 0;
+    const uint64_t out = total > awdlSchedSpInUS ? total - awdlSchedSpInUS : 0;
+    char text[380];
+    char pausedText[96] = "";
+    if (awdlSchedPaused)
+        snprintf(pausedText, sizeof(pausedText), " (paused: macOS wants %u, listener on %u; pauses %u)",
+                 awdlSchedMacChanWant, awdlCoexChannel, awdlSchedPauses);
+    else if (awdlSchedSubst.from && awdlSchedSubst.to == awdlCoexChannel)
+        snprintf(pausedText, sizeof(pausedText), " (macOS's %u runs on %u; pauses %u)", awdlSchedSubst.from,
+                 awdlSchedSubst.to, awdlSchedPauses);
+    else if (awdlSchedPauses)
+        snprintf(pausedText, sizeof(pausedText), " (pauses %u)", awdlSchedPauses);
+    snprintf(text, sizeof(text), "%s%s%s%s%s%s; mac %u conf %u sent %u err %d starts %u ends %u fails %u; in %llu ms lis %u sta %u; "
+             "out %llu ms lis %u sta %u; station transitions: cancels %u (err %d), skipped ticks %u", awdlSchedSpState,
+             awdlSchedSharedChannel ? " (shared channel: channel 6 only)" : "", pausedText,
+             awdlSched160 ? (awdlSched80 ? " [160 and same-block 80 allowed]" : " [160 allowed]") :
+             awdlSched80 ? " [same-block 80 allowed]" : "",
+             (awdlSched80 || awdlSched160) && !awdlSchedOverlapReady(awdlCoexGeneration) ?
+                 " (overlap waits for a session in this generation)" : "",
+             awdlSimSta160 || awdlSimMacChan || awdlSimUnusable ? " [SIMULATION]" : "", awdlSchedSpMacId, awdlSchedSpConf, awdlSchedSpSent, awdlSchedSpLastErr,
+             awdlSchedSpStarts, awdlSchedSpEnds, awdlSchedSpFails, (unsigned long long)(awdlSchedSpInUS / 1000),
+             awdlSchedSpLisIn, awdlSchedSpStaIn, (unsigned long long)(out / 1000), awdlSchedSpLisOut,
+             awdlSchedSpStaOut, awdlSchedLeaveCancels, awdlSchedLeaveCancelErr, awdlSchedTransitionSkips);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSp", text);
+    {
+        // start delay (send to start notification) and real length, host time, in µs; AWDL frames
+        // (action + data) received while a session ran and while none did.
+        const uint32_t awdlTotal = awdlSchedSpFirstUS ? awdlCoexAwdlAction + awdlCoexAwdlData - awdlSchedSpAwdlBase : 0;
+        char n3[300];
+        snprintf(n3, sizeof(n3), "dur %u TU; delay n %u min %llu mean %llu max %llu us; len min %llu max %llu us; "
+                 "awdl in %u out %u", awdlSchedSpDurationTU, awdlSchedSpDelays,
+                 (unsigned long long)(awdlSchedSpDelays ? awdlSchedSpDelayMinUS : 0),
+                 (unsigned long long)(awdlSchedSpDelays ? awdlSchedSpDelaySumUS / awdlSchedSpDelays : 0),
+                 (unsigned long long)awdlSchedSpDelayMaxUS,
+                 (unsigned long long)(awdlSchedSpEnds ? awdlSchedSpLenMinUS : 0), (unsigned long long)awdlSchedSpLenMaxUS,
+                 awdlSchedSpAwdlIn, awdlTotal > awdlSchedSpAwdlIn ? awdlTotal - awdlSchedSpAwdlIn : 0);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSpTiming", n3);
+        char sv[220];
+        snprintf(sv, sizeof(sv), "lead %llu us; early %u (mean %llu us); late <1 ms %u, <2 %u, <4 %u, <8 %u, >=8 %u, max %llu us; "
+                 "asked mid-run %u", (unsigned long long)awdlSchedLeadUS, awdlSchedStartEarly,
+                 (unsigned long long)(awdlSchedStartEarly ? awdlSchedStartEarlySumUS / awdlSchedStartEarly : 0),
+                 awdlSchedStartLate1, awdlSchedStartLate2, awdlSchedStartLate4, awdlSchedStartLate8, awdlSchedStartLateMore,
+                 (unsigned long long)awdlSchedStartLateMaxUS, awdlSchedStartMidRun);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedStartVsRun", sv);
+        if (awdlSchedSkew) {
+            char sk[300];
+            snprintf(sk, sizeof(sk), "sync build->tx n %u mean %llu max %llu us (<1 %u <2 %u <4 %u <8 %u >=8 ms %u); "
+                     "peer skew n %u mean %lld min %lld max %lld last %lld us, |skew| <0.5 %u <1 %u <2 %u <4 %u <8 %u <16 %u "
+                     ">=16 ms %u, late %u early %u, no match %u",
+                     awdlSyncTxLatN, (unsigned long long)(awdlSyncTxLatN ? awdlSyncTxLatSumUS / awdlSyncTxLatN : 0),
+                     (unsigned long long)awdlSyncTxLatMaxUS, awdlSyncTxLat1, awdlSyncTxLat2, awdlSyncTxLat4,
+                     awdlSyncTxLat8, awdlSyncTxLatMore, awdlSkewN,
+                     (long long)(awdlSkewN ? awdlSkewSumUS / int64_t(awdlSkewN) : 0),
+                     (long long)(awdlSkewN ? awdlSkewMinUS : 0), (long long)(awdlSkewN ? awdlSkewMaxUS : 0),
+                     (long long)awdlSkewLastUS, awdlSkewBucket[0], awdlSkewBucket[1], awdlSkewBucket[2],
+                     awdlSkewBucket[3], awdlSkewBucket[4], awdlSkewBucket[5], awdlSkewBucket[6], awdlSkewLate,
+                     awdlSkewEarly, awdlSkewNoMatch);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSkew", sk);
+            char fe[460];
+            snprintf(fe, sizeof(fe), "on-air clock %s (used %u, rejected %u); following %s; master frames n %u (no match %u): our error mean %lld min %lld max %lld last %lld us, "
+                     "|err| <0.25 %u <0.5 %u <1 %u <2 %u <4 %u <8 %u >=8 ms %u, master later %u earlier %u; rx delay mean %llu max %llu us, "
+                     "<0.25 %u <0.5 %u <1 %u <2 %u <4 %u <8 %u >=8 ms %u",
+                     awdlSchedOnAir ? "on" : "off", awdlOnAirUsed, awdlOnAirRejected,
+                     awdlSchedElectionNow.following ? "yes" : "no", awdlFollowN, awdlFollowNoMatch,
+                     (long long)(awdlFollowN ? awdlFollowSumUS / int64_t(awdlFollowN) : 0), (long long)awdlFollowMinUS,
+                     (long long)awdlFollowMaxUS, (long long)awdlFollowLastUS, awdlFollowBucket[0], awdlFollowBucket[1],
+                     awdlFollowBucket[2], awdlFollowBucket[3], awdlFollowBucket[4], awdlFollowBucket[5], awdlFollowBucket[6],
+                     awdlFollowLate, awdlFollowEarly,
+                     (unsigned long long)((awdlFollowN + awdlFollowNoMatch) ? awdlFollowLatSumUS / (awdlFollowN + awdlFollowNoMatch) : 0),
+                     (unsigned long long)awdlFollowLatMaxUS, awdlFollowLatBucket[0], awdlFollowLatBucket[1], awdlFollowLatBucket[2],
+                     awdlFollowLatBucket[3], awdlFollowLatBucket[4], awdlFollowLatBucket[5], awdlFollowLatBucket[6]);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedFollowErr", fe);
+        }
+        {
+            char sd[600];
+            auto ms = [](uint64_t us) { return (unsigned long long)(us / 1000ULL); };
+            snprintf(sd, sizeof(sd), "delay %llu s; first tick %llu ms uptime; follower started %llu ms after it; safe %s: "
+                     "settled at %llu ms, settle waits %u, restarts %u, resumes %u, Wi-Fi re-inits %u; blocked ms before start: station %llu, "
+                     "no sync %llu, sync settling %llu, no plan %llu, move %llu, recent move %llu, start delay %llu, "
+                     "handle %llu (last %u); first session at %llu ms, first good start at %llu ms uptime; failed starts %u",
+                     (unsigned long long)(awdlSchedStartDelayUS / 1000000ULL),
+                     ms(awdlSchedSpFirstTickUS),
+                     (unsigned long long)(awdlSchedFollowStartedUS && awdlSchedSpFirstTickUS &&
+                                          awdlSchedFollowStartedUS >= awdlSchedSpFirstTickUS ?
+                                          (awdlSchedFollowStartedUS - awdlSchedSpFirstTickUS) / 1000ULL : 0),
+                     awdlSchedSafe ? "on" : "off", ms(awdlSchedSettledAtUS),
+                     awdlSchedSettleWaits, awdlSchedRestarts, awdlSchedResumes, awdlSchedReinits,
+                     ms(awdlStartBlockUS[1]),
+                     ms(awdlStartBlockUS[2]), ms(awdlStartBlockUS[3]), ms(awdlStartBlockUS[4]), ms(awdlStartBlockUS[5]),
+                     ms(awdlStartBlockUS[6]), ms(awdlStartBlockUS[7]), ms(awdlStartBlockUS[8]), unsigned(awdlStartLastBlock),
+                     ms(awdlStartFirstSessionUS), ms(awdlStartFirstOkUS), awdlSchedSpFailedStarts);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedStart", sd);
+        }
+        if (awdlSchedSkew || awdlSyncFirst) {
+            char sf[300];
+            snprintf(sf, sizeof(sf), "%s; ring empty n %u mean %llu max %llu us; ring busy n %u mean %llu max %llu us "
+                     "(ahead mean %u max %u); agg queue busy n %u mean %llu us; holds %u ticks %u timeouts %u max %llu us, "
+                     "pump skips %u", awdlSyncFirst ? "sync first" : "measure only",
+                     awdlSyncLatEmptyN, (unsigned long long)(awdlSyncLatEmptyN ? awdlSyncLatEmptySumUS / awdlSyncLatEmptyN : 0),
+                     (unsigned long long)awdlSyncLatEmptyMaxUS, awdlSyncLatBusyN,
+                     (unsigned long long)(awdlSyncLatBusyN ? awdlSyncLatBusySumUS / awdlSyncLatBusyN : 0),
+                     (unsigned long long)awdlSyncLatBusyMaxUS,
+                     awdlSyncLatBusyN ? awdlSyncRingAheadSum / awdlSyncLatBusyN : 0, awdlSyncRingAheadMax,
+                     awdlSyncLatAggBusyN,
+                     (unsigned long long)(awdlSyncLatAggBusyN ? awdlSyncLatAggBusySumUS / awdlSyncLatAggBusyN : 0),
+                     awdlSyncFirstHolds, awdlSyncFirstHeldTicks, awdlSyncFirstTimeouts,
+                     (unsigned long long)awdlSyncFirstHoldMaxUS, awdlSyncFirstPumpSkips);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSyncFirst", sf);
+        }
+        if (awdlSchedSyncTx) {
+            char st[120];
+            snprintf(st, sizeof(st), "%s; sync frames in a listener session %u, held (no session) %u",
+                     awdlSchedSyncTxGated() ? "on" : "waiting", awdlSchedSyncTxInSession, awdlSchedSyncTxHeld);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSyncTx", st);
+        }
+        if (awdlSchedHandover) {
+            char ho[160];
+            snprintf(ho, sizeof(ho), "on; trimmed %u (mean %llu us), not trimmable %u; end wakes %u", awdlSchedHandoverTrims,
+                     (unsigned long long)(awdlSchedHandoverTrims ? awdlSchedHandoverTrimSumUS / awdlSchedHandoverTrims : 0),
+                     awdlSchedHandoverSkipped, awdlSchedHandoverWakes);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedHandover", ho);
+        }
+    }
+    {
+        // aligned sessions (before a run of the peer's entries on our channel) and duty sessions (no
+        // schedule); timer arms, fires, and fires that found the run gone; how late timed sends went out.
+        char n4[460];
+        snprintf(n4, sizeof(n4), "aligned %u entries %u duty %u; arms %u fired %u stale %u (plan %u clock %u busy %u "
+                 "state %u over %u); late n %u mean %llu max %llu us; advertised %u refused %u, unavailable entries %u; "
+                 "entry 0 as macOS's %u",
+                 awdlSchedFollowAligned, awdlSchedFollowEntries, awdlSchedFollowDuty, awdlSchedFollowArms,
+                 awdlSchedFollowFired, awdlSchedFollowStale, awdlSchedFollowStalePlan, awdlSchedFollowStaleClock,
+                 awdlSchedFollowStaleBusy, awdlSchedFollowStaleState, awdlSchedFollowStaleLate, awdlSchedFollowLateN,
+                 (unsigned long long)(awdlSchedFollowLateN ? awdlSchedFollowLateSumUS / awdlSchedFollowLateN : 0),
+                 (unsigned long long)awdlSchedFollowLateMaxUS, awdlSchedAdvertiseServed, awdlSchedAdvertiseRefused,
+                 awdlSchedAdvertiseUnavailable, awdlSchedEntryZeroAdvertised);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedFollow", n4);
+        if (awdlSchedHonorOff) {
+            // whether macOS has AWDL on, and the follower ticks and timed sends skipped while it was off.
+            char off[96];
+            snprintf(off, sizeof(off), "macOS awdl %s; skipped ticks %u stale sends %u", itlAWDLSyncOn ? "on" : "off",
+                     awdlSchedOffSkips, awdlSchedOffStale);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedAwdlOff", off);
+        }
+        if (awdlSchedAwStart) {
+            // AW-start payloads built for macOS, calls with nothing to post, and early timer fires.
+            char aw[96];
+            snprintf(aw, sizeof(aw), "built %u refused %u repeat %u", awdlSchedAwStartServed, awdlSchedAwStartRefused,
+                     awdlSchedAwStartRepeat);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedAwStart", aw);
+        }
+        if (awdlSchedAwEnd) {
+            // AW-end payloads built, ones built more than 20 ms after the AW ended, and AWs that closed after the
+            // follower changed clocks.
+            char aw[96];
+            snprintf(aw, sizeof(aw), "built %u late %u clock moved %u; open %u", awdlSchedAwEndServed, awdlSchedAwEndLate,
+                     awdlSchedAwEndClockMoved, awdlSchedAwOpen ? 1u : 0u);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedAwEnd", aw);
+        }
+        if (awdlSchedExtend) {
+            // follower decisions made while AWDL data was active (plan extended) or idle, and 0 entries taken.
+            char ex[96];
+            snprintf(ex, sizeof(ex), "active ticks %u idle ticks %u; extended entries %u; advertised %u",
+                     awdlSchedExtActiveTicks, awdlSchedExtIdleTicks, awdlSchedExtSlots, awdlSchedExtAdvertised);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedExtend", ex);
+        }
+        // the diagnostic mode, and macOS's plan as the follower last read it.
+        char plan[200];
+        char handle[96];
+        snprintf(handle, sizeof(handle), "handle %s adds %u removes %u err 0x%x",
+                 !awdlSchedHandle ? "off" : awdlSchedHandleOff ? "stopped" : awdlSchedHandleAdded ? "bound" : "waiting",
+                 awdlSchedHandleAdds, awdlSchedHandleRemoves, awdlSchedHandleErr);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedHandle", handle);
+        {   // the listener's own frames by reported channel, the four busiest
+            unsigned top[4] = {}, cnt[4] = {};
+            for (unsigned ch = 1; ch < 200; ++ch) {
+                const uint32_t v = awdlListenerRxChan[ch];
+                for (unsigned k = 0; k < 4; ++k)
+                    if (v > cnt[k]) {
+                        for (unsigned j = 3; j > k; --j) { cnt[j] = cnt[j - 1]; top[j] = top[j - 1]; }
+                        cnt[k] = v; top[k] = ch;
+                        break;
+                    }
+            }
+            char lr[160];
+            snprintf(lr, sizeof(lr), "listener on %u/%d MHz; frames by reported channel %u: %u, %u: %u, %u: %u, %u: %u",
+                     awdlCoexChannel, awdlCoexOwnWidth, top[0], cnt[0], top[1], cnt[1], top[2], cnt[2], top[3], cnt[3]);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLListenerRxChan", lr);
+        }
+        if (awdlSchedCh6) {
+            char ch6[160];
+            snprintf(ch6, sizeof(ch6), "ch6 %s adds %u err 0x%x; sessions %u; awdl frames on 6 %u; other frames on 6 dropped %u"
+                     "; %s, quiet slots %u",
+                     awdlSchedCh6Off ? "stopped" : awdlSchedCh6Added ? "bound" : "waiting", awdlSchedCh6Adds,
+                     awdlSchedCh6Err, awdlSchedCh6Sessions, awdlSchedCh6Frames, awdlSchedCh6Dropped,
+                     awdlSchedCh6Quiet ? "not advertised" : "advertised", awdlSchedCh6QuietSlots);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedCh6", ch6);
+            if (awdlSchedCh6Peer) {
+                char cp[400] = {};
+                size_t u = 0;
+                awdlAppendFmt(cp, sizeof(cp), u, "decisions %u slots added %u runs taken %u; group rx by slot on 6:",
+                              awdlSchedCh6PeerDecisions, awdlSchedCh6PeerSlotsAdded, awdlSchedCh6PeerRuns);
+                for (unsigned n = 0; n < 16 && u + 1 < sizeof(cp); ++n)
+                    awdlAppendFmt(cp, sizeof(cp), u, " %u", awdlGroupRxSlotCh6[n]);
+                awdlAppendFmt(cp, sizeof(cp), u, "; on our channel:");
+                for (unsigned n = 0; n < 16 && u + 1 < sizeof(cp); ++n)
+                    awdlAppendFmt(cp, sizeof(cp), u, " %u", awdlGroupRxSlotListener[n]);
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedCh6Peer", cp);
+            }
+            if (awdlSchedCh6Tx) {
+                char ct[320];
+                snprintf(ct, sizeof(ct), "station %s queue %d err 0x%x setups %u; sessions %u (no time %u, busy %u); built %u "
+                         "(fail %u) submitted %u (err %u) ok %u failed %u; refused %u (last 0x%x)", awdlCh6TxOff ? "off" : awdlCh6TxStaAdded ? "on" : "none",
+                         awdlCh6TxQueue, awdlCh6TxErr, awdlCh6TxSetups, awdlCh6TxSessions, awdlCh6TxNoTime, awdlCh6TxBusy,
+                         awdlCh6TxBuilt, awdlCh6TxBuildFail, awdlCh6TxSubmitted, awdlCh6TxSubmitErr, awdlCh6TxOK, awdlCh6TxFailed,
+                         awdlCh6TxRefusedN, awdlCh6TxRefused);
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedCh6Tx", ct);
+            }
+            {   // template change -> first frame out carrying it (ms buckets <50 <100 <200 <400 <800 <1600 >=1600)
+                char ad[400] = {};
+                size_t u = 0;
+                awdlAppendFmt(ad, sizeof(ad), u, "MI content changes %u; first MI out mean %llu max %llu ms, on 149 %u on 6 %u; any:",
+                              itlAWDLTemplateChanges,
+                              (unsigned long long)((awdlAdvFirstOn[0] + awdlAdvFirstOn[1]) ?
+                                  awdlAdvAnySumUS / 1000 / (awdlAdvFirstOn[0] + awdlAdvFirstOn[1]) : 0),
+                              (unsigned long long)(awdlAdvAnyMaxUS / 1000), awdlAdvFirstOn[0], awdlAdvFirstOn[1]);
+                for (unsigned n = 0; n < 7 && u + 1 < sizeof(ad); ++n)
+                    awdlAppendFmt(ad, sizeof(ad), u, " %u", awdlAdvHistAny[n]);
+                awdlAppendFmt(ad, sizeof(ad), u, "; 149:");
+                for (unsigned n = 0; n < 7 && u + 1 < sizeof(ad); ++n)
+                    awdlAppendFmt(ad, sizeof(ad), u, " %u", awdlAdvHist149[n]);
+                awdlAppendFmt(ad, sizeof(ad), u, "; 6:");
+                for (unsigned n = 0; n < 7 && u + 1 < sizeof(ad); ++n)
+                    awdlAppendFmt(ad, sizeof(ad), u, " %u", awdlAdvHist6[n]);
+                awdlAppendFmt(ad, sizeof(ad), u, "; first-out slot:");
+                for (unsigned n = 0; n < 16 && u + 1 < sizeof(ad); ++n)
+                    awdlAppendFmt(ad, sizeof(ad), u, " %u", awdlAdvSlotFirst[n]);
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLAdvDelay", ad);
+                if (awdlSchedMiFirst) {
+                    char mf[200];
+                    snprintf(mf, sizeof(mf), "bitmap 0x%08x offset %u us; first MI 149 %u (blocked %u) 6 %u (blocked %u); MI out 149 %u 6 %u",
+                             itlAWDLMiBitmap, itlAWDLMiOffsetUS, awdlMiFirst149, awdlMiBlocked149, awdlMiFirst6, awdlMiBlocked6,
+                             awdlMiOut149, awdlMiOut6);
+                    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLMiFirst", mf);
+                }
+                if (awdlSchedMiNow) {   // uptime ms of the last 16 content changes and their first MI out
+                    char mn[640] = {};
+                    size_t v = 0;
+                    awdlAppendFmt(mn, sizeof(mn), v, "sent at once 149 %u 6 %u; multicast held %u; expired %u; changes:",
+                                  awdlMiNowSent149, awdlMiNowSent6, awdlMiNowMcastHeld, awdlMiNowExpired);
+                    const uint32_t n = MIN(awdlMiChangeCount, 16U);
+                    for (uint32_t k = 0; k < n && v + 1 < sizeof(mn); ++k) {
+                        const auto &c = awdlMiChanges[(awdlMiChangeCount - n + k) % 16];
+                        awdlAppendFmt(mn, sizeof(mn), v, " %u+%u@%u", c.changeMs, c.outMs - c.changeMs, c.channel);
+                    }
+                    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLMiNow", mn);
+                }
+            }
+        }
+        if (awdlUmi) {
+            char umi[96];
+            snprintf(umi, sizeof(umi), "on; sent in AW %u, untimed %u, after hold %u", awdlUmiInAw, awdlUmiUntimed,
+                     awdlUmiLate);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLUmi", umi);
+        }
+        if (awdlSchedMacChan) {
+            char mac[224];
+            snprintf(mac, sizeof(mac), "macOS %u (%s), listener %u; picks followed %u (from plan %u), unusable %u, none %u; "
+                     "substitution %s%u -> %u, starts %u, ticks %u",
+                     awdlSchedMacChanWant, itlAWDLReqSecondaryMaster >= 36 ? "secondary master" : "plan",
+                     awdlSchedMacChanPicked, awdlSchedMacChanFollowed, awdlSchedMacChanFromPlan,
+                     awdlSchedMacChanUnusable, awdlSchedMacChanNone, !awdlSchedSub ? "off " : awdlSchedSubst.from ? "" : "none ",
+                     awdlSchedSubst.from, awdlSchedSubst.to, awdlSchedSubst.starts, awdlSchedSubTicks);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedMacChan", mac);
+        }
+        if (awdlSchedClock) {
+            // addresses as their last two bytes only.
+            const ItlAWDL::ElectionResult &r = awdlSchedElectionNow;
+            char elect[300];
+            snprintf(elect, sizeof(elect), "self metric %u counter %u known %u; peers %u frames %u syncs %u; %s master "
+                     "..:%02x:%02x metric %u counter %u via ..:%02x:%02x height %u; clock %s; changes %u clocked ticks %u"
+                     "; min rssi %d, runs with weak peers skipped %u, sync rssi %d",
+                     itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown,
+                     awdlSchedElection.count(awdlUptimeUS()), awdlSchedElectionFrames, awdlSchedElectionSyncs,
+                     r.following ? "following" : "own", r.master[4], r.master[5], r.masterMetric, r.masterCounter,
+                     r.sync[4], r.sync[5], r.height, r.clockValid ? "master's" : "own", awdlSchedElectionChanges,
+                     awdlSchedElectionClocked, int(awdlSchedElectionMinRssi), awdlSchedElectionWeakSkips,
+                     r.following && r.peer >= 0 && awdlSchedElection.peers[r.peer].haveRssi ?
+                         int(awdlSchedElection.peers[r.peer].rssiDbm) : 0);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedElection", elect);
+            if (awdlSchedElectionApple) {
+                // the Apple rules' skips in the last run, and the inputs it used.
+                const ItlAWDL::ElectionResult &a = awdlSchedElectionLastApple;
+                char apple[200];
+                snprintf(apple, sizeof(apple), "last run skipped: weak %u legacy %u id %u badAW %u older %u loop %u; "
+                         "macOS rssi %d; election id %u known %u",
+                         a.weakSkipped, a.legacySkipped, a.idSkipped, a.badAwSkipped, a.olderSkipped, a.loopSkipped,
+                         int(itlAWDLElectionRssiFromMacOS), itlAWDLSelfElectionId, itlAWDLSelfElectionIdKnown);
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedElectionApple", apple);
+            }
+            {
+                // macOS's choice as the follower uses it: on/off, how often it was used or our own election filled
+                // in, how often our own rules would have picked differently, and the last choice.
+                const ItlAWDL::MacOSElectionChoice &c = awdlSchedMacOSLast;
+                const uint64_t ageMs = c.valid && awdlUptimeUS() >= c.atUS ? (awdlUptimeUS() - c.atUS) / 1000 : 0;
+                char mac[240];
+                snprintf(mac, sizeof(mac), "%s; used %u, own election filled in %u, differed %u; from macOS: params %u, "
+                         "advertisers %u, rejected %u; last: hop count %u root ..:%02x:%02x metric %u (own %u) "
+                         "parent ..:%02x:%02x, %llu ms ago",
+                         awdlSchedFollowMacOS ? "on" : "off", awdlSchedMacOSUsed, awdlSchedMacOSFallback,
+                         awdlSchedMacOSDisagree, itlAWDLMacChoiceParams, itlAWDLMacChoiceAdvertisers,
+                         itlAWDLMacChoiceRejected, c.hopCount, c.root[4], c.root[5], c.rootMetric, c.selfMetric,
+                         c.haveParent ? c.parent[4] : 0, c.haveParent ? c.parent[5] : 0, (unsigned long long)ageMs);
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedElectionMacOS", mac);
+            }
+        }
+        snprintf(plan, sizeof(plan), "plan version %u torn %u; slots listener %u station %u other %u; "
+                 "%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u", awdlSchedPlanVersionSeen,
+                 awdlSchedPlanTorn, awdlSchedPlanListener, awdlSchedPlanStation, awdlSchedPlanOther,
+                 awdlSchedPlanLast[0], awdlSchedPlanLast[1], awdlSchedPlanLast[2], awdlSchedPlanLast[3],
+                 awdlSchedPlanLast[4], awdlSchedPlanLast[5], awdlSchedPlanLast[6], awdlSchedPlanLast[7],
+                 awdlSchedPlanLast[8], awdlSchedPlanLast[9], awdlSchedPlanLast[10], awdlSchedPlanLast[11],
+                 awdlSchedPlanLast[12], awdlSchedPlanLast[13], awdlSchedPlanLast[14], awdlSchedPlanLast[15]);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedPlan", plan);
+        {
+            // #45: macOS's 5 GHz AirDrop channels now, and the last plan that named a second one.
+            const ItlAWDL::PlanMix &m = awdlPlanMix;
+            char five[260] = {};
+            size_t used = 0;
+            awdlAppendFmt(five, sizeof(five), used, "now: home %u x%u", m.now.home, m.now.homeSlots);
+            if (m.now.second)
+                awdlAppendFmt(five, sizeof(five), used, ", second %u x%u", m.now.second, m.now.secondSlots);
+            awdlAppendFmt(five, sizeof(five), used, "; second 5 GHz channel in %u of %u plans",
+                          m.withSecond, m.plans);
+            if (m.withSecond && used + 1 < sizeof(five)) {
+                awdlAppendFmt(five, sizeof(five), used, ", last %u x%u (%llu s ago) slots",
+                              m.last.second, m.last.secondSlots,
+                              (unsigned long long)((awdlUptimeUS() - m.lastUS) / 1000000ULL));
+                for (unsigned i = 0; i < 16 && used + 1 < sizeof(five); ++i)
+                    if (m.last.secondMask & (1u << i))
+                        awdlAppendFmt(five, sizeof(five), used, " %u", i);
+                awdlAppendFmt(five, sizeof(five), used, "; plan");
+                for (unsigned i = 0; i < 16 && used + 1 < sizeof(five); ++i)
+                    awdlAppendFmt(five, sizeof(five), used, " %u", m.lastPlan[i]);
+            }
+            // The plan names channels only: with the Mac's Wi-Fi on a 5 GHz channel, a second AirDrop channel equal
+            // to it can't be told from the Wi-Fi slots.
+            if (ItlAWDL::isFiveGHz(m.station) && m.station != m.now.home)
+                awdlAppendFmt(five, sizeof(five), used, " (Wi-Fi on %u: a second channel %u can't be seen)",
+                              m.station, m.station);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedPlan5G", five);
+        }
+        if (awdlSchedSecond) {
+            // -itlschedsecond: the second channel's runs and what retuning the listener's PHY cost.
+            const uint32_t retunes = awdlSchedSecondAway + awdlSchedSecondHome;
+            char sec[1280];
+            snprintf(sec, sizeof(sec),
+                     "%s%s second %u%s; runs %u, retunes away %u home %u (mean %llu us, max %llu us), refused %u "
+                     "(last ch %u why 0x%x flags 0x%x), "
+                     "errors %u (last %d); our frames held while away %u; drain waits %u, stale %u, second RX %u; "
+                     "variant %u: settle waits %u, peer removals %u, MAC errors %u; "
+                     "tx there %s: sent %u, refused %u, not open %u, nobody there %u, peers there peak %u; "
+                     "schedules there %u, pauses lifted %u, paused queues passed %u (too recent %u); "
+                     "sync there %s: advertised %u, sync frames sent %u; "
+                     "block ack there: frames heard %u, answers held at home %u, answers sent there %u",
+                     awdlSchedSecondBootOff ? "off for this boot (a retune failed), " :
+                     awdlSchedSecondOffGen >= 0 && awdlSchedSecondOffGen == awdlSchedSpGen ? "off for this generation, " : "",
+                     awdlSimSecondChan ? "[SIMULATION]" : "on", awdlSchedSecondNow,
+                     awdlSchedSecondTuned ? " (retuned now)" : "", awdlSchedSecondRuns, awdlSchedSecondAway,
+                     awdlSchedSecondHome,
+                     (unsigned long long)(retunes ? awdlSchedSecondTookSumUS / retunes : 0),
+                     (unsigned long long)awdlSchedSecondTookMaxUS, awdlSchedSecondRefused,
+                     awdlSchedSecondRefusedCh, awdlSchedSecondRefusedWhy, awdlSchedSecondRefusedFlags,
+                     awdlSchedSecondErrors,
+                     awdlSchedSecondLastErr, awdlSchedSecondTxHeld, awdlSchedSecondBusy, awdlSchedSecondStale,
+                     awdlSchedSecondRx, awdlSchedSecondVariant, awdlSchedSecondSettleWaits,
+                     awdlSchedSecondPeerRemovals, awdlSchedSecondMacErrors, awdlSchedSecondTx ? "on" : "off",
+                     awdlSchedSecondTxSent, awdlSchedSecondTxRefused, awdlSchedSecondTxNearEnd, awdlSchedSecondTxIdle,
+                     awdlSchedSecondPassPeak, awdlSchedSecondSchedFrames, awdlSchedSecondPeerHere,
+                     awdlSchedSecondPausedPass, awdlSchedSecondPauseUnsettled, awdlSchedSecondSync ? "on" : "off",
+                     awdlSchedSecondAdvertised, awdlSchedSecondSyncSent, awdlSchedSecondBaRx,
+                     awdlSchedSecondAnswersHeld, awdlSchedSecondAnswersSent);
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedSecond", sec);
+        }
+    }
+}
+
+// One SESSION_PROTECTION_CMD for the handle (149 or channel 6) with this length. A send error stops the probe for the boot.
+int ItlIwx::
+awdlSchedSpSend(struct iwx_softc *sc, uint32_t durationTU)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    const int gen = sc->sc_generation;
+    const uint64_t now = awdlUptimeUS();
+    if (awdlSchedSpActive || awdlSchedSpAwaitStart || awdlCoexTxHalted ||
+        awdlCoexStationTransitionGen == gen || (awdlSchedSecond && awdlCoexPhyUncertainGen == gen))
+        return EBUSY;
+    const uint32_t listenerMac = awdlSchedSpTargetMac == kAwdlSchedCh6MacId && awdlSchedCh6Added ? kAwdlSchedCh6MacId :
+        awdlSchedHandle && awdlSchedHandleAdded ? kAwdlSchedHandleMacId : kAwdlCoexMacId;
+    if (listenerMac == kAwdlSchedCh6MacId)
+        ++awdlSchedCh6Sessions;
+    awdlSchedSpMacId = listenerMac;
+    struct iwx_session_prot_cmd cmd = {
+        .id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(listenerMac, 0)),
+        .action = htole32(IWX_FW_CTXT_ACTION_ADD),
+        .conf_id = htole32(awdlSchedSpConf),
+        .duration_tu = htole32(durationTU),
+    };
+    if (!awdlSchedSpFirstUS) {
+        awdlSchedSpFirstUS = now;
+        awdlSchedSpAwdlBase = awdlCoexAwdlAction + awdlCoexAwdlData;
+    }
+    ++awdlSchedSpSent;
+    awdlSchedSpSentUS = now;
+    if (!awdlStartFirstSessionUS)
+        awdlStartFirstSessionUS = now;
+    awdlSchedSpCurDurTU = durationTU;
+    awdlSchedSpAwaitStart = true;
+    awdlSchedSpState = "running";
+    const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_SESSION_PROTECTION_CMD, IWX_MAC_CONF_GROUP, 0), 0,
+                                     sizeof(cmd), &cmd);
+    if (gen != sc->sc_generation)
+        return ECANCELED;
+    if (err) {
+        awdlSchedSpLastErr = err;
+        awdlSchedSpOff = true;
+        awdlSchedSpAwaitStart = false;
+        awdlSchedSpState = "stopped: send error";
+    }
+    awdlSchedSpPublish();
+    return err;
+}
+
+// Removes the follower's session, if one was asked for or is running, before the listener's contexts are removed.
+int ItlIwx::
+awdlSchedSpCancel(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    awdlSchedFollowArmed = false;
+    awdlSchedSecondDraining = false;
+    if (!awdlSchedSp || !awdlSchedSpSent || awdlSchedSpGen != gen || !(awdlSchedSpActive || awdlSchedSpAwaitStart))
+        return 0;
+    struct iwx_session_prot_cmd cmd = {
+        .id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(awdlSchedSpMacId, 0)),
+        .action = htole32(IWX_FW_CTXT_ACTION_REMOVE),
+        .conf_id = htole32(awdlSchedSpConf),
+    };
+    awdlSchedSpActive = false;
+    awdlSchedSpAwaitStart = false;
+    awdlSchedSpRunStartUS = 0;
+    awdlSchedSpPlannedEndUS = 0;
+    ++awdlSchedLeaveCancels;
+    const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_SESSION_PROTECTION_CMD, IWX_MAC_CONF_GROUP, 0), 0,
+                                     sizeof(cmd), &cmd);
+    if (gen != sc->sc_generation)
+        return ECANCELED;
+    if (err) {
+        awdlSchedLeaveCancelErr = err;
+        awdlSchedSpOff = true;   // as for a failed ADD: the firmware may still run that session
+        if (awdlSchedSecond)
+            awdlCoexTxHalted = true;   // the listener's PHY may also be away from home
+    }
+    awdlSchedSpPublish();
+    return err;
+}
+
+// -itlschedsp: the follower's tick. Waits for the station, the listener and the settle rule, then plans sessions.
+void ItlIwx::
+awdlSchedSpTick(struct iwx_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    const int gen = sc->sc_generation;
+    if (!(awdlSchedHandle && !awdlSchedHandleOff)) {
+        awdlSchedSpOff = true;
+        awdlSchedSpState = "off: the follower needs its handle (-itlschedhandle)";
+        awdlSchedSpPublish();
+        return;
+    }
+    // AX200 (22000) and AX210 families: every bundled firmware of both has session protection.
+    if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD)) {
+        awdlSchedSpOff = true;
+        awdlSchedSpState = "off: the firmware has no session protection";
+        awdlSchedSpPublish();
+        return;
+    }
+    // A fault restart bumps itlFwFaultRestarts before it queues the init task that brings the new generation, so the
+    // count has moved by the time the follower first sees that generation here.
+    const bool newGen = awdlSchedSpGen != gen;
+    const bool genFault = newGen && awdlSchedSpGen >= 0 && itlFwFaultRestarts != awdlSchedSpGenFaults;
+    if (newGen)
+        awdlSchedSpGenFaults = itlFwFaultRestarts;
+    if (awdlSchedSpGen >= 0 && newGen && awdlSchedSpSent) {
+        uint64_t resumeAt = 0;
+        const ItlAWDL::SchedGenAction action =
+            awdlSchedFaultPolicy.onNewGeneration(genFault, awdlSchedSafe, awdlUptimeUS(), &resumeAt);
+        if (genFault)
+            awdlSchedRestarts = awdlSchedFaultPolicy.faults;
+        if (action == ItlAWDL::SchedGenAction::Resume)
+            ++awdlSchedReinits;
+        if (action == ItlAWDL::SchedGenAction::Resume || action == ItlAWDL::SchedGenAction::ResumeAfterFault) {
+            // the new generation has none of the old sessions or contexts; the handle and channel-6 ensure paths
+            // add theirs again. Start over, with the start delay and the settle rule.
+            awdlSchedSpActive = false;
+            awdlSchedSpAwaitStart = false;
+            awdlSchedFollowArmed = false;
+            awdlSchedSpRunStartUS = 0;
+            awdlSchedSpPlannedEndUS = 0;
+            awdlSchedSpNextUS = 0;
+            awdlSchedSettledAtUS = 0;
+            awdlSchedSecondTuned = nullptr;   // the new generation's listener PHY is set by its add
+            awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+            awdlSchedSpGen = gen;
+            ++awdlSchedResumes;
+            awdlSchedSpState = genFault ? "running (resumed after a firmware restart)" :
+                                          "running (resumed after Wi-Fi came up again)";
+            awdlSchedSpPublish();
+        } else if (action == ItlAWDL::SchedGenAction::Pause) {
+            // A crash loop: off for a while (AirDrop runs without the scheduler), then tried again by
+            // awdlSchedResumeCheck.
+            awdlSchedSpOff = true;
+            awdlSchedSpActive = false;
+            awdlSchedResumeAtUS = resumeAt;
+            awdlSchedSpState = "paused: several firmware faults in 30 min, tries again later";
+            awdlSchedSpPublish();
+            return;
+        } else {
+            awdlSchedSpOff = true;
+            awdlSchedSpActive = false;
+            awdlSchedResumeAtUS = 0;
+            awdlSchedSpState = awdlSchedSafe ? "stopped: firmware faults kept coming back after two pauses" :
+                                               "stopped: firmware restarted";
+            awdlSchedSpPublish();
+            return;
+        }
+    }
+    // No sessions while the station joins, leaves or roams: the transition removes and re-adds the listener's
+    // contexts, and its firmware commands drop the gate, so a tick can run in between.
+    if (awdlCoexStationTransitionGen == gen) {
+        ++awdlSchedTransitionSkips;
+        awdlStartNote(1, awdlUptimeUS(), awdlSchedFollowStartedUS != 0);
+        return;
+    }
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    const unsigned stationChannel = in && in->in_phyctxt && in->in_phyctxt->channel ?
+        unsigned(ieee80211_chan2ieee(ic, in->in_phyctxt->channel)) : 0;
+    if (!awdlCoexMultiActive || !stationChannel || awdlCoexMovePending ||
+        awdlCoexTxHalted || awdlCoexBrokenGeneration == gen) {
+        awdlStartNote(1, awdlUptimeUS(), awdlSchedFollowStartedUS != 0);   // station/listener not ready
+        return;
+    }
+    const uint64_t now = awdlUptimeUS();
+    if (!awdlSchedSpNextUS) {
+        awdlSchedSpNextUS = now + awdlSchedStartDelayUS;
+        // the boot's first tick, kept across firmware restarts (they reset only the start delay, #101).
+        if (!awdlSchedSpFirstTickUS)
+            awdlSchedSpFirstTickUS = now;
+    }
+    awdlSchedSpGen = gen;
+    awdlSchedSpStation = stationChannel;
+    awdlSchedSharedChannel = stationChannel == awdlCoexChannel;
+    if (awdlSchedSharedChannel)
+        ++awdlSchedSharedTicks;
+    {
+        // #45: does macOS's plan name a second 5 GHz channel (ITLAWDLSchedPlan5G)? Each new plan version, copied
+        // without tearing; also while paused.
+        const uint32_t before = itlAWDLPlanVersion;
+        if (before && !(before & 1) && before != awdlPlanMixVersion) {
+            uint8_t plan[16];
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (before == itlAWDLPlanVersion) {
+                awdlPlanMixVersion = before;
+                if (awdlPlanMix.note(plan, itlAWDLReqSecondaryMaster, stationChannel, now))
+                    awdlSchedSpPublish();
+            }
+        }
+    }
+    {
+        // #101: macOS's AirDrop channel isn't the listener's (it couldn't be used here). Pause: no sessions, the fixed
+        // channel advertised, the listener on its own as without the scheduler. Resumes once they match again.
+        const unsigned want = awdlSchedMacChanWant;
+        // #122: not while macOS's channel is substituted by the listener's (awdlSchedSub).
+        const bool substituted = awdlSchedSubst.from && awdlSchedSubst.from == want && awdlSchedSubst.to == awdlCoexChannel;
+        const bool pause = awdlSchedMacChan && want && want != awdlCoexChannel && !substituted;
+        if (pause != awdlSchedPaused) {
+            awdlSchedPaused = pause;
+            if (pause)
+                ++awdlSchedPauses;
+            awdlSchedSpPublish();
+        }
+        if (pause) {
+            if (awdlSchedSecondTuned || awdlSchedSecondDraining)   // restore, or abandon a departure still at home
+                (void)awdlSchedSecondRetune(sc, awdlCoexChannel);
+            // the status and the listener's channel counts stay current while paused (every 10th tick).
+            if (++awdlSchedPausedTicks % 10 == 0)
+                awdlSchedSpPublish();
+            return;
+        }
+    }
+    // settle rule, checked until the follower starts in this generation.
+    if (awdlSchedSafe) {
+        if (!itlAWDLSyncOn)
+            awdlSchedSyncOnSinceUS = 0;
+        else if (!awdlSchedSyncOnSinceUS)
+            awdlSchedSyncOnSinceUS = now;
+    }
+    bool settled = true;
+    if (awdlSchedSafe && !awdlSchedSettledAtUS) {
+        settled = awdlSchedSyncOnSinceUS && now - awdlSchedSyncOnSinceUS >= kAwdlSchedSettleUS && itlAWDLPlanVersion &&
+            !awdlCoexMovePending && (!awdlCoexLastMoveUS || now - awdlCoexLastMoveUS >= kAwdlSchedSettleUS);
+        if (settled)
+            awdlSchedSettledAtUS = now;
+        else if (now >= awdlSchedSpNextUS)
+            ++awdlSchedSettleWaits;
+    }
+    // why the follower isn't running yet (2 no sync, 3 sync < settle, 4 no plan, 5 move, 6 recent move,
+    // 7 start delay, 8 handle not ready).
+    unsigned why = 0;
+    if (!settled)
+        why = !awdlSchedSyncOnSinceUS ? 2 : now - awdlSchedSyncOnSinceUS < kAwdlSchedSettleUS ? 3 :
+              !itlAWDLPlanVersion ? 4 : awdlCoexMovePending ? 5 : 6;
+    else if (now < awdlSchedSpNextUS)
+        why = 7;
+    const bool ready = !why && (!awdlSchedHandle || awdlSchedHandleEnsure(sc));
+    if (!why && !ready)
+        why = 8;
+    if (!ready && (awdlSchedSecondTuned || awdlSchedSecondDraining))   // no stranded drain while not following
+        (void)awdlSchedSecondRetune(sc, awdlCoexChannel);
+    awdlStartNote(why, now, awdlSchedFollowStartedUS != 0);
+    if (ready) {
+        if (!awdlSchedFollowStartedUS) {   // when the follower really began, after its first tick
+            awdlSchedFollowStartedUS = now;
+            awdlSchedSpPublish();
+        }
+        if (awdlSchedCh6)
+            (void)awdlSchedCh6Ensure(sc);   // channel 6 is optional
+        awdlSchedFollowPlan(sc, now);
+    }
+}
+
+// the handle's MAC context command (ADD or REMOVE). A P2P Device with a locally administered address
+// derived from ours (never the listener's or the station's), no receive filter, and it never transmits.
+int ItlIwx::
+awdlSchedHandleMac(struct iwx_softc *sc, uint32_t action)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_mac_ctx_cmd mac;
+    memset(&mac, 0, sizeof(mac));
+    mac.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlSchedHandleMacId, 0));
+    mac.action = htole32(action);
+    if (action != IWX_FW_CTXT_ACTION_REMOVE) {
+        mac.mac_type = htole32(IWX_FW_MAC_TYPE_P2P_DEVICE);
+        mac.tsf_id = htole32(IWX_TSF_ID_B);
+        IEEE80211_ADDR_COPY(mac.node_addr, ic->ic_myaddr);
+        mac.node_addr[0] |= 0x02;
+        mac.node_addr[5] ^= 0xa5;
+        IEEE80211_ADDR_COPY(mac.bssid_addr, etheranyaddr);
+        mac.ofdm_rates = htole32(0x15);
+        mac.filter_flags = 0;
+    }
+    return iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD, 0, sizeof(mac), &mac);
+}
+
+// make sure the handle exists in this firmware generation and shares the listener's binding.
+// True when it does. Runs from the coex TX task, in the gate, with the listener added on its own channel.
+bool ItlIwx::
+awdlSchedHandleEnsure(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    if (awdlSchedHandleOff)
+        return false;
+    if (awdlSchedHandleAdded && awdlSchedHandleGen == gen)
+        return true;
+    awdlSchedHandleAdded = false;   // a restart dropped it with everything else
+    if (!awdlCoexAdded || !awdlCoexMultiActive || awdlCoexMovePending || awdlCoexGeneration != gen)
+        return false;
+    struct iwx_phy_ctxt *phy = &sc->sc_phyctxt[kAwdlCoexPhyId];
+    if (!phy->channel)
+        return false;
+    int err = awdlSchedHandleMac(sc, IWX_FW_CTXT_ACTION_ADD);
+    if (gen != sc->sc_generation)
+        return false;
+    if (err) {
+        awdlSchedHandleErr = 0x80000000U | uint32_t(err);
+        awdlSchedHandleOff = true;
+        return false;
+    }
+    struct iwx_binding_cmd bind;
+    memset(&bind, 0, sizeof(bind));
+    bind.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    bind.action = htole32(IWX_FW_CTXT_ACTION_MODIFY);
+    bind.phy = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    bind.macs[0] = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+    bind.macs[1] = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlSchedHandleMacId, 0));
+    for (int i = 2; i < IWX_MAX_MACS_IN_BINDING; i++)
+        bind.macs[i] = htole32(IWX_FW_CTXT_INVALID);
+    bind.lmac_id = htole32(IEEE80211_IS_CHAN_2GHZ(phy->channel) ||
+                           !isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT) ?
+                           IWX_LMAC_24G_INDEX : IWX_LMAC_5G_INDEX);
+    uint32_t status = 0;
+    err = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(bind), &bind, &status);
+    if (gen != sc->sc_generation)
+        return false;
+    if (err || status) {
+        awdlSchedHandleErr = err ? 0x80000000U | uint32_t(err) : 0x40000000U | status;
+        awdlSchedHandleOff = true;
+        (void)awdlSchedHandleMac(sc, IWX_FW_CTXT_ACTION_REMOVE);
+        return false;
+    }
+    awdlSchedHandleAdded = true;
+    awdlSchedHandleGen = gen;
+    ++awdlSchedHandleAdds;
+    return true;
+}
+
+// channel 6's handle: PHY 2 tuned to 6, MAC 3 (P2P Device, promiscuous, never transmits) bound to it.
+bool ItlIwx::
+awdlSchedCh6Ensure(struct iwx_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    const int gen = sc->sc_generation;
+    if (awdlSchedCh6Off)
+        return false;
+    if (awdlSchedCh6Added && awdlSchedCh6Gen == gen) {
+        if (awdlSchedCh6Tx && !awdlCh6TxOff && !(awdlCh6TxStaAdded && awdlCh6TxGen == gen))
+            (void)awdlCh6TxSetup(sc);
+        return true;
+    }
+    awdlSchedCh6Added = false;
+    if (!awdlSchedHandleAdded || awdlSchedHandleGen != gen || !awdlCoexMultiActive || awdlCoexMovePending)
+        return false;
+    struct ieee80211_channel *six = &ic->ic_channels[kAwdlSchedCh6Channel];
+    if (!six->ic_flags) {
+        awdlSchedCh6Err = 0x10000000U;   // channel 6 not available here
+        awdlSchedCh6Off = true;
+        return false;
+    }
+    struct iwx_phy_ctxt *phy = &sc->sc_phyctxt[kAwdlSchedCh6PhyId];
+    phy->channel = six;
+    int err = iwx_phy_ctxt_cmd(sc, phy, 1, 1, IWX_FW_CTXT_ACTION_MODIFY, 0);
+    if (gen != sc->sc_generation)
+        return false;
+    if (err) {
+        awdlSchedCh6Err = 0x80000000U | uint32_t(err);
+        awdlSchedCh6Off = true;
+        return false;
+    }
+    struct iwx_mac_ctx_cmd mac;
+    memset(&mac, 0, sizeof(mac));
+    mac.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlSchedCh6MacId, 0));
+    mac.action = htole32(IWX_FW_CTXT_ACTION_ADD);
+    mac.mac_type = htole32(IWX_FW_MAC_TYPE_P2P_DEVICE);
+    mac.tsf_id = htole32(IWX_TSF_ID_B);
+    IEEE80211_ADDR_COPY(mac.node_addr, ic->ic_myaddr);
+    mac.node_addr[0] |= 0x02;
+    mac.node_addr[5] ^= 0x3c;
+    IEEE80211_ADDR_COPY(mac.bssid_addr, etheranyaddr);
+    mac.cck_rates = htole32(0x0f);
+    mac.ofdm_rates = htole32(0x15);
+    mac.filter_flags = htole32(IWX_MAC_FILTER_IN_PROMISC | IWX_MAC_FILTER_IN_CONTROL_AND_MGMT | IWX_MAC_FILTER_ACCEPT_GRP);
+    err = iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD, 0, sizeof(mac), &mac);
+    if (gen != sc->sc_generation)
+        return false;
+    if (err) {
+        awdlSchedCh6Err = 0x40000000U | uint32_t(err);
+        awdlSchedCh6Off = true;
+        return false;
+    }
+    struct iwx_binding_cmd bind;
+    memset(&bind, 0, sizeof(bind));
+    bind.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    bind.action = htole32(IWX_FW_CTXT_ACTION_ADD);
+    bind.phy = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    bind.macs[0] = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlSchedCh6MacId, 0));
+    for (int i = 1; i < IWX_MAX_MACS_IN_BINDING; i++)
+        bind.macs[i] = htole32(IWX_FW_CTXT_INVALID);
+    bind.lmac_id = htole32(IWX_LMAC_24G_INDEX);
+    uint32_t status = 0;
+    err = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(bind), &bind, &status);
+    if (gen != sc->sc_generation)
+        return false;
+    if (err || status) {
+        awdlSchedCh6Err = err ? 0x20000000U | uint32_t(err) : 0x08000000U | status;
+        awdlSchedCh6Off = true;
+        mac.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);
+        (void)iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD, 0, sizeof(mac), &mac);
+        return false;
+    }
+    awdlSchedCh6Added = true;
+    awdlSchedCh6Gen = gen;
+    ++awdlSchedCh6Adds;
+    if (awdlSchedCh6Tx && !awdlCh6TxOff)
+        (void)awdlCh6TxSetup(sc);
+    return true;
+}
+
+// channel 6's binding and MAC go when the listener goes (binding first, then the MAC).
+void ItlIwx::
+awdlSchedCh6Remove(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    awdlCh6TxTeardown(sc);   // the station (and its queue) before the MAC
+    if (gen != sc->sc_generation)
+        return;
+    if (!awdlSchedCh6Added || awdlSchedCh6Gen != gen)
+        return;
+    awdlSchedCh6Added = false;
+    struct iwx_phy_ctxt *phy = &sc->sc_phyctxt[kAwdlSchedCh6PhyId];
+    struct iwx_binding_cmd bind;
+    memset(&bind, 0, sizeof(bind));
+    bind.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    bind.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);
+    bind.phy = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    for (int i = 0; i < IWX_MAX_MACS_IN_BINDING; i++)
+        bind.macs[i] = htole32(IWX_FW_CTXT_INVALID);
+    bind.lmac_id = htole32(IWX_LMAC_24G_INDEX);
+    uint32_t status = 0;
+    int err = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(bind), &bind, &status);
+    if (gen != sc->sc_generation)
+        return;
+    struct iwx_mac_ctx_cmd mac;
+    memset(&mac, 0, sizeof(mac));
+    mac.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlSchedCh6MacId, 0));
+    mac.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);
+    const int macErr = iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD, 0, sizeof(mac), &mac);
+    if (gen != sc->sc_generation)
+        return;
+    if (err || status || macErr) {
+        awdlSchedCh6Off = true;
+        awdlSchedCh6Err = 0x04000000U;
+    }
+}
+
+// channel 6's station and queue, on the channel-6 handle's MAC. Like the listener's, the station has
+// no peer address and sends to anyone. A failure turns channel-6 sending off until the driver reloads.
+int ItlIwx::
+awdlCh6TxSetup(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    if (awdlCh6TxStaAdded && awdlCh6TxGen == gen)
+        return 0;
+    if (awdlCh6TxGen != gen) {   // a firmware restart took the old station and reset the rings
+        awdlCh6TxStaAdded = false;
+        awdlCh6TxQueue = -1;
+    }
+    if (!awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping || sc->sc_ic.ic_state != IEEE80211_S_RUN)
+        return ECANCELED;
+    ++awdlCh6TxSetups;
+    struct iwx_add_sta_cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.sta_id = kAwdlCh6TxStaId;
+    cmd.station_type = IWX_STA_GENERAL_PURPOSE;
+    cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlSchedCh6MacId, 0));
+    IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
+    cmd.tid_disable_tx = htole16(0xffff);
+    cmd.station_flags = htole32(IWX_STA_FLG_FAT_EN_20MHZ | IWX_STA_FLG_MIMO_EN_SISO);
+    cmd.station_flags_msk = htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK);
+    struct iwx_rm_sta_cmd rm;
+    memset(&rm, 0, sizeof(rm));
+    rm.sta_id = kAwdlCh6TxStaId;
+    uint32_t status = IWX_ADD_STA_SUCCESS;
+    const int transportErr = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+    if (gen != sc->sc_generation)
+        return ECANCELED;
+    int err = transportErr;
+    if (!err && (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS)
+        err = EIO;
+    if (err) {
+        awdlCh6TxErr = 0x80000000U | uint32_t(err) | (status << 8);
+        awdlCh6TxOff = true;
+        return err;
+    }
+    if (!awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping) {
+        (void)iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm);
+        return ECANCELED;
+    }
+    const int queue = iwx_tvqm_enable_txq(sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
+    if (gen != sc->sc_generation)
+        return ECANCELED;
+    if (queue < 0) {
+        awdlCh6TxErr = 0x40000000U | uint32_t(-queue);
+        awdlCh6TxOff = true;
+        (void)iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm);
+        return -queue;
+    }
+    awdlCh6TxQueue = queue;
+    awdlCh6TxGen = gen;
+    awdlCh6TxStaAdded = true;
+    awdlCh6TxServedSessionUS = 0;
+    awdlCh6TxTplUS = 0;
+    return 0;
+}
+
+void ItlIwx::
+awdlCh6TxTeardown(struct iwx_softc *sc)
+{
+    if (!awdlCh6TxStaAdded)
+        return;
+    const int gen = sc->sc_generation;
+    awdlCh6TxStaAdded = false;
+    if (awdlCh6TxGen != gen) {   // gone with the old firmware
+        awdlCh6TxQueue = -1;
+        return;
+    }
+    const int flushErr = iwx_flush_sta_tids(sc, kAwdlCh6TxStaId, 0xffff);
+    struct iwx_rm_sta_cmd rm;
+    memset(&rm, 0, sizeof(rm));
+    rm.sta_id = kAwdlCh6TxStaId;
+    const int rmErr = gen == sc->sc_generation ? iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) : 0;
+    if (gen != sc->sc_generation) {
+        awdlCh6TxQueue = -1;
+        return;
+    }
+    if (awdlCh6TxQueue >= 0 && awdlCh6TxQueue < int(nitems(sc->txq))) {
+        if (!flushErr && !rmErr) {
+            iwx_reset_tx_ring(sc, &sc->txq[awdlCh6TxQueue]);
+            awdlCh6TxQueue = -1;
+        } else {
+            // The firmware may still own the queue: keep its number reserved (and its completions handled) and
+            // stop sending on 6 until the firmware restarts.
+            awdlCh6TxOff = true;
+            awdlCh6TxErr = 0x20000000U | uint32_t(flushErr ? flushErr : rmErr);
+        }
+    }
+    awdlCh6TxTplUS = 0;
+}
+
+// one sync frame at the start of each channel-6 session, built fresh, while enough of it is left.
+void ItlIwx::
+awdlCh6TxSend(struct iwx_softc *sc, uint64_t nowUS)
+{
+#if defined(ITL_AWDL_NATIVE)
+    struct ieee80211com *ic = &sc->sc_ic;
+    const int gen = sc->sc_generation;
+    if (!awdlSchedCh6Tx || awdlCh6TxOff || !awdlCh6TxStaAdded || awdlCh6TxGen != gen || awdlCh6TxQueue < 0 ||
+        awdlCh6TxQueue >= int(nitems(sc->txq)) || !awdlSchedCh6Added || awdlSchedCh6Gen != gen || awdlStopping ||
+        !awdlCoexAdded || !awdlCoexTxStaAdded || awdlCoexTxHalted || !awdlCoexAddrApplied ||
+        ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss)
+        return;
+    if (!awdlSchedSpActive || !awdlSchedSpStartUS || awdlSchedSpMacId != kAwdlSchedCh6MacId ||
+        awdlCh6TxServedSessionUS == awdlSchedSpStartUS)
+        return;
+    awdlCh6TxServedSessionUS = awdlSchedSpStartUS;
+    ++awdlCh6TxSessions;
+    if (awdlSchedSpStartUS + uint64_t(awdlSchedSpCurDurTU) * 1024 < nowUS + kAwdlCh6TxMinLeftUS) {
+        ++awdlCh6TxNoTime;
+        return;
+    }
+    if (sc->txq[awdlCh6TxQueue].queued) {
+        ++awdlCh6TxBusy;
+        return;
+    }
+    // The firmware's regulatory decision stands: nothing is started on 6 where it marks the channel passive (no IR),
+    // DFS, no-adhoc or inactive. Its own check; the listener's also requires the listener's own channel
+    // (refused every session with reason 0x20 and overwrote the listener's refusal record).
+    {
+        const unsigned ch = kAwdlSchedCh6Channel;
+        const auto &c = ic->ic_channels[ch];
+        const uint32_t reason = (!c.ic_freq ? 1U : 0U) | (awdlCoexNoIr(ic, ch) ? 2U : 0U) |
+            ((c.ic_flags & IEEE80211_CHAN_DFS) ? 4U : 0U) | ((c.ic_flags & IEEE80211_CHAN_NOADHOC) ? 8U : 0U) |
+            (!isset(ic->ic_chan_active, ch) ? 16U : 0U);
+        if (reason) {
+            awdlCh6TxRefused = reason;
+            ++awdlCh6TxRefusedN;
+            return;
+        }
+    }
+    mbuf_t packet = nullptr;
+    const uint64_t tplUS = itlAWDLTemplateChangeUS;
+    const uint64_t buildUS = awdlUptimeUS();
+    // the one frame of a channel-6 session is the MI, where macOS's bitmap allows the slot.
+    bool forceMI = false;
+    if (awdlSchedMiFirst) {
+        if (awdlMiSlotAllowed(buildUS)) {
+            forceMI = true;
+            ++awdlMiFirst6;
+        } else {
+            ++awdlMiBlocked6;
+        }
+    }
+    itlAWDLForceMI = forceMI;
+    const IOReturn built = itlAWDLBuildSyncProbe(getController(), &packet, buildUS);
+    itlAWDLForceMI = 0;
+    const bool builtMI = built == kIOReturnSuccess && itlAWDLLastBuildMI;
+    if (built != kIOReturnSuccess || !packet || mbuf_len(packet) < 24) {
+        ++awdlCh6TxBuildFail;
+        if (packet)
+            mbuf_freem(packet);
+        return;
+    }
+    ++awdlCh6TxBuilt;
+    // Only frames from the address the listener already uses (macOS's awdl0 address).
+    if (memcmp(static_cast<const uint8_t *>(mbuf_data(packet)) + 10, awdlCoexAddrInFirmware, 6)) {
+        ++awdlCh6TxBuildFail;
+        mbuf_freem(packet);
+        return;
+    }
+    awdlSyncFrameStamp(packet, kAwdlSchedCh6Channel);
+    auto *node = ieee80211_ref_node(ic->ic_bss);
+    awdlCh6TxSending = true;
+    const int err = iwx_tx(sc, packet, node, EDCA_AC_BE, awdlCh6TxQueue);
+    awdlCh6TxSending = false;
+    if (err) {
+        ieee80211_release_node(ic, node);
+        ++awdlCh6TxSubmitErr;
+        return;
+    }
+    ++awdlCh6TxSubmitted;
+    awdlCh6TxTplUS = builtMI ? tplUS : 0;   // only an MI carries the services
+    if (builtMI) {
+        ++awdlMiOut6;
+        if (tplUS > awdlMiDueServedUS) {
+            ++awdlMiNowSent6;
+            awdlMiDueServedUS = tplUS;
+        }
+    }
+#endif
+}
+
+// decide, from the coex TX task (every 113 ms), what the follower does next. Called only with no
+// session running or awaited, the listener on its own channel and the probe not stopped.
+// -itlschedsecond: retune the listener's own PHY context to `channel` (the second channel, at 20 MHz) or back to the
+// listener's home channel (at its own width). True when the PHY is on `channel` after the call. Only the PHY
+// changes; the listener's channel, MAC, stations and sessions stay. A failed command leaves the context's channel
+// unknown, as a failed move does: nothing more is retuned in this generation (awdlCoexPhyUncertainGen).
+bool ItlIwx::
+awdlSchedSecondRetune(struct iwx_softc *sc, unsigned channel)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_phy_ctxt *own = &sc->sc_phyctxt[kAwdlCoexPhyId];
+    const int gen = sc->sc_generation;
+    const uint32_t token = awdlCoexToken;
+    if (!awdlCoexAdded || !awdlCoexMultiActive || awdlCoexGeneration != gen || !awdlCoexOwnChan ||
+        !own->channel || !channel || channel >= nitems(ic->ic_channels) || awdlCoexTxHalted ||
+        awdlCoexPhyUncertainGen == gen || awdlCoexMovePending || awdlSchedSecondSwitching ||
+        awdlSchedSpActive || awdlSchedSpAwaitStart || awdlCoexStationTransitionGen == gen)
+        return false;
+    const bool home = channel == unsigned(ieee80211_chan2ieee(ic, awdlCoexOwnChan));
+    struct ieee80211_channel *target = home ? awdlCoexOwnChan : &ic->ic_channels[channel];
+    if (own->channel == target) {
+        if (home)
+            awdlSchedSecondTuned = nullptr;
+        awdlSchedSecondSwitching = false;
+        awdlSchedSecondDraining = false;
+        return true;
+    }
+    // Keep firmware regulatory restrictions intact. A rejected away channel does not prevent returning home.
+    // Use the same firmware-map policy as ordinary listener setup. A passive flag alone is not a refusal
+    // when a beacon hint or the firmware's IR-concurrent permission and current association allow this channel.
+    if (!home && (awdlSchedSecondBootOff || awdlSchedSecondOffGen == gen || !IEEE80211_IS_CHAN_5GHZ(target) ||
+                  !awdlCoexChannelUsable(ic, channel))) {
+        // why, for ITLAWDLSchedSecond: 1 already off this generation, 2 not 5 GHz, 4 not in the channel map,
+        // 8 inactive, 16 no IR (no beacon hint or firmware permission), 32 DFS, 64 no ad hoc,
+        // 128 off for the boot after a failed retune; below, 256 no usable width there, 512 only 20 MHz there
+        // while home is at 80.
+        awdlSchedSecondRefusedCh = channel;
+        awdlSchedSecondRefusedWhy = (awdlSchedSecondBootOff ? 128U : 0U) | (awdlSchedSecondOffGen == gen ? 1U : 0U) |
+            (!IEEE80211_IS_CHAN_5GHZ(target) ? 2U : 0U) | (!target->ic_freq ? 4U : 0U) |
+            (!isset(ic->ic_chan_active, channel) ? 8U : 0U) | (awdlCoexNoIr(ic, channel) ? 16U : 0U) |
+            ((target->ic_flags & IEEE80211_CHAN_DFS) ? 32U : 0U) |
+            ((target->ic_flags & IEEE80211_CHAN_NOADHOC) ? 64U : 0U);
+        awdlSchedSecondRefusedFlags = target->ic_flags;
+        ++awdlSchedSecondRefused;
+        awdlSchedSecondOffGen = gen;
+        awdlSchedSecondDraining = false;
+        awdlSchedSpPublish();
+        return false;
+    }
+    // The width away: the home width, as on a real Mac at 80 MHz on both channels, under the listener's own rules
+    // for that channel beside the station (awdlCoexWidthFor). Narrowing from 80 to 20 MHz under the peers' stations
+    // (set up for 80) asserted the firmware on PHY_CONTEXT_CMD (variant 0); keeping 80 didn't (variant 4). So a
+    // second channel that only allows 20 MHz is skipped while home is at 80, unless itlsecondvar 2 removes the
+    // stations first. Not "off for the generation": what's allowed changes (the overlap rules wait for a session).
+    uint8_t awayWidth = IWX_PHY_VHT_CHANNEL_MODE20;
+    if (!home) {
+        const bool homeWide = awdlCoexOwnWidth == 80;
+        const bool fits = awdlCoexWidthFor(sc, channel, true, &awayWidth, nullptr);
+        const bool narrows = fits && homeWide && awayWidth != IWX_PHY_VHT_CHANNEL_MODE80 &&
+            !(awdlSchedSecondVariant & 2);
+        if (!fits || narrows) {
+            awdlSchedSecondRefusedCh = channel;
+            awdlSchedSecondRefusedWhy = !fits ? 256U : 512U;
+            awdlSchedSecondRefusedFlags = target->ic_flags;
+            ++awdlSchedSecondRefused;
+            awdlSchedSecondDraining = false;
+            return false;
+        }
+        if (!homeWide)
+            awayWidth = IWX_PHY_VHT_CHANNEL_MODE20;   // never wider than home: the stations were set up at 20
+    }
+    // A PHY MODIFY must not carry a home-channel frame onto the other channel. The final iwx_tx guard also
+    // enforces this barrier while firmware waits release the gate. Never flush or free queued frames here.
+    awdlSchedSecondDraining = true;
+    bool queued = awdlCoexInFlight || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq));
+    if (!queued)
+        queued = sc->txq[awdlCoexQueue].queued != 0;
+    bool pausedPass = false;
+    for (const auto &peer : awdlPeers) {
+        if (peer.adding || peer.queueAllocPending || peer.resumePending)
+            queued = true;
+        if (peer.txQueue >= 0 && (peer.txQueue >= int(nitems(sc->txq)) || sc->txq[peer.txQueue].queued)) {
+            // Step 2b (-itlschedsecondtx): a paused peer's station sends nothing (its pause command is queued
+            // ahead of the PHY command), so its frames wait on either channel. Otherwise a peer away from the
+            // listener's channel, paused with frames queued, would hold the listener there.
+            if (awdlSchedSecondTx && peer.added && peer.pause.paused && peer.txQueue < int(nitems(sc->txq)) &&
+                awdlUptimeUS() >= peer.pause.pausedSinceUS + kAwdlSchedSecondPauseSettleUS) {
+                pausedPass = true;
+            } else {
+                if (awdlSchedSecondTx && peer.added && peer.pause.paused)
+                    ++awdlSchedSecondPauseUnsettled;   // paused too recently: waits, as an unpaused queue does
+                queued = true;
+            }
+        }
+    }
+    if (!queued && pausedPass)
+        ++awdlSchedSecondPausedPass;
+    if (queued) {
+        ++awdlSchedSecondBusy;
+        return false;   // completions keep running; the next decision may retry or skip this run
+    }
+    // itlsecondvar 1: the firmware may still hold the last session's time event on a MAC bound to this PHY.
+    if ((awdlSchedSecondVariant & 1) && awdlSchedSpEndedUS && awdlUptimeUS() - awdlSchedSpEndedUS < kAwdlSchedSecondSettleUS) {
+        ++awdlSchedSecondSettleWaits;
+        return false;
+    }
+    // itlsecondvar 2: as the ordinary move does, the peer stations go first (they were set up for this channel).
+    if (awdlSchedSecondVariant & 2) {
+        const int peerErr = awdlCoexBaRemoveAllPeers(sc);
+        if (gen != sc->sc_generation || token != awdlCoexToken || !awdlCoexAdded) {
+            ++awdlSchedSecondStale;
+            return false;
+        }
+        if (peerErr) {
+            awdlSchedSecondLastErr = peerErr;
+            ++awdlSchedSecondErrors;
+            awdlSchedSecondDraining = false;
+            awdlSchedSpPublish();
+            return false;
+        }
+        ++awdlSchedSecondPeerRemovals;
+    }
+    awdlSchedSecondSwitching = true;
+    struct ieee80211_channel *before = own->channel;
+    own->channel = target;
+    awdlCoexPhyWidth = home ? (awdlCoexOwnWidth == 80 ? IWX_PHY_VHT_CHANNEL_MODE80 : IWX_PHY_VHT_CHANNEL_MODE20) :
+        awayWidth;
+    const uint64_t startUS = awdlUptimeUS();
+    const int err = iwx_phy_ctxt_cmd(sc, own, 1, 1, IWX_FW_CTXT_ACTION_MODIFY, 0);
+    awdlCoexPhyWidth = -1;
+    if (gen != sc->sc_generation || token != awdlCoexToken || !awdlCoexAdded || awdlCoexGeneration != gen) {
+        ++awdlSchedSecondStale;
+        if (gen != sc->sc_generation)
+            awdlSchedSecondBootOff = true;   // a firmware restart during the MODIFY: don't try again this boot
+        return false;   // a newer listener owns these globals; its lifecycle reset clears the old barrier
+    }
+    awdlSchedSecondSwitching = false;
+    awdlSchedSecondDraining = false;
+    if (err) {
+        // The PHY state is unknown: listener TX stops until the listener is set up again (normally the firmware
+        // restart that follows). The scheduler itself keeps running after that restart; only this experiment
+        // stays off for the boot, so one failure can't repeat or leave AirDrop without the scheduler.
+        own->channel = before;   // software rollback is not proof that the firmware stayed on this channel
+        awdlCoexPhyUncertainGen = gen;
+        awdlCoexTxHalted = true;
+        awdlSchedSecondBootOff = true;
+        awdlSchedSecondOffGen = gen;
+        awdlSchedSecondLastErr = err;
+        ++awdlSchedSecondErrors;
+        awdlSchedSpPublish();
+        return false;
+    }
+    if (awdlSchedSecondVariant & 2) {
+        // the MAC context gets the new channel's rates in the same transition, as after a move
+        const int macErr = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
+        if (gen != sc->sc_generation)
+            return false;
+        if (macErr) {
+            ++awdlSchedSecondMacErrors;
+            awdlSchedSecondLastErr = macErr;
+        }
+    }
+    awdlSchedSecondTuned = home ? nullptr : target;
+    if (home)
+        ++awdlSchedSecondHome;
+    else
+        ++awdlSchedSecondAway;
+    const uint64_t took = awdlUptimeUS() - startUS;
+    awdlSchedSecondTookSumUS += took;
+    if (took > awdlSchedSecondTookMaxUS)
+        awdlSchedSecondTookMaxUS = took;
+    awdlSchedSpPublish();
+    return true;
+}
+
+void ItlIwx::
+awdlSchedFollowPlan(struct iwx_softc *sc, uint64_t nowUS)
+{
+    if (awdlSchedSecondSwitching)
+        return;
+    const int decisionGen = sc->sc_generation;
+    const uint32_t decisionToken = awdlCoexToken;
+    uint32_t decisionPlan = 0;
+    if (awdlSchedAwdlOff()) {
+        // macOS has AWDL off; an armed send finds this too and is dropped as stale.
+        ++awdlSchedOffSkips;
+        if (awdlSchedSecondTuned || awdlSchedSecondDraining)
+            (void)awdlSchedSecondRetune(sc, awdlCoexChannel);
+        return;
+    }
+    const bool requestPending = awdlSchedFollowArmed && awdlSchedFollowArmedGen == sc->sc_generation;
+    if (!requestPending)
+        awdlSchedFollowArmed = false;
+    awdlSchedSpTargetMac = kAwdlCoexMacId;   // the 149 handle unless channel 6's run comes first
+    ItlAWDL::FollowDecision d;
+    bool secondRun = false;   // d is a run on the second channel (-itlschedsecond)
+    {
+        // the election, then macOS's plan on the elected clock.
+        ItlAWDL::Clock planClock = ItlAWDL::ownClock();
+        if (awdlSchedClock && itlAWDLSelfKnown && awdlCoexAddrKnown) {
+            ItlAWDL::ElectionResult r;
+            if (awdlSchedElectionApple) {
+                // IO80211's internal thresholds for what it sends the chip: -70 -> -65/-45, -78 -> -78/-58.
+                ItlAWDL::AppleElectionInputs in{};
+                in.selfMetric = itlAWDLSelfMetric;
+                in.selfCounter = itlAWDLSelfCounter;
+                const int32_t fromMacOS = itlAWDLElectionRssiFromMacOS;
+                const bool relaxed = fromMacOS && fromMacOS <= -78;
+                in.minRssi5Dbm = awdlSchedElectionMinRssi ? awdlSchedElectionMinRssi : relaxed ? -78 : -65;
+                in.hostEdgeDbm = relaxed ? -58 : -45;
+                in.haveElectionId = itlAWDLSelfElectionIdKnown;
+                in.electionId = itlAWDLSelfElectionId;
+                r = awdlSchedElection.runApple(awdlCoexAddr, in, nowUS);
+                awdlSchedElectionLastApple = r;
+            } else {
+                r = awdlSchedElection.run(awdlCoexAddr, itlAWDLSelfMetric, itlAWDLSelfCounter, nowUS,
+                                          awdlSchedElectionMinRssi);
+            }
+            awdlSchedElectionWeakSkips += r.weakSkipped ? 1 : 0;
+            if (awdlSchedFollowMacOS) {
+                // macOS's choice, copied without tearing; used when it names us or a peer heard here.
+                ItlAWDL::MacOSElectionChoice choice{};
+                const uint32_t v = itlAWDLMacChoiceVersion;
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                memcpy(&choice, &itlAWDLMacChoice, sizeof(choice));
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (v && !(v & 1) && v == itlAWDLMacChoiceVersion) {
+                    awdlSchedMacOSLast = choice;
+                    bool resolved = false;
+                    const ItlAWDL::ElectionResult m = awdlSchedElection.runMacOS(awdlCoexAddr, choice, nowUS, &resolved,
+                                                                                         itlAWDLSelfCounter);
+                    if (resolved) {
+                        if (m.following != r.following || memcmp(m.sync, r.sync, 6))
+                            ++awdlSchedMacOSDisagree;   // where our own rules would have chosen differently
+                        ItlAWDL::ElectionResult kept = m;
+                        kept.weakSkipped = r.weakSkipped;   // the diagnostics of our own run stay visible
+                        kept.legacySkipped = r.legacySkipped;
+                        kept.idSkipped = r.idSkipped;
+                        kept.badAwSkipped = r.badAwSkipped;
+                        kept.olderSkipped = r.olderSkipped;
+                        kept.loopSkipped = r.loopSkipped;
+                        r = kept;
+                        ++awdlSchedMacOSUsed;
+                    } else {
+                        ++awdlSchedMacOSFallback;
+                    }
+                } else {
+                    ++awdlSchedMacOSFallback;
+                }
+            }
+            if (memcmp(r.master, awdlSchedElectionNow.master, 6) || memcmp(r.sync, awdlSchedElectionNow.sync, 6))
+                ++awdlSchedElectionChanges;
+            awdlSchedElectionNow = r;
+            awdlSchedElectionRunUS = nowUS;
+            if (r.clockValid) {
+                planClock = r.clock;
+                ++awdlSchedElectionClocked;
+            }
+        }
+        awdlSchedPlanClockNow = planClock;
+        // macOS's plan, copied without tearing: the version is even and unchanged across the copy.
+        uint8_t plan[16];
+        const uint32_t before = itlAWDLPlanVersion;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const bool usable = before && !(before & 1) && before == itlAWDLPlanVersion;
+        decisionPlan = usable ? before : 0;
+        if (before && !usable)
+            ++awdlSchedPlanTorn;
+        if (usable && before != awdlSchedPlanVersionSeen) {
+            awdlSchedPlanVersionSeen = before;
+            memcpy(awdlSchedPlanLast, plan, sizeof(plan));
+            ItlAWDL::planCounts(plan, uint8_t(awdlCoexChannel), uint8_t(awdlSchedSpStation), &awdlSchedPlanListener,
+                                &awdlSchedPlanStation, &awdlSchedPlanOther);
+            awdlSchedSpPublish();
+        }
+        // AW extension into 0 entries while AWDL data flows (see awdlSchedExtend).
+        uint8_t listenerPlan[16];
+        memcpy(listenerPlan, plan, sizeof(listenerPlan));
+        if (awdlSimMacChan && awdlSimMacChan == awdlCoexChannel) {
+            // itlsimmacchan (test only): macOS's own AirDrop entries (its secondary master, else the plan's most
+            // named 5 GHz channel other than the station's) run on the simulated channel, so its slots get sessions.
+            unsigned real = itlAWDLReqSecondaryMaster >= 36 && itlAWDLReqSecondaryMaster <= 177 ? itlAWDLReqSecondaryMaster : 0;
+            if (!real) {
+                unsigned best = 0;
+                for (unsigned n = 0; n < 16; ++n) {
+                    unsigned cnt = 0;
+                    if (plan[n] < 36 || plan[n] == awdlSchedSpStation) continue;
+                    for (unsigned m = 0; m < 16; ++m) cnt += plan[m] == plan[n];
+                    if (cnt > best) { best = cnt; real = plan[n]; }
+                }
+            }
+            for (unsigned n = 0; real && n < 16; ++n)
+                if (listenerPlan[n] == real)
+                    listenerPlan[n] = uint8_t(awdlSimMacChan);
+        }
+        // #122 (awdlSchedSub): macOS's entries on its unusable channel run on the listener's.
+        if (!awdlSimMacChan && ItlAWDL::substitutePlan(listenerPlan, awdlSchedSubst, awdlCoexChannel))
+            ++awdlSchedSubTicks;
+        const bool shared = awdlSchedSharedChannel;
+        if (shared)
+            memset(listenerPlan, 0, sizeof(listenerPlan));   // the radio is on the listener's channel already
+        // -itlschedsecond: the runs on macOS's second 5 GHz channel (or the simulated one), before the AW extension
+        // so it never extends the home channel into them.
+        uint8_t secondPlan[16] = {};
+        unsigned second = 0;
+        if (awdlSchedSecond && usable && !shared && awdlSchedSecondOffGen != sc->sc_generation)
+            second = ItlAWDL::secondChannelPlan(listenerPlan, awdlCoexChannel, awdlSchedSpStation,
+                                                awdlPlanMix.now.second, awdlSimSecondChan, awdlSimSecondMask,
+                                                secondPlan);
+        if (second != awdlSchedSecondNow) {
+            awdlSchedSecondNow = second;
+            awdlSchedSpPublish();
+        }
+        const bool scanActive = (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) ||
+            (sc->sc_ic.ic_flags & IEEE80211_F_BGSCAN)
+#ifdef AIRPORT_WCL
+            || sc->sc_ic.ic_wcl_scan_requested
+#endif
+            ;
+        if (usable && awdlSchedExtend && !shared) {
+            const uint32_t rx = awdlCoexAwdlData, tx = awdlCoexDataTx;
+            if (rx != awdlSchedExtLastRx || tx != awdlSchedExtLastTx) {
+                awdlSchedExtLastRx = rx;
+                awdlSchedExtLastTx = tx;
+                awdlSchedExtActiveUS = nowUS;
+            }
+            const uint8_t ours = uint8_t(awdlCoexChannel);
+            if (ours && awdlSchedExtActiveUS && nowUS - awdlSchedExtActiveUS < kAwdlSchedExtHoldUS && !scanActive) {
+                ++awdlSchedExtActiveTicks;
+                awdlSchedExtSlots += ItlAWDL::extendListenerPlan(listenerPlan, ours, uint8_t(awdlSchedSpStation), false);
+                memcpy(awdlSchedExtPlan, listenerPlan, sizeof(awdlSchedExtPlan));
+                awdlSchedExtPlanUS = nowUS;
+            } else {
+                if (scanActive)
+                    awdlSchedExtPlanUS = 0;   // don't advertise stale extended slots while a scan owns the 0 entries
+                ++awdlSchedExtIdleTicks;
+            }
+        }
+        d = ItlAWDL::followDecidePlan(usable || shared ? &listenerPlan : nullptr, uint8_t(awdlCoexChannel), nowUS,
+                                      awdlSchedFollowLastDutyUS, planClock, awdlSchedLeadUS);
+        awdlSchedSpTargetMac = kAwdlCoexMacId;
+        // channel 6's plan = macOS's channel-6 entries plus the peer's, where macOS's entry isn't our listener's.
+        uint8_t ch6Plan[16];
+        memcpy(ch6Plan, plan, sizeof(ch6Plan));
+        unsigned ch6PeerAdded = 0;
+        const bool ch6Allowed = ItlAWDL::ch6SessionAllowed(
+            awdlSchedCh6 && awdlSchedCh6Added && awdlSchedCh6Gen == sc->sc_generation,
+            uint8_t(awdlSchedSpStation), kAwdlSchedCh6Channel);
+        if (awdlSchedCh6Peer && usable && ch6Allowed && awdlCoexPeer5GUS && nowUS - awdlCoexPeer5GUS < kAwdlSchedCh6PeerFreshUS) {
+            for (unsigned n = 0; n < 16; ++n)
+                if (awdlCoexPeerSeq[n] == kAwdlSchedCh6Channel && ch6Plan[n] != kAwdlSchedCh6Channel &&
+                    ch6Plan[n] != uint8_t(awdlCoexChannel)) {
+                    ch6Plan[n] = kAwdlSchedCh6Channel;
+                    ++ch6PeerAdded;
+                }
+            ++awdlSchedCh6PeerDecisions;
+            awdlSchedCh6PeerSlotsAdded += ch6PeerAdded;
+        }
+        if (usable && ch6Allowed) {
+            // channel 6's runs too; the run that starts first wins (one session at a time).
+            const ItlAWDL::FollowDecision d6 = ItlAWDL::followDecidePlan(&ch6Plan, kAwdlSchedCh6Channel, nowUS,
+                                                                        awdlSchedFollowLastDutyUS, planClock,
+                                                                        awdlSchedLeadUS);
+            const auto startOf = [&](const ItlAWDL::FollowDecision &x) {
+                return x.action == ItlAWDL::FollowAction::SendNow ? nowUS :
+                       x.action == ItlAWDL::FollowAction::Arm ? x.sendAtUS : ~0ULL;
+            };
+            if (startOf(d6) < startOf(d)) {
+                d = d6;
+                awdlSchedSpTargetMac = kAwdlSchedCh6MacId;
+                if (ch6PeerAdded && d6.runStartUS) {   // a run the peer's sequence added
+                    const uint32_t e = ItlAWDL::clockEawAt(planClock, d6.runStartUS + 1, nullptr);
+                    if (plan[e % 16] != kAwdlSchedCh6Channel)
+                        ++awdlSchedCh6PeerRuns;
+                }
+            }
+        }
+        if (second) {
+            // the second channel's runs too, on the listener's handle; the run that starts first wins.
+            const ItlAWDL::FollowDecision d2 = ItlAWDL::followDecidePlan(&secondPlan, uint8_t(second), nowUS,
+                                                                        awdlSchedFollowLastDutyUS, planClock,
+                                                                        awdlSchedLeadUS);
+            const auto startOf = [&](const ItlAWDL::FollowDecision &x) {
+                return x.action == ItlAWDL::FollowAction::SendNow ? nowUS :
+                       x.action == ItlAWDL::FollowAction::Arm ? x.sendAtUS : ~0ULL;
+            };
+            if (startOf(d2) < startOf(d)) {
+                d = d2;
+                awdlSchedSpTargetMac = kAwdlCoexMacId;
+                secondRun = true;
+            }
+        }
+        // end early when the next run (either channel) starts within the lead of this one's end.
+        if (awdlSchedHandover && usable &&
+            (d.action == ItlAWDL::FollowAction::SendNow || d.action == ItlAWDL::FollowAction::Arm) && d.endUS) {
+            uint64_t nextStart = ~0ULL;
+            ItlAWDL::FollowRun nr{};
+            if (ItlAWDL::nextPlanRun(listenerPlan, uint8_t(awdlCoexChannel), d.endUS, planClock, &nr) &&
+                nr.startUS >= d.endUS)
+                nextStart = nr.startUS;
+            if (ch6Allowed &&
+                ItlAWDL::nextPlanRun(ch6Plan, kAwdlSchedCh6Channel, d.endUS, planClock, &nr) && nr.startUS >= d.endUS &&
+                nr.startUS < nextStart)
+                nextStart = nr.startUS;
+            if (second && ItlAWDL::nextPlanRun(secondPlan, uint8_t(second), d.endUS, planClock, &nr) &&
+                nr.startUS >= d.endUS && nr.startUS < nextStart)
+                nextStart = nr.startUS;
+            if (nextStart != ~0ULL && nextStart - d.endUS < awdlSchedLeadUS) {
+                const uint64_t want = nextStart > awdlSchedLeadUS ? nextStart - awdlSchedLeadUS : 0;
+                const uint64_t from = d.action == ItlAWDL::FollowAction::Arm ? d.sendAtUS : nowUS;
+                if (want > from && want - from >= ItlAWDL::kFollowMinRunUS && want < d.endUS) {
+                    awdlSchedHandoverTrimSumUS += d.endUS - want;
+                    d.endUS = want;
+                    ++awdlSchedHandoverTrims;
+                } else {
+                    ++awdlSchedHandoverSkipped;
+                }
+            }
+        }
+    }
+    if (awdlSchedSpActive || awdlSchedSpAwaitStart || requestPending)
+        return;   // clocks above stay current even while the timer owns the next request
+    // -itlschedsecond: the listener's PHY goes to the run's channel before its session is asked for (no session runs
+    // now: one at a time), and home for anything else on the listener's handle. Channel 6's runs use their own PHY.
+    if (d.action != ItlAWDL::FollowAction::Arm && awdlSchedSecond &&
+        (secondRun || awdlSchedSecondTuned || awdlSchedSecondDraining) &&
+        awdlSchedSpTargetMac != kAwdlSchedCh6MacId) {
+        const bool away = secondRun && d.action == ItlAWDL::FollowAction::SendNow;
+        if (!awdlSchedSecondRetune(sc, away ? awdlSchedSecondNow : awdlCoexChannel))
+            return;   // tried again on the next tick (or off for this generation)
+        if (decisionGen != sc->sc_generation || decisionToken != awdlCoexToken ||
+            (decisionPlan && decisionPlan != itlAWDLPlanVersion) || awdlSchedPaused || awdlSchedAwdlOff() ||
+            awdlCoexStationTransitionGen == sc->sc_generation || awdlCoexTxHalted) {
+            ++awdlSchedSecondStale;
+            return;
+        }
+        if (away)
+            ++awdlSchedSecondRuns;
+    }
+    switch (d.action) {
+    case ItlAWDL::FollowAction::SendNow: {
+        const uint32_t tu = ItlAWDL::followDurationTU(awdlUptimeUS(), d.endUS);
+        awdlSchedSpRunStartUS = d.runStartUS;
+        if (tu && awdlSchedSpSend(sc, tu) == 0) {
+            awdlSchedSpPlannedEndUS = d.endUS;
+            ++awdlSchedFollowAligned;
+            awdlSchedFollowEntries += d.entries;
+        }
+        break;
+    }
+    case ItlAWDL::FollowAction::Arm:
+        awdlSchedFollowArmedMac = awdlSchedSpTargetMac;
+        awdlSchedFollowArmedChannel = secondRun ? awdlSchedSecondNow : awdlCoexChannel;
+        awdlSchedFollowArmedToken = decisionToken;
+        awdlSchedFollowArmedPlan = decisionPlan;
+        awdlSchedFollowArmedClock = awdlSchedPlanClockNow;
+        awdlSchedFollowArmed = true;
+        awdlSchedFollowArmedGen = sc->sc_generation;
+        awdlSchedFollowSendAtUS = d.sendAtUS;
+        awdlSchedFollowEndUS = d.endUS;
+        awdlSchedFollowArmedRunStartUS = d.runStartUS;
+        awdlSchedFollowEntries += d.entries;
+        ++awdlSchedFollowArms;
+        timeout_add_usec(&awdlSchedFollowTimer, int(d.sendAtUS - nowUS));
+        break;
+    case ItlAWDL::FollowAction::Duty:
+        awdlSchedSpRunStartUS = 0;   // not a plan run
+        if (awdlSchedSpSend(sc, ItlAWDL::kFollowDutyTU) == 0) {
+            ++awdlSchedFollowDuty;
+            awdlSchedFollowLastDutyUS = nowUS;
+        }
+        break;
+    case ItlAWDL::FollowAction::None:
+        break;
+    }
+}
+
+void ItlIwx::
+awdlSchedFollowTimeout(void *arg)
+{
+    if (!awdlStopping)
+        task_add(systq, &awdlSchedFollowTaskEntry);
+}
+
+// The armed send, in the command gate. It goes only if nothing changed since it was armed: same firmware
+// generation, the probe still running, no session running or awaited, and enough of the run left.
+void ItlIwx::
+awdlSchedFollowTask(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (awdlStopping || !that->getMainWorkLoop() || !that->getMainCommandGate())
+        return;
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                awdlSchedFollowTask(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (awdlStopping || !awdlSchedFollowArmed)
+        return;
+    const int requestGen = awdlSchedFollowArmedGen;
+    const uint32_t requestToken = awdlSchedFollowArmedToken, requestPlan = awdlSchedFollowArmedPlan;
+    const uint32_t requestMac = awdlSchedFollowArmedMac;
+    const unsigned requestChannel = awdlSchedFollowArmedChannel;
+    const uint64_t requestEndUS = awdlSchedFollowEndUS, requestSendUS = awdlSchedFollowSendAtUS;
+    const uint64_t requestRunUS = awdlSchedFollowArmedRunStartUS;
+    const ItlAWDL::Clock requestClock = awdlSchedFollowArmedClock;
+    awdlSchedFollowArmed = false;
+    ++awdlSchedFollowFired;
+    const uint64_t now = awdlUptimeUS();
+    uint32_t tu = ItlAWDL::followDurationTU(now, requestEndUS);
+    // -itlschedsecond: a run on the second channel is dropped if the elected clock moved it (another master, or more
+    // than drift since it was armed). The clock is re-anchored on every frame heard from the master, so an exact
+    // match dropped most runs, home ones included; home runs need no retune and are timed as without the flag.
+    const bool secondRequest = awdlSchedSecond && requestMac != kAwdlSchedCh6MacId && requestChannel != awdlCoexChannel;
+    const bool clockMoved = secondRequest &&
+        !ItlAWDL::clockSameWithin(requestClock, awdlSchedPlanClockNow, kAwdlSchedSecondClockToleranceUS);
+    const bool planMoved = requestGen != sc->sc_generation || requestToken != awdlCoexToken ||
+        requestPlan != itlAWDLPlanVersion;
+    const bool busy = awdlSchedSpActive || awdlSchedSpAwaitStart || awdlCoexMovePending;
+    const bool state = awdlSchedPaused || awdlCoexTxHalted || sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+        awdlCoexStationTransitionGen == sc->sc_generation || awdlSchedSpOff || !awdlCoexMultiActive ||
+        awdlSchedAwdlOff() || (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+    if (planMoved || clockMoved || busy || state || !tu) {
+        if (awdlSchedAwdlOff())
+            ++awdlSchedOffStale;
+        ++awdlSchedFollowStale;
+        ++(planMoved ? awdlSchedFollowStalePlan : clockMoved ? awdlSchedFollowStaleClock :
+           busy ? awdlSchedFollowStaleBusy : state ? awdlSchedFollowStaleState : awdlSchedFollowStaleLate);
+        awdlSchedSecondDraining = false;
+        awdlSchedSpPublish();
+        return;
+    }
+    if (awdlSchedSecond && requestMac != kAwdlSchedCh6MacId) {
+        if (!that->awdlSchedSecondRetune(sc, requestChannel)) {
+            // Queues may still be draining; recompute the run on the regular tick instead of sending on the old PHY.
+            ++awdlSchedFollowStale;
+            return;
+        }
+        // MODIFY can sleep: recheck the run and listener after it, and calculate duration from the new time.
+        tu = ItlAWDL::followDurationTU(awdlUptimeUS(), requestEndUS);
+        if (!tu || requestGen != sc->sc_generation ||
+            requestToken != awdlCoexToken || requestPlan != itlAWDLPlanVersion ||
+            (secondRequest &&
+             !ItlAWDL::clockSameWithin(requestClock, awdlSchedPlanClockNow, kAwdlSchedSecondClockToleranceUS)) ||
+            awdlCoexTxHalted || awdlSchedPaused || awdlSchedAwdlOff() ||
+            awdlCoexStationTransitionGen == sc->sc_generation) {
+            ++awdlSchedSecondStale;
+            return;
+        }
+    }
+    const uint64_t late = now > requestSendUS ? now - requestSendUS : 0;
+    ++awdlSchedFollowLateN;
+    awdlSchedFollowLateSumUS += late;
+    if (late > awdlSchedFollowLateMaxUS)
+        awdlSchedFollowLateMaxUS = late;
+    awdlSchedSpTargetMac = requestMac;   // the run's own handle
+    awdlSchedSpRunStartUS = requestRunUS;
+    if (that->awdlSchedSpSend(sc, tu) == 0) {
+        ++awdlSchedFollowAligned;
+        awdlSchedSpPlannedEndUS = requestEndUS;
+    }
+}
+
+void ItlIwx::
+awdlCoexRetarget(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    // A scheduled excursion is not a new home-channel choice. Do not tear down peers or the listener while
+    // the follower owns its PHY/session, including the firmware wait that releases the gate.
+    if (awdlSchedSecondOwnsPhy())
+        return;
+    if (!awdlCoexMultiActive || !awdlCoexAdded || awdlCoexGeneration != gen || awdlCoexAddingGen == gen ||
+        awdlCoexRemovingGen == gen || awdlCoexPhyUncertainGen == gen || awdlCoexBrokenGeneration == gen ||
+        awdlStopping) {
+        awdlCoexMovePending = false;
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_phy_ctxt *own = &sc->sc_phyctxt[kAwdlCoexPhyId];
+    uint8_t width = IWX_PHY_VHT_CHANNEL_MODE20;
+    const int want = awdlCoexPickOwn(sc, &width);
+    const int have = awdlCoexOwnChan ? ieee80211_chan2ieee(ic, awdlCoexOwnChan) : 0;
+    const int haveWidth = awdlCoexOwnWidth;
+    // The scheduler stopped (or isn't running in this generation) while the listener uses the overlap exception at
+    // 80 MHz: going back to 20 MHz on the same channel is a safety step, so it skips the settle, quiet and cooldown
+    // waits below. The drain, peer removal and command checks after them still apply.
+    const bool safetyNarrowing = awdlSched80 && awdlSchedSp && !awdlSchedOverlapReady(gen) && want > 14 &&
+        want == have && haveWidth == 80 && width == IWX_PHY_VHT_CHANNEL_MODE20;
+    // Same channel and the same width: nothing to do. 20 MHz and 80 MHz on one channel are different choices.
+    const uint64_t now = awdlUptimeUS();
+    {
+        // What decided the choice's width (ITLAWDLCoexWidth): the same inputs awdlCoexWidthFor reads.
+        AwdlCoexWidthNote &n = awdlCoexWidthNote;
+        n.want = uint8_t(want > 0 && want < 256 ? want : 0);
+        n.wantWidth = width == IWX_PHY_VHT_CHANNEL_MODE80 ? 80 : 20;
+        n.overlap = 0;
+        n.blockUsable = 0;
+        n.vht80 = false;
+        if (want > 14 && want < 256) {
+            uint8_t w = 0;
+            (void)awdlCoexWidthFor(sc, unsigned(want), true, &w, &n.overlap);
+            const unsigned f = awdlCoex80BlockFirst(unsigned(want));
+            for (unsigned i = 0; f && i < 4; ++i)
+                if (awdlCoexChannelUsable(ic, f + 4 * i))
+                    n.blockUsable |= uint8_t(1U << i);
+            n.vht80 = ic->ic_channels[want].ic_flags & IEEE80211_CHAN_VHT80;
+        }
+        n.schedReady = awdlSchedOverlapReady(gen);
+        n.sched80 = awdlSched80;
+        n.failed80 = awdlCoexWide80FailedGen == gen;
+    }
+    auto noteWait = [&](const char *why) {
+        if (awdlCoexWidthNote.wait != why) {
+            awdlCoexWidthNote.wait = why;
+            awdlCoexWidthNote.waitSinceUS = now;
+        }
+    };
+    // 20 -> 80 MHz on the channel the listener is already on (AWDLListenerWidth.hpp): a short settle and gap only.
+    const bool widening = want == have && haveWidth == 20 && width == IWX_PHY_VHT_CHANNEL_MODE80;
+    if (!want || (want == have && (width == IWX_PHY_VHT_CHANNEL_MODE80) == (haveWidth == 80))) {
+        noteWait("none");
+        if (awdlCoexSettleWant) {
+            ++awdlCoexMovesSettleDropped;
+            awdlCoexSettleWant = 0;
+        }
+        awdlCoexMovePending = false;
+        return;
+    }
+    // From one usable 5 GHz channel to another (44 and 149), only on a choice that held for
+    // kAwdlCoexMoveSettleUS and not within kAwdlCoexMoveQuietUS of AWDL data (#68). The choice follows the
+    // last channel sequence heard from any nearby device, which can alternate every few seconds, and each
+    // move also drops the block-ack peer, so a transfer was cut off by the next one. A channel the map
+    // withdrew, and moves to or from 6, aren't held.
+    // Not held when the peer never comes to the channel the listener is on (no slot names it, its Wi-Fi slots
+    // included) and does come to the new one: staying helps nobody (a 44-only phone heard while on 149, #35).
+    const bool peerSeqFresh = awdlCoexPeer5G && now - awdlCoexPeer5GUS < kAwdlCoexPeer5GLifeUS;
+    const bool haveUnvisited = peerSeqFresh && have > 0 && have <= 255 &&
+        !awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(have)) && awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(want));
+    if (haveUnvisited && awdlCoexSettleWant)
+        awdlCoexSettleWant = 0;
+    if (!safetyNarrowing && !haveUnvisited && !awdlCoexMovePending && want != 6 && have && have != 6 &&
+        awdlCoexChannelUsable(ic, unsigned(have))) {
+        // A choice from an earlier listener (another generation) starts over.
+        if (want != awdlCoexSettleWant || width != awdlCoexSettleWidth || awdlCoexSettleGen != gen) {
+            if (awdlCoexSettleWant)
+                ++awdlCoexMovesSettleDropped;
+            awdlCoexSettleWant = want;
+            awdlCoexSettleWidth = width;
+            awdlCoexSettleSinceUS = now;
+            awdlCoexSettleGen = gen;
+        }
+        const ItlAWDL::MoveWait wait = ItlAWDL::moveWait(widening, now, awdlCoexSettleSinceUS, awdlCoexLastDataUS,
+                                                         kAwdlCoexMoveSettleUS, kAwdlCoexMoveQuietUS);
+        if (wait != ItlAWDL::MoveWait::None) {
+            noteWait(ItlAWDL::moveWaitName(wait));
+            return;
+        }
+    }
+    awdlCoexSettleWant = 0;
+    // Up to 5 GHz (149 or 44) at most every 10 s; back to 6 at once.
+    if (!safetyNarrowing && want != 6 && awdlCoexLastMoveUS && now - awdlCoexLastMoveUS < 10000000ULL) {
+        noteWait("10 s since the last move");
+        awdlCoexMovePending = false;
+        return;
+    }
+    // Nothing new is submitted from here (the eligibility guard refuses while a move is pending), and the
+    // move waits until every sync and data descriptor has completed. After 2 s the listener's station and
+    // queue are flushed and removed, and the move goes ahead. When that teardown succeeded, a new station and
+    // queue are set up after the move (rebuildAfterDrain); otherwise nothing more is sent this generation.
+    bool drainTornDown = false;
+    auto rebuildIfDrained = [&](ItlAWDL::MoveEnd end) {
+        if (!drainTornDown || gen != sc->sc_generation)
+            return;
+        if (awdlCoexDrainRebuildsGen != gen) {
+            awdlCoexDrainRebuildsGen = gen;
+            awdlCoexDrainRebuildsThisGen = 0;
+        }
+        if (!ItlAWDL::rebuildAfterDrain(true, end, awdlCoexDrainRebuildsThisGen))
+            return;
+        ++awdlCoexDrainRebuildsThisGen;
+        ++awdlCoexDrainRebuilds;
+        // The watchdog tick runs setup, which adds the station, allocates a new queue and lifts the halt.
+        awdlCoexTxSetupTried = 0;
+        awdlCoexMultiState = "move-drain-rebuild";
+    };
+    if (!awdlCoexMovePending) {
+        awdlCoexMovePending = true;
+        awdlCoexMovePendingUS = now;
+    }
+    const bool drained = !awdlCoexInFlight && awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq)) &&
+        sc->txq[awdlCoexQueue].queued == 0;
+    if (!drained) {
+        noteWait("draining sends");
+        if (now - awdlCoexMovePendingUS < 2000000ULL)
+            return;
+        ++awdlCoexMoveDrainTimeouts;
+        awdlCoexMultiState = "move-drain-timeout";
+        // A software halt doesn't stop what the firmware already holds: flush and remove the listener's
+        // station and queue first. If that fails, the firmware may still send on the old channel, so the
+        // listener is quarantined and not moved; a firmware restart clears it. Teardown clears the halt, so it
+        // is set again after, and setup isn't retried while the move runs; a clean teardown lets it run again
+        // once the move ends (rebuildIfDrained).
+        const uint32_t drainTok = awdlCoexToken;
+        const struct ieee80211_node *drainBss = ic->ic_bss;
+        const int flushErr = awdlCoexTxTeardown(sc);
+        if (gen != sc->sc_generation)
+            return;
+        awdlCoexTxHalted = true;
+        awdlCoexTxSetupTried = kAwdlCoexTxSetupTries;
+        if (drainTok != awdlCoexToken || ic->ic_bss != drainBss || !awdlCoexAdded || !awdlCoexMultiActive) {
+            // The listener changed while flushing: this move's decision is stale.
+            awdlCoexMovePending = false;
+            awdlCoexPublish();
+            return;
+        }
+        if (flushErr) {
+            awdlCoexBrokenGeneration = gen;
+            awdlCoexMovePending = false;
+            awdlCoexMultiState = "move-flush-failed";
+            awdlCoexPublish();
+            return;
+        }
+        drainTornDown = true;
+    }
+    // The peer stations were set up for the old channel's width: the peers ask again after the move. If one
+    // can't be removed, its ownership is unknown, so the move waits (BA is quarantined) and TX stays guarded.
+    const uint32_t removeTok = awdlCoexToken;
+    const int peerErr = awdlCoexBaRemoveAllPeers(sc);
+    if (gen != sc->sc_generation)
+        return;
+    if (peerErr || removeTok != awdlCoexToken || !awdlCoexAdded) {
+        awdlCoexMovePending = false;
+        if (peerErr)
+            awdlCoexMultiState = "move-peer-remove-failed";
+        awdlCoexPublish();
+        return;
+    }
+    const uint32_t tok = awdlCoexToken;
+    // Re-decide after any wait above: the map may have changed again.
+    {
+        uint8_t again = IWX_PHY_VHT_CHANNEL_MODE20;
+        if (awdlCoexPickOwn(sc, &again) != want || again != width) {
+            awdlCoexMovePending = false;
+            rebuildIfDrained(ItlAWDL::MoveEnd::Untouched);
+            awdlCoexPublish();
+            return;
+        }
+    }
+    struct ieee80211_channel *before = own->channel;
+    own->channel = &ic->ic_channels[want];
+    awdlCoexPhyWidth = width;
+    const int err = iwx_phy_ctxt_cmd(sc, own, 1, 1, IWX_FW_CTXT_ACTION_MODIFY, 0);
+    awdlCoexPhyWidth = -1;
+    awdlCoexLastMoveUS = now;
+    if (gen != sc->sc_generation)
+        return;
+    if (err || tok != awdlCoexToken) {
+        // No answer to read, or the listener changed while waiting: the context may be on either channel.
+        // Nothing more is sent this generation.
+        awdlCoexMovePending = false;
+        ++awdlCoexMoveFailures;
+        own->channel = before;
+        awdlCoexPhyUncertainGen = gen;
+        if (width == IWX_PHY_VHT_CHANNEL_MODE80)
+            awdlCoexWide80FailedGen = gen;
+        awdlCoexTxHalted = true;
+        awdlCoexMultiState = "move-uncertain";
+        awdlCoexPublish();
+        return;
+    }
+    ++awdlCoexMoves;
+    if (widening) {
+        ++awdlCoexWidenings;
+        awdlCoexLastWidenUS = now;
+    }
+    noteWait("none");
+    awdlCoexRateStep = 0;
+    awdlCoexRateWindowOK = awdlCoexRateWindowFailed = 0;
+    awdlCoexOwnChan = own->channel;
+    awdlCoexOwnWidth = width == IWX_PHY_VHT_CHANNEL_MODE80 ? 80 : 20;
+    awdlSchedSecondTuned = nullptr;
+    awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+    awdlCoexPeerSchedule.reset();
+    awdlCoexChannel = want;
+    if (awdlCoexTx)
+        awdlFixedChannel = want;
+    // PHY and MAC are one transition: sending resumes only once the MAC context has the new band's rates.
+    const int macErr = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
+    if (gen != sc->sc_generation)
+        return;
+    awdlCoexMovePending = false;
+    if (macErr || tok != awdlCoexToken || !awdlCoexAdded) {
+        ++awdlCoexMoveFailures;
+        awdlCoexTxHalted = true;
+        awdlCoexMultiState = "move-mac-failed";
+    } else {
+        rebuildIfDrained(ItlAWDL::MoveEnd::Moved);
+    }
+    awdlCoexPublish();
+}
+
+// Adds or removes the probe's listener. The binding always keeps the station first, so removing the
+// listener leaves exactly what the station had.
+int ItlIwx::
+awdlCoexListener(struct iwx_softc *sc, bool add)
+{
+    const int gen = sc->sc_generation;
+    if (add) {
+        if (awdlCoexStationTransitionGen == gen)
+            return EBUSY;
+        if (awdlCoexBrokenGeneration == gen)
+            return EIO;
+        if (awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN || awdlStopping ||
+            (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+            return ECANCELED;
+    }
+    if (!add) {
+        // Cancellation is not completion: listener/TX setup sleeping in a firmware
+        // command must finish rollback before any listener or station context goes.
+        if (awdlCoexAddingGen == gen || awdlCoexTxSettingUpGen == gen) {
+            awdlCoexRemoveRequested = true;
+            ++awdlCoexToken;
+        }
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(5, kSecondScale, reinterpret_cast<uint64_t *>(&deadline));
+        while (awdlCoexAddingGen == gen || awdlCoexRemovingGen == gen || awdlCoexTxSettingUpGen == gen) {
+            const int result = getMainCommandGate()->commandSleep(&awdlCoexAddingGen, deadline, THREAD_UNINT);
+            if (gen != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+                return ECANCELED;
+            if (result != THREAD_AWAKENED) {
+                awdlCoexBrokenGeneration = gen;
+                return ETIMEDOUT;
+            }
+        }
+        if (awdlCoexBrokenGeneration == gen)
+            return EIO;
+        // A TX station can outlive the listener's published state. It still
+        // owns a firmware queue, but there is no MAC/binding to remove here.
+        if (!awdlCoexAdded && awdlCoexTxStaAdded && awdlCoexGeneration == gen) {
+            ++awdlCoexToken;
+            awdlCoexRemovingGen = gen;
+            const int err = awdlCoexTxTeardown(sc);
+            if (gen != sc->sc_generation)
+                return ECANCELED;
+            awdlCoexRemovingGen = -1;
+            getMainCommandGate()->commandWakeup(&awdlCoexAddingGen);
+            if (err) {
+                ++awdlCoexTeardownErrors;
+                awdlCoexBrokenGeneration = gen;
+            }
+            return err;
+        }
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    if (!in || !in->in_phyctxt)
+        return EINVAL;
+    if (awdlCoexGeneration != sc->sc_generation) {
+        // A firmware restart dropped every context, ours included, and its station and queue.
+        if (awdlCoexAdded)
+            awdlCoexLostToRestart = true;
+        awdlCoexAdded = false;
+        awdlCoexTxStaAdded = false;
+        awdlCoexInFlight = false;
+        awdlCoexPendingSlot = -1;
+        awdlCoexAddrApplied = false;
+        if (awdlCoexMulti)
+            awdlCoexMultiState = "not-added";
+        awdlCoexMultiActive = false;
+        awdlCoexOwnChan = nullptr;
+        awdlSchedSecondTuned = nullptr;
+        awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+        awdlCoexMovePending = false;
+        awdlCoexSameChannelProbe.noteApplied(false, awdlUptimeUS());
+        awdlCoexSameChannelProbe.restorePending = false;
+        awdlCoexPeerHandoff.clear();
+        awdlCacheStations.clearWants();
+        awdlCoexPromiscLive = false;
+        awdlCoexPromiscUncertain = false;
+        // Every slot's station went with it. (This also stands in for awdlCoexBaHandle's own generation reset,
+        // which then doesn't run, so each slot's station number is set here too.)
+        awdlCoexBaGen = sc->sc_generation;
+        for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
+            ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
+            awdlPeer.station = ItlAWDL::stationForSlot(i);
+            awdlPeerHoldFree(i);   // the firmware dropped their queues
+            awdlPeer.added = false;
+            awdlPeer.macCached = false;
+            awdlPeer.uncachedUS = 0;
+            awdlPeer.accepted = false;
+            awdlPeer.requests.clear();
+            awdlPeer.rxTids = 0;
+            awdlPeer.answerLength = 0;
+            awdlPeer.txState = kCoexBaTxOff;
+            awdlPeer.txAmsduAgreed = false;
+            awdlPeer.amsduTlc = ItlAWDL::AmsduTlcState{};
+            awdlPeer.txQueue = -1;
+            awdlPeer.rxTidTeardown = 0;
+            awdlPeer.rxIdleTids = 0;
+        }
+        awdlCoexBaFilterOff = false;
+        awdlCoexBaFilter = ItlAWDL::BaFilterState{};
+        awdlCoexQueue = -1;
+        awdlCoexTxSetupTried = 0;
+        awdlCoexGeneration = sc->sc_generation;
+        ++awdlCoexToken;
+    }
+    if (add == awdlCoexAdded)
+        return 0;
+    if (awdlCoexRemovingGen == gen || (add && awdlCoexAddingGen == gen))
+        return EBUSY;
+    // Anything that was waiting on the firmware for the old state sees this and stops.
+    const uint32_t tok = ++awdlCoexToken;
+    // While adding: no second add, and a removal request makes this add roll back. Cleared on every return.
+    struct AddingScope {
+        bool on;
+        uint32_t owner;
+        ItlIwx *driver;
+        explicit AddingScope(bool a, int g, ItlIwx *d) : on(a), owner(0), driver(d) {
+            if (on) {
+                owner = ++awdlCoexAddingNext;
+                awdlCoexAddingOwner = owner;
+                awdlCoexAddingGen = g;
+                awdlCoexRemoveRequested = false;
+            }
+        }
+        // Clears only its own record: an old add waking after a restart leaves a newer add's guard alone.
+        ~AddingScope() {
+            if (on && awdlCoexAddingOwner == owner) {
+                awdlCoexAddingGen = -1;
+                awdlCoexAddingOwner = 0;
+                driver->getMainCommandGate()->commandWakeup(&awdlCoexAddingGen);
+            }
+        }
+    } addingScope(add, gen, this);
+    // Each firmware command can sleep in the gate. After each, the add goes on only for the same listener
+    // operation, firmware and association, with no removal or detach meanwhile; the BSS node is fetched again.
+    // The association this add is for: its node, the station's PHY context, and the station's MAC id.
+    const struct ieee80211_node *addBss = ic->ic_bss;
+    const struct iwx_phy_ctxt *addStationPhy = in->in_phyctxt;
+    const uint32_t addStationMac = IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color);
+    auto stillWanted = [&]() {
+        if (ic->ic_bss != addBss)
+            return false;
+        in = (struct iwx_node *)ic->ic_bss;
+        if (!in || in->in_phyctxt != addStationPhy || IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color) != addStationMac)
+            return false;
+        // A station transition withdraws eligibility before sleeping; removal
+        // also changes the token so this add rolls back before the station goes.
+        return tok == awdlCoexToken && gen == sc->sc_generation && awdlCoexStationReadyGen == gen &&
+            awdlCoexStationTransitionGen != gen && !awdlStopping && !awdlCoexRemoveRequested &&
+            in && in->in_phyctxt;
+    };
+    // Its own context on channel 6 when asked for and allowed (the firmware marks 6 active, no radar, and
+    // schedules bindings itself); otherwise the station's. Removal uses whichever add chose.
+    bool multi = add ? false : awdlCoexMultiActive;
+    if (add)
+        awdlCoexOwnChan = nullptr;
+        awdlCoexMovePending = false;
+    awdlSchedSecondTuned = nullptr;   // add or removal: the listener's PHY is set again or goes
+    awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+    if (add && awdlCoexMulti) {
+        uint8_t ownWidth = IWX_PHY_VHT_CHANNEL_MODE20;
+        const int ownNumber = awdlCoexPickOwn(sc, &ownWidth);
+        if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
+            awdlCoexMultiState = "no-dynamic-quota";
+        } else if (awdlCoexPhyUncertainGen == gen) {
+            awdlCoexMultiState = "phy-uncertain";
+        } else if (ownNumber) {
+            struct ieee80211_channel *target = &ic->ic_channels[ownNumber];
+            struct iwx_phy_ctxt *own = &sc->sc_phyctxt[kAwdlCoexPhyId];
+            struct ieee80211_channel *before = own->channel;
+            own->channel = target;
+            awdlCoexPhyWidth = ownWidth;
+            const int phyErr = iwx_phy_ctxt_cmd(sc, own, 1, 1, IWX_FW_CTXT_ACTION_MODIFY, 0);
+            awdlCoexPhyWidth = -1;
+            awdlCoexPhyResult = phyErr ? 0x80000000U | uint32_t(phyErr) : 1;
+            if (gen != sc->sc_generation)
+                return ECANCELED;
+            if (phyErr) {
+                // No answer to read: the firmware's context may or may not have moved. Keep it reserved.
+                own->channel = before;
+                awdlCoexPhyUncertainGen = gen;
+                if (ownWidth == IWX_PHY_VHT_CHANNEL_MODE80)
+                    awdlCoexWide80FailedGen = gen;
+                awdlCoexMultiState = "phy-uncertain";
+            } else {
+                multi = true;
+                awdlCoexOwnChan = target;
+                awdlCoexOwnWidth = ownWidth == IWX_PHY_VHT_CHANNEL_MODE80 ? 80 : 20;
+                awdlSchedSecondTuned = nullptr;
+                awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+                awdlCoexLastMoveUS = awdlUptimeUS();
+            }
+            if (!stillWanted()) {
+                awdlCoexOwnChan = nullptr;
+                awdlSchedSecondTuned = nullptr;
+                awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+                awdlCoexMovePending = false;
+                awdlCoexMultiState = "add-cancelled";
+                awdlCoexPublish();
+                return ECANCELED;
+            }
+        } else {
+            awdlCoexMultiState = "fallback-same";
+        }
+    }
+    struct iwx_phy_ctxt *phy = multi ? &sc->sc_phyctxt[kAwdlCoexPhyId] : in->in_phyctxt;
+    struct iwx_binding_cmd bind;
+    memset(&bind, 0, sizeof(bind));
+    bind.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    bind.action = htole32(IWX_FW_CTXT_ACTION_MODIFY);
+    bind.phy = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
+    bind.macs[0] = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+    for (int i = 1; i < IWX_MAX_MACS_IN_BINDING; i++)
+        bind.macs[i] = htole32(IWX_FW_CTXT_INVALID);
+    bind.lmac_id = htole32(IEEE80211_IS_CHAN_2GHZ(phy->channel) ||
+                           !isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT) ?
+                           IWX_LMAC_24G_INDEX : IWX_LMAC_5G_INDEX);
+    if (multi) {
+        // Its own binding: the listener alone on its own PHY context. The station's binding is untouched.
+        bind.action = htole32(add ? IWX_FW_CTXT_ACTION_ADD : IWX_FW_CTXT_ACTION_REMOVE);
+        bind.macs[0] = htole32(IWX_FW_CTXT_INVALID);
+    }
+    int err = 0;
+    uint32_t status = 0;
+    if (add) {
+        err = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_ADD);
+        awdlCoexMacResult = err ? 0x80000000U | uint32_t(err) : 1;
+        if (gen != sc->sc_generation)
+            return err ? err : ECANCELED;
+        if (!err && !stillWanted()) {
+            // Made for a listener that is no longer wanted: take it away again.
+            if (awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE) && gen == sc->sc_generation) {
+                ++awdlCoexTeardownErrors;
+                awdlCoexBrokenGeneration = gen;
+            }
+            if (gen == sc->sc_generation) {
+                if (multi)
+                    awdlCoexMultiState = "add-cancelled";
+                awdlCoexPublish();
+            }
+            return ECANCELED;
+        }
+        if (err) {
+            // This command has no response to read, so a failure doesn't say whether the firmware made
+            // the context. Don't add it again until the firmware restarts.
+            ++awdlCoexTeardownErrors;
+            awdlCoexBrokenGeneration = gen;
+            awdlCoexPublish();
+            return err;
+        }
+        bind.macs[multi ? 0 : 1] = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+        err = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(bind), &bind, &status);
+        // A transport failure, unlike a refusal in the answer, doesn't say whether the binding exists.
+        const bool bindAmbiguous = err != 0;
+        awdlCoexBindStatus = status;
+        if (multi)
+            awdlCoexMultiBindResult = err ? 0x80000000U | uint32_t(err) : (status ? 0x40000000U | status : 1);
+        if (!err && status)
+            err = EIO;
+        awdlCoexBindResult = err ? 0x80000000U | uint32_t(err) : 1;
+        if (err) {
+            // Leave no context the binding doesn't know about. If that fails too, the firmware may still
+            // have it, so nothing is added again until the firmware restarts.
+            if (gen == sc->sc_generation &&
+                (awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE) || bindAmbiguous) && gen == sc->sc_generation) {
+                ++awdlCoexTeardownErrors;
+                awdlCoexBrokenGeneration = gen;
+                if (multi)
+                    awdlCoexPhyUncertainGen = gen;
+            }
+            awdlCoexPublish();
+            return err;
+        }
+        // -itlawdlcoexlowlat: before the last ownership check, so a removal or reassociation during this
+        // firmware wait is caught by the rollback below and the listener is never published for it.
+        if (awdlCoexLowLatency && multi && gen == sc->sc_generation) {
+            // An unlisted command counts as version 1, the only layout there is, when the firmware has the
+            // capability iwlmvm sends it on. Without the capability nothing is sent.
+            uint8_t llVer = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, kIwxLowLatencyCmd);
+            const bool llCapable = isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA);
+            if (llVer == IWX_FW_CMD_VER_UNKNOWN && llCapable)
+                llVer = 1;
+            if (!llCapable) {
+                awdlCoexLowLatencyResult = 0x10000000U; // No dynamic quota: iwlmvm wouldn't send it either.
+            } else if (llVer == IWX_FW_CMD_VER_UNKNOWN) {
+                awdlCoexLowLatencyResult = 0x40000000U; // The firmware doesn't list the command.
+            } else if (llVer != 1) {
+                awdlCoexLowLatencyResult = 0x20000000U | llVer; // Only the known 8-byte v1 layout is sent.
+            } else {
+                struct iwx_mac_low_latency_cmd ll = {};
+                ll.mac_id = htole32(kAwdlCoexMacId);
+                ll.low_latency_rx = 1;
+                ll.low_latency_tx = 1;
+                const int llErr = iwx_send_cmd_pdu(sc, iwx_cmd_id(kIwxLowLatencyCmd, IWX_MAC_CONF_GROUP, 0), 0,
+                                                   sizeof(ll), &ll);
+                // The command was taken; whether the firmware changed airtime isn't observable here.
+                awdlCoexLowLatencyResult = llErr ? 0x80000000U | uint32_t(llErr) : (0x100U | llVer);
+            }
+        }
+        if (gen != sc->sc_generation)
+            return ECANCELED;
+        if (!stillWanted()) {
+            // Bound for a listener that is no longer wanted: unbind, then remove it.
+            struct iwx_binding_cmd undo = bind;
+            if (multi) {
+                undo.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);
+                undo.macs[0] = htole32(IWX_FW_CTXT_INVALID);
+            } else {
+                undo.macs[1] = htole32(IWX_FW_CTXT_INVALID);
+            }
+            uint32_t undoStatus = 0;
+            int undoErr = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(undo), &undo, &undoStatus);
+            if (!undoErr && undoStatus)
+                undoErr = EIO;
+            if (gen == sc->sc_generation && !undoErr)
+                undoErr = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE);
+            if (undoErr && gen == sc->sc_generation) {
+                ++awdlCoexTeardownErrors;
+                awdlCoexBrokenGeneration = gen;
+            }
+            if (gen == sc->sc_generation) {
+                if (multi)
+                    awdlCoexMultiState = "add-cancelled";
+                awdlCoexPublish();
+            }
+            return ECANCELED;
+        }
+        awdlCoexAdded = true;
+        awdlCoexMultiActive = multi;
+        if (multi)
+            awdlCoexMultiState = "own-channel";
+
+        if (awdlCoexAdds) {
+            if (awdlCoexLostToRestart)
+                ++awdlCoexAddsAfterRestart;
+            else
+                ++awdlCoexAddsAfterRemove;
+        }
+        awdlCoexLostToRestart = false;
+        ++awdlCoexAdds;
+        awdlCoexAddrApplied = awdlCoexAddrKnown;
+        memcpy(awdlCoexAddrInFirmware, awdlCoexAddr, sizeof(awdlCoexAddrInFirmware));
+        awdlCoexChannel = ieee80211_chan2ieee(ic, phy->channel);
+        if (awdlCoexTx) {
+            // Our frames name the channel we're on: the station's.
+            awdlFixedChannel = awdlCoexChannel;
+            awdlCoexTxSetupTried = 0;
+        }
+    } else {
+        // Its station (and with it its queue) first, then the station's binding again, then the listener.
+        // The listener is unavailable from here on: no new TX or setup starts while these commands wait.
+        // A command can sleep in the gate. If the firmware restarted meanwhile, everything is gone already,
+        // and the new generation's state, which may already be set up again, is left alone.
+        awdlCoexAdded = false;
+        awdlCoexAddrApplied = false;
+        awdlCoexOwnChan = nullptr;
+        awdlSchedSecondTuned = nullptr;
+        awdlSchedSecondSwitching = awdlSchedSecondDraining = false;
+        awdlCoexMovePending = false;
+        if (awdlCoexMultiActive)
+            awdlCoexMultiState = "removed";
+        awdlCoexMultiActive = false;
+        awdlCoexRemovingGen = gen;
+        // A peer station that couldn't be removed leaves its ownership unknown: the teardown counts as failed, so
+        // nothing is added again until the firmware restarts.
+        const int peerErr = awdlCoexBaRemoveAllPeers(sc);
+        if (gen != sc->sc_generation)
+            return 0;
+        const int txErr = awdlCoexTxTeardown(sc);
+        if (gen != sc->sc_generation)
+            return 0;
+        err = iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(bind), &bind, &status);
+        if (!err && status)
+            err = EIO;
+        if (gen != sc->sc_generation)
+            return 0;
+        const int macErr = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE);
+        if (gen != sc->sc_generation)
+            return 0;
+        awdlSchedCh6Remove(sc);
+        if (gen != sc->sc_generation)
+            return 0;
+        // the handle left the binding with it (removed whole above); now its MAC goes too.
+        if (awdlSchedHandleAdded && awdlSchedHandleGen == gen) {
+            awdlSchedHandleAdded = false;
+            ++awdlSchedHandleRemoves;
+            if (awdlSchedHandleMac(sc, IWX_FW_CTXT_ACTION_REMOVE) && gen == sc->sc_generation) {
+                awdlSchedHandleOff = true;
+                awdlSchedHandleErr = 0x20000000U;
+            }
+            if (gen != sc->sc_generation)
+                return 0;
+        }
+        // The host can't take the context back by itself, so it forgets it either way; but after any
+        // failure nothing is added again until the firmware restarts.
+        awdlCoexRemovingGen = -1;
+        getMainCommandGate()->commandWakeup(&awdlCoexAddingGen);
+        ++awdlCoexRemoves;
+        if (!err)
+            err = macErr;
+        if (!err)
+            err = txErr;
+        if (!err)
+            err = peerErr;
+        if (err) {
+            ++awdlCoexTeardownErrors;
+            awdlCoexBrokenGeneration = gen;
+        }
+    }
+    awdlCoexPublish();
+    return err;
+}
+
+// The listener's station and queue. The station has no peer address: like the monitor's, it sends
+// to anyone, at fixed rates. With this firmware the queue goes when the station is removed.
+int ItlIwx::
+awdlCoexTxSetup(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    if (awdlCoexStationTransitionGen == gen || awdlCoexTxSettingUpGen == gen || awdlCoexRemovingGen == gen)
+        return EBUSY;
+    if (awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+        !awdlCoexAdded || awdlCoexGeneration != gen || awdlCoexRemoveRequested || awdlStopping ||
+        (sc->sc_flags & IWX_FLAG_SHUTDOWN) || awdlCoexBrokenGeneration == gen)
+        return ECANCELED;
+    // Removal waits for this entire operation, including the unpublished station's
+    // rollback. Neither setup nor its queue allocator calls listener removal.
+    struct SetupScope {
+        ItlIwx *driver;
+        uint32_t owner;
+        explicit SetupScope(ItlIwx *d, int g) : driver(d), owner(++awdlCoexTxSettingUpNext) {
+            awdlCoexTxSettingUpOwner = owner;
+            awdlCoexTxSettingUpGen = g;
+        }
+        ~SetupScope() {
+            // A stale setup must not clear a newer generation's operation.
+            if (awdlCoexTxSettingUpOwner == owner) {
+                awdlCoexTxSettingUpGen = -1;
+                awdlCoexTxSettingUpOwner = 0;
+                driver->getMainCommandGate()->commandWakeup(&awdlCoexAddingGen);
+            }
+        }
+    } setupScope(this, gen);
+    struct iwx_add_sta_cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.sta_id = IWX_MONITOR_STA_ID;
+    cmd.station_type = IWX_STA_GENERAL_PURPOSE;
+    cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));
+    IEEE80211_ADDR_COPY(&cmd.addr, etheranyaddr);
+    cmd.tid_disable_tx = htole16(0xffff);
+    cmd.station_flags = htole32(IWX_STA_FLG_FAT_EN_20MHZ | IWX_STA_FLG_MIMO_EN_SISO);
+    cmd.station_flags_msk = htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK);
+    // Who this setup is for. Each firmware command can sleep in the gate, and on return the listener
+    // may be gone, the association changed, the firmware restarted or the driver detaching.
+    const uint32_t token = awdlCoexToken;
+    auto stillOurs = [&]() {
+        return token == awdlCoexToken && gen == sc->sc_generation && awdlCoexStationReadyGen == gen &&
+            awdlCoexStationTransitionGen != gen && awdlCoexAdded && !awdlStopping;
+    };
+    struct iwx_rm_sta_cmd rm;
+    memset(&rm, 0, sizeof(rm));
+    rm.sta_id = IWX_MONITOR_STA_ID;
+    // Each attempt's diagnostics start fresh, all together.
+    ++awdlCoexSetupAttempts;
+    awdlCoexQueueStage = "not-tried";
+    awdlCoexQueueAssigned = -1;
+    awdlCoexQueueWritePointer = 0xffffffffU;
+    awdlCoexStaResult = 0;
+    awdlCoexQueueResult = 0;
+    uint32_t status = IWX_ADD_STA_SUCCESS;
+    const int transportErr = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+    int err = transportErr;
+    if (!err && (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS)
+        err = EIO;
+    awdlCoexStaResult = err ? 0x80000000U | uint32_t(err) | (status << 8) | (transportErr ? 0x40000000U : 0U) : 1;
+    if (err) {
+        // A refusal in the response leaves nothing behind. A transport failure doesn't say, so in the same
+        // firmware nothing is tried again until it restarts.
+        if (transportErr && gen == sc->sc_generation) {
+            ++awdlCoexTeardownErrors;
+            awdlCoexBrokenGeneration = gen;
+        }
+        awdlCoexPublish();
+        return err;
+    }
+    if (!stillOurs()) {
+        // The station was added for a listener that is gone. Within the same firmware, remove it.
+        ++awdlCoexSetupAborts;
+        awdlCoexQueueStage = "aborted";
+        if (gen == sc->sc_generation && iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) &&
+            gen == sc->sc_generation) {
+            ++awdlCoexTeardownErrors;
+            awdlCoexBrokenGeneration = gen;
+        }
+        awdlCoexPublish();
+        return ECANCELED;
+    }
+    awdlCoexQueueStage = "pending";
+    awdlCoexSetupToken = token;
+    awdlCoexSetupGen = gen;
+    const int queue = iwx_tvqm_enable_txq(sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, IWX_MONITOR_STA_ID);
+    awdlCoexQueueResult = queue < 0 ? 0x80000000U | uint32_t(-queue) : uint32_t(queue);
+    if (queue < 0) {
+        // A failure before the firmware was asked leaves the stage at "pending".
+        if (!strcmp(awdlCoexQueueStage, "pending"))
+            awdlCoexQueueStage = "preflight";
+        // The station, and any queue the firmware made for it, has to go. If removing it fails, the
+        // firmware may still own both, so setup stops until the firmware restarts. After a restart
+        // there is nothing to remove.
+        if (gen == sc->sc_generation && iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) &&
+            gen == sc->sc_generation) {
+            ++awdlCoexTeardownErrors;
+            awdlCoexBrokenGeneration = gen;
+        }
+        awdlCoexPublish();
+        return -queue;
+    }
+    if (!stillOurs()) {
+        // The queue exists, but its listener is gone. Remove the station (and with it the queue); free
+        // the ring only if that worked, otherwise keep it as an orphan for the next reset.
+        ++awdlCoexSetupAborts;
+        awdlCoexQueueStage = "aborted";
+        if (gen == sc->sc_generation) {
+            if (iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm)) {
+                if (gen == sc->sc_generation) {
+                    ++awdlCoexTeardownErrors;
+                    awdlCoexBrokenGeneration = gen;
+                    awdlCoexOrphanQueue = queue;
+                }
+            } else if (gen == sc->sc_generation) {
+                iwx_reset_tx_ring(sc, &sc->txq[queue]);
+            }
+        }
+        awdlCoexPublish();
+        return ECANCELED;
+    }
+    awdlCoexQueue = queue;
+    awdlCoexInFlight = false;
+    awdlCoexTxHalted = false;
+    // A new queue: no stall history or pause from an earlier one.
+    awdlCoexLastCompletionUS = 0;
+    awdlCoexTxPauseUntilUS = 0;
+    awdlCoexStuckStreak = 0;
+    awdlCoexTxStaAdded = true;
+    awdlCoexPublish();
+    return 0;
+}
+
+int ItlIwx::
+awdlCoexTxTeardown(struct iwx_softc *sc)
+{
+    // multicast frames still held for an AW go with the queue.
+    for (unsigned k = 0; k < awdlMcastHeld; ++k)
+        mbuf_freem(awdlMcastHold[k]);
+    awdlMcastHeld = 0;
+    if (!awdlCoexTxStaAdded)
+        return 0;
+    const int gen = sc->sc_generation;
+    const int flushErr = iwx_flush_sta_tids(sc, IWX_MONITOR_STA_ID, 0xffff);
+    struct iwx_rm_sta_cmd rm;
+    memset(&rm, 0, sizeof(rm));
+    rm.sta_id = IWX_MONITOR_STA_ID;
+    // After a firmware restart the station is gone, and the restart resets the ring.
+    const int rmErr = gen == sc->sc_generation ? iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) : 0;
+    // A firmware restart while waiting: the restart resets the ring, and the new generation's state is
+    // left alone.
+    if (gen != sc->sc_generation)
+        return 0;
+    // Only when the firmware has let go of the queue is the ring freed here, with its node references.
+    // Otherwise it is kept as an orphan: a late completion or a later reset still knows it is ours.
+    if (awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq))) {
+        if (!flushErr && !rmErr)
+            iwx_reset_tx_ring(sc, &sc->txq[awdlCoexQueue]);
+        else
+            awdlCoexOrphanQueue = awdlCoexQueue;
+    }
+    awdlCoexTxStaAdded = false;
+    awdlCoexInFlight = false;
+    awdlCoexTxHalted = false;
+    awdlCoexPendingSlot = -1;
+    awdlCoexQueue = -1;
+    awdlCoexPublish();
+    return flushErr ? flushErr : rmErr;
+}
+
+void ItlIwx::
+awdlCoexTxSend(struct iwx_softc *sc)
+{
+#if defined(ITL_AWDL_NATIVE)
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    if (!in || !in->in_phyctxt || !in->in_phyctxt->channel)
+        return;
+    const uint32_t token = awdlCoexToken;
+    const int gen = sc->sc_generation;
+    {
+        // A channel our frames can't describe, or one the firmware won't let us start on, is refused
+        // before anything is built or the firmware's address is changed. Checked again before sending.
+        if (!awdlCoexChannelEligible(ic, awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
+                                     in->in_phyctxt->channel, "before-build", gen))
+            return;
+    }
+    mbuf_t packet = nullptr;
+    const uint64_t syncBuildUS = awdlUptimeUS();
+    const uint64_t tplUS = itlAWDLTemplateChangeUS;
+    // the first frame of each 149 handle session is the MI, where macOS's bitmap allows the slot.
+    bool forceMI = false;
+    if (awdlSchedMiFirst && awdlSchedSyncTxGated() && awdlSchedSpActive && awdlSchedSpStartUS &&
+        awdlSchedSpMacId == kAwdlSchedHandleMacId && awdlMiFirst149SessionUS != awdlSchedSpStartUS) {
+        awdlMiFirst149SessionUS = awdlSchedSpStartUS;
+        if (awdlMiSlotAllowed(syncBuildUS)) {
+            forceMI = true;
+            ++awdlMiFirst149;
+        } else {
+            ++awdlMiBlocked149;
+        }
+    }
+    const bool miDueHere = awdlMiDue(syncBuildUS) && awdlMiSlotAllowed(syncBuildUS);
+    itlAWDLForceMI = forceMI || miDueHere;
+    const IOReturn built = itlAWDLBuildSyncProbe(getController(), &packet, syncBuildUS);
+    itlAWDLForceMI = 0;
+    const bool builtMI = built == kIOReturnSuccess && itlAWDLLastBuildMI;
+    if (built != kIOReturnSuccess || !packet || mbuf_len(packet) < 24) {
+        awdlCoexLastBuildResult = uint32_t(built);
+        if (built == kIOReturnNotReady)
+            ++awdlCoexTxNotReady;
+        else
+            ++awdlCoexTxBuildRejected;
+        if (packet)
+            mbuf_freem(packet);
+        return;
+    }
+    ++awdlCoexTxBuilt;
+    // The last result describes the latest attempt: a success clears the not-ready result from before
+    // macOS sent its template, which otherwise read as a failure while frames were going out (#7).
+    awdlCoexLastBuildResult = kIOReturnSuccess;
+    const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(packet));
+    // The firmware ACKs only its context's address, so that has to be the one macOS sends from. The wanted
+    // address and the one the firmware has are kept apart; nothing goes out until they match.
+    memcpy(awdlCoexAddr, frame + 10, sizeof(awdlCoexAddr));
+    awdlCoexAddrKnown = true;
+    memcpy(awdlOwnAddress, awdlCoexAddr, sizeof(awdlOwnAddress));
+    if (!awdlCoexAddrApplied || memcmp(awdlCoexAddrInFirmware, awdlCoexAddr, sizeof(awdlCoexAddr))) {
+        // The address placed in the command, in case the wanted one changes while it waits.
+        uint8_t sent[6];
+        memcpy(sent, awdlCoexAddr, sizeof(sent));
+        const int modifyErr = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_MODIFY);
+        // Commit nothing for a listener that went away while the command waited.
+        if (token != awdlCoexToken || gen != sc->sc_generation || awdlStopping || !awdlCoexAdded) {
+            mbuf_freem(packet);
+            return;
+        }
+        if (modifyErr) {
+            ++awdlCoexAddrFailures;
+            awdlCoexAddrApplied = false;
+            mbuf_freem(packet);
+            return;
+        }
+        ++awdlCoexAddrChanges;
+        memcpy(awdlCoexAddrInFirmware, sent, sizeof(awdlCoexAddrInFirmware));
+        awdlCoexAddrApplied = !memcmp(sent, awdlCoexAddr, sizeof(sent));
+        // MODIFY waited on the firmware: check everything again, and fetch the node afresh.
+        in = (struct iwx_node *)ic->ic_bss;
+        if (!awdlCoexAddrApplied || token != awdlCoexToken || gen != sc->sc_generation || awdlStopping || !awdlCoexAdded ||
+            !awdlCoexTxStaAdded || ic->ic_state != IEEE80211_S_RUN || !in || !in->in_phyctxt ||
+            !in->in_phyctxt->channel) {
+            mbuf_freem(packet);
+            return;
+        }
+    }
+    // The firmware's regulatory decision stands: nothing is started on a channel it marks passive.
+    if (!awdlCoexChannelEligible(ic, awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
+                                 in->in_phyctxt->channel, "before-send", gen)) {
+        mbuf_freem(packet);
+        return;
+    }
+    auto *node = ieee80211_ref_node(ic->ic_bss);
+    if (awdlSchedSkew) {   // frames queued ahead of this sync frame
+        awdlSyncSubmitRing = awdlCoexQueue >= 0 && awdlCoexQueue < int(nitems(sc->txq)) ? sc->txq[awdlCoexQueue].queued : -1;
+        awdlSyncSubmitAgg = awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq)) ?
+            sc->txq[awdlPeer.txQueue].queued : -1;
+        if (awdlSyncSubmitRing > 0) {
+            awdlSyncRingAheadSum += uint32_t(awdlSyncSubmitRing);
+            if (uint32_t(awdlSyncSubmitRing) > awdlSyncRingAheadMax)
+                awdlSyncRingAheadMax = uint32_t(awdlSyncSubmitRing);
+        }
+    }
+    awdlSyncFrameStamp(packet, 0);
+    awdlCoexSending = true;
+    const int err = iwx_tx(sc, packet, node, EDCA_AC_BE, awdlCoexQueue);
+    awdlCoexSending = false;
+    if (err) {
+        ieee80211_release_node(ic, node);
+        ++awdlCoexTxSubmitErrors;
+        return;
+    }
+    ++awdlCoexTxSubmitted;
+    awdlCoexInFlight = true;
+    awdlCoexInFlightUS = awdlUptimeUS();
+    awdlSyncBuildUS = syncBuildUS;
+    awdlAdv149PendingTplUS = builtMI ? tplUS : 0;   // only an MI carries the services
+    if (builtMI) {
+        ++awdlMiOut149;
+        if (miDueHere)
+            ++awdlMiNowSent149;
+        if (tplUS > awdlMiDueServedUS)
+            awdlMiDueServedUS = tplUS;   // this change is on its way
+    }
+#endif
 }
 
 int ItlIwx::
@@ -9472,7 +22590,9 @@ iwx_run_stop(struct iwx_softc *sc)
         struct iwx_rxba_data *rxba = &sc->sc_rxba_data[i];
         if (rxba->baid == IWX_RX_REORDER_DATA_INVALID_BAID)
             continue;
-        iwx_sta_rx_agg(sc, ic->ic_bss, rxba->tid, 0, 0, 0, 0);
+        err = iwx_sta_rx_agg(sc, ic->ic_bss, rxba->tid, 0, 0, 0, 0);
+        if (err)
+            return err;
     }
     
     err = iwx_sf_config(sc, IWX_SF_INIT_OFF);
@@ -9545,12 +22665,18 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         cmd.common.key_flags |= htole16(IWX_STA_KEY_MULTICAST);
     } else
         cmd.common.key_offset = 0;
-    
+    // With management frame protection (WPA3, or PMF on WPA2 with -itlwmwpa3) the firmware must know
+    // the key also protects management frames, as iwlwifi marks every key of an MFP station
+    // (iwl_mvm_send_sta_key: STA_KEY_MFP when sta->mfp). Without it the firmware doesn't handle
+    // protected deauth, disassoc and robust action frames with this key.
+    if (ni && (ni->ni_flags & IEEE80211_NODE_MFP))
+        cmd.common.key_flags |= htole16(IWX_STA_KEY_MFP);
+
     memcpy(cmd.common.key, k->k_key, MIN(sizeof(cmd.common.key), k->k_len));
     cmd.common.sta_id = IWX_STATION_ID;
-    
+
     cmd.transmit_seq_cnt = htole64(k->k_tsc);
-    
+
     return that->iwx_send_cmd_pdu(sc, IWX_ADD_STA_KEY, IWX_CMD_ASYNC,
                             sizeof(cmd), &cmd);
 }
@@ -9622,12 +22748,21 @@ iwx_newstate_task(void *psc)
 {
     XYLog("%s\n", __FUNCTION__);
     struct iwx_softc *sc = (struct iwx_softc *)psc;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_newstate_task(arg0);
+                return kIOReturnSuccess;
+            }, psc);
+        return;
+    }
     struct ieee80211com *ic = &sc->sc_ic;
     enum ieee80211_state nstate = sc->ns_nstate;
     enum ieee80211_state ostate = ic->ic_state;
+    int generation = sc->sc_generation;
     int arg = sc->ns_arg;
     int err = 0, s = splnet();
-    ItlIwx *that = container_of(sc, ItlIwx, com);
     
     XYLog("%s sc->sc_flags & IWX_FLAG_SHUTDOWN %s\n", __FUNCTION__, sc->sc_flags & IWX_FLAG_SHUTDOWN ? "true" : "false");
     if (sc->sc_flags & IWX_FLAG_SHUTDOWN) {
@@ -9636,7 +22771,50 @@ iwx_newstate_task(void *psc)
         splx(s);
         return;
     }
-    
+    // Own the complete station transition, not just listener teardown. Firmware
+    // waits below leave ic_state at RUN until the final net80211 commit, so the
+    // cycle task must not use that old state to recreate a listener meanwhile.
+    // newstate tasks are serialized on systq; never drop a requested transition.
+    struct StationTransitionScope {
+        uint32_t owner;
+        explicit StationTransitionScope(int gen) : owner(++awdlCoexStationTransitionNext) {
+            awdlCoexStationTransitionOwner = owner;
+            awdlCoexStationTransitionGen = gen;
+            awdlCoexStationReadyGen = -1;
+        }
+        void finish() {
+            if (awdlCoexStationTransitionOwner == owner) {
+                awdlCoexStationTransitionGen = -1;
+                awdlCoexStationTransitionOwner = 0;
+            }
+        }
+        ~StationTransitionScope() { finish(); }
+    } stationTransition(generation);
+
+#ifndef AIRPORT_WCL
+    if (that->nativeScan.busy() && nstate == IEEE80211_S_SCAN) {
+        splx(s);
+        return;
+    }
+    if (that->nativeScan.busy() && nstate != IEEE80211_S_SCAN) {
+        that->nativeDeferredState = false;
+        (void)that->pollNativeScan(true);
+        if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+            splx(s);
+            return;
+        }
+        if (that->nativeScan.draining) {
+            that->nativeDeferredState = true;
+            that->nativeNextState = nstate;
+            that->nativeNextArg = arg;
+            // Resume this exact transition after the firmware abort; do not drop
+            // a join that arrived during the scan or overlap it with the scan.
+            splx(s);
+            return;
+        }
+        that->nativeDeferredState = false;
+    }
+#endif
     if (ostate == IEEE80211_S_SCAN) {
         if (nstate == ostate) {
             if (sc->sc_flags & IWX_FLAG_SCANNING) {
@@ -9652,7 +22830,33 @@ iwx_newstate_task(void *psc)
     if (nstate <= ostate) {
         switch (ostate) {
             case IEEE80211_S_RUN:
+                // The follower's session goes first: removing a binding with a session still on it asserts
+                // the firmware. Ticks stay off until the station is up again (awdlCoexStationTransitionGen).
+                (void)that->awdlSchedSpCancel(sc);
+                if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+                    goto out;
+                // Reassociation must not inherit a listener that is still owned by the
+                // previous station context.  Use the actual listener state rather than
+                // only the boot-time probe flag: an in-flight add or queue can survive
+                // the flag's intended lifetime and block the next association.
+                if (awdlCoexAdded || awdlCoexAddingGen == sc->sc_generation || awdlCoexTxStaAdded ||
+                    awdlCoexRemovingGen == sc->sc_generation || awdlCoexTxSettingUpGen == sc->sc_generation) {
+                    err = that->awdlCoexListener(sc, false);
+                    // Listener commands and completion waits drop the gate. Never
+                    // stop the new firmware generation's station on their return.
+                    if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+                        goto out;
+                    if (err) {
+                        // AWDL is optional: quarantine it for this firmware generation,
+                        // but do not turn a station reassociation into a firmware reset.
+                        awdlCoexBrokenGeneration = generation;
+                        awdlCoexPublish();
+                        err = 0;
+                    }
+                }
                 err = that->iwx_run_stop(sc);
+                if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+                    goto out;
                 if (err)
                     goto out;
                 /* FALLTHROUGH */
@@ -9670,7 +22874,7 @@ iwx_newstate_task(void *psc)
         }
         
         /* Die now if iwx_stop() was called while we were sleeping. */
-        if (sc->sc_flags & IWX_FLAG_SHUTDOWN) {
+        if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
             //            refcnt_rele_wake(&sc->task_refs);
             splx(s);
             return;
@@ -9709,11 +22913,22 @@ iwx_newstate_task(void *psc)
     }
     
 out:
-    if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
+    if (generation == sc->sc_generation && (sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
         if (err)
-            task_add(systq, &sc->init_task);
-        else
+            { itlFwNoteRestart(3); task_add(systq, &sc->init_task); }
+        else {
             sc->sc_newstate(ic, nstate, arg);
+            if (nstate == IEEE80211_S_RUN && ic->ic_state == IEEE80211_S_RUN &&
+                generation == sc->sc_generation && !(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
+                awdlCoexStationTransitionOwner == stationTransition.owner) {
+                awdlCoexStationReadyGen = generation;
+                stationTransition.finish();
+                // Probe failure never fails Wi-Fi. A concurrent exit cancels and
+                // waits for this add just like any other listener operation.
+                if (awdlCoexProbe && awdlCoexWant)
+                    (void)that->awdlCoexListener(sc, true);
+            }
+        }
     }
     //    refcnt_rele_wake(&sc->task_refs);
     splx(s);
@@ -9727,6 +22942,11 @@ iwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
     ItlIwx *that = container_of(sc, ItlIwx, com);
     struct ieee80211_node *ni = ic->ic_bss;
     
+    // The AWDL receive test stays on its channels whatever macOS asks for.
+    if (awdlRx && ic->ic_state == IEEE80211_S_RUN &&
+        (nstate == IEEE80211_S_SCAN || nstate == IEEE80211_S_AUTH || nstate == IEEE80211_S_ASSOC))
+        return 0;
+    
     /*
      * Prevent attemps to transition towards the same state, unless
      * we are scanning in which case a SCAN -> SCAN transition
@@ -9735,6 +22955,7 @@ iwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
      */
     if (sc->ns_nstate == nstate && nstate != IEEE80211_S_SCAN &&
         nstate != IEEE80211_S_AUTH)
+        return 0;
     
     if (ic->ic_state == IEEE80211_S_RUN) {
         if (nstate == IEEE80211_S_SCAN) {
@@ -9910,8 +23131,25 @@ iwx_send_bt_init_conf(struct iwx_softc *sc)
     XYLog("%s\n", __FUNCTION__);
     struct iwx_bt_coex_cmd bt_cmd;
     
-    bt_cmd.mode = htole32(IWX_BT_COEX_WIFI);
-    bt_cmd.enabled_modules = 0;
+    // The default was IWX_BT_COEX_WIFI with no modules (OpenBSD's choice), which starves Bluetooth on a shared
+    // antenna: on an AX201, A2DP queue overruns and Bluetooth audio dropouts whenever the station was busy.
+    // Linux iwlwifi (mvm/coex.c, iwl_mvm_send_bt_init_conf) sends BT_COEX_NW with SYNC2SCO and HIGH_BAND_RET,
+    // plus MPLUT, the firmware's multi-priority table for Bluetooth traffic, whenever the firmware declares
+    // IWL_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT (iwl_mvm_is_mplut_supported; IWL_MVM_BT_COEX_MPLUT is 1). The same here.
+    // itlawdlbtcoex=N still forces a mode for tests; any mode other than NW gets no modules.
+    const uint32_t btMode = ItlAWDL::btCoexModeFor(awdlBtCoexRequest, IWX_BT_COEX_NW);
+    bt_cmd.mode = htole32(btMode);
+    uint32_t btModules = 0;
+    if (btMode == IWX_BT_COEX_NW) {
+        btModules = IWX_BT_COEX_SYNC2SCO_ENABLED | IWX_BT_COEX_HIGH_BAND_RET;
+        if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_BT_MPLUT_SUPPORT))
+            btModules |= IWX_BT_COEX_MPLUT_ENABLED;
+    }
+    bt_cmd.enabled_modules = htole32(btModules);
+    // Published here, at every firmware start: the AWDL summary that also shows the mode runs only in monitor mode.
+    auto *root = IORegistryEntry::getRegistryRoot();
+    root->setProperty("ITLAWDLBtCoexMode", btMode, 32);
+    root->setProperty("ITLAWDLBtCoexModules", btModules, 32);
     
     return iwx_send_cmd_pdu(sc, IWX_BT_CONFIG, 0, sizeof(bt_cmd),
                             &bt_cmd);
@@ -9957,6 +23195,446 @@ iwx_send_soc_conf(struct iwx_softc *sc)
 }
 
 int ItlIwx::
+iwx_mcc_request(struct iwx_softc *sc, uint16_t country, uint8_t source, ItlAWDL::MccSample *sample, bool apply, uint32_t key)
+{
+    const int requestGeneration = sc->sc_generation;
+    // The reply is recorded. Only a current, successful response can replace the channel map.
+    struct iwx_mcc_update_cmd mcc_cmd;
+    struct iwx_host_cmd hcmd = {
+        .id = IWX_MCC_UPDATE_CMD,
+        .flags = IWX_CMD_WANT_RESP,
+        .data = { &mcc_cmd },
+    };
+    memset(&mcc_cmd, 0, sizeof(mcc_cmd));
+    mcc_cmd.mcc = htole16(country);
+    mcc_cmd.source_id = source;
+    mcc_cmd.key = htole32(key);
+    hcmd.len[0] = sizeof(struct iwx_mcc_update_cmd);
+    hcmd.resp_pkt_len = IWX_CMD_RESP_MAX;
+    int err = iwx_send_cmd(sc, &hcmd);
+    if (err)
+        return err;
+    struct iwx_rx_packet *pkt = hcmd.resp_pkt;
+    size_t resp_len = 0;
+    struct iwx_mcc_update_resp *resp = nullptr;
+    if (!pkt || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)) {
+        err = EIO;
+        goto out;
+    }
+    resp_len = iwx_rx_packet_payload_len(pkt);
+    if (resp_len < sizeof(*resp)) {
+        err = EIO;
+        goto out;
+    }
+    resp = (struct iwx_mcc_update_resp *)pkt->data;
+    if (le32toh(resp->n_channels) > (resp_len - sizeof(*resp)) / sizeof(resp->channels[0]) ||
+        resp_len != sizeof(*resp) + size_t(le32toh(resp->n_channels)) * sizeof(resp->channels[0])) {
+        err = EIO;
+        goto out;
+    }
+    {
+        sample->mcc = le16toh(resp->mcc);
+        sample->source = resp->source_id;
+        sample->status = uint8_t(le32toh(resp->status));
+        const uint8_t *table = sc->sc_uhb_supported ? iwx_nvm_channels_uhb : iwx_nvm_channels_8000;
+        const size_t tableCount = sc->sc_uhb_supported ? nitems(iwx_nvm_channels_uhb) : nitems(iwx_nvm_channels_8000);
+        const uint32_t nchan = le32toh(resp->n_channels);
+        ItlAWDL::regulatoryChannelFlags(table, tableCount, 149, resp->channels, nchan, &sample->channel149);
+        ItlAWDL::regulatoryChannelFlags(table, tableCount, 36, resp->channels, nchan, &sample->channel36);
+        ItlAWDL::regulatoryChannelFlags(table, tableCount, 6, resp->channels, nchan, &sample->channel6);
+        if (apply && requestGeneration == sc->sc_generation &&
+            !(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
+            le32toh(resp->status) <= IWX_MCC_RESP_SAME_CHAN_PROFILE)
+            iwx_init_channel_map(sc, NULL, resp->channels, nchan);
+    }
+out:
+    iwx_free_resp(sc, &hcmd);
+    return err;
+}
+
+// Answers the firmware's notice with its own country and source, and applies its reply.
+bool ItlIwx::
+awdlCountryAnswer(struct iwx_softc *sc)
+{
+    ItlAWDL::MccSample reply{};
+    awdlCountryLastAnswered = awdlCountryNotice;
+    awdlCountryAnswerSeconds = mccUptimeSeconds();
+    ++awdlCountryAnswers;
+    const int err = iwx_mcc_request(sc, awdlCountryNotice, awdlCountryNoticeSource, &reply, true);
+    awdlCountryLastStatus = err ? 0xffffffffU : reply.status;
+    awdlLog("country notice %c%c source %u answered: err %d status %u\n", awdlCountryNotice >> 8,
+            awdlCountryNotice & 255, awdlCountryNoticeSource, err, reply.status);
+    return !err;
+}
+
+// Before monitor RUN, scan for a few seconds. With no notice, nothing changes and the
+// channel stays 6. A scan needs no association, and no scan flag is set here, so the
+// normal end of scan handling in net80211 doesn't run.
+void ItlIwx::
+awdlBaHandle(struct iwx_softc *sc)
+{
+    if (awdlBaFailed)
+        return;
+    if (awdlFixedChannel != 149) {
+        ++awdlBaOffChannel;
+        return;
+    }
+    if (awdlBaGeneration != sc->sc_generation) {
+        // A new start of the firmware, so the station and sessions from before are gone.
+        if (awdlBaAttempts >= kAwdlBaAttemptsMax) {
+            ++awdlBaStale;
+            return;
+        }
+        ++awdlBaAttempts;
+        awdlBaGeneration = sc->sc_generation;
+        awdlBaStationAdded = false;
+        awdlBaPeerKnown = false;
+        awdlBaTids = 0;
+        awdlBaResponseLength = 0;
+        awdlBaPeerAccepted = false;
+        awdlBaFilterOff = false;
+        awdlBaFilter = ItlAWDL::BaFilterState{};
+        awdlBaTxState = kBaTxOff;
+        awdlBaTxQueue = -1;
+        awdlBaTxLastAskUS = 0;
+        awdlBaTxAsks = 0;
+        awdlBaTxRestUntilUS = 0;
+        ++awdlBaTxToken;
+    }
+    const ItlAWDL::AddbaRequest request = awdlBaRequest;
+    if (!request.immediate || !sc->sc_ic.ic_bss)
+        return;
+    auto *in = reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss);
+    struct iwx_add_sta_cmd cmd;
+    uint32_t status;
+    int err;
+    if (!awdlBaStationAdded) {
+        awdlBaPeerKnown = true;
+        memcpy(awdlBaPeer, request.peer, sizeof(awdlBaPeer));
+        awdlBaStep = 1;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.sta_id = kAwdlBaStationId;
+        cmd.station_type = IWX_STA_LINK;
+        cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+        IEEE80211_ADDR_COPY(&cmd.addr, request.peer);
+        cmd.tid_disable_tx = htole16(0xffff);
+        awdlBaTx80Active = false;
+        if (awdlBaTx && awdlBaTx80) {
+            awdlBaTx80Active = awdlWide80Live && !awdlWide80Refused && awdlFixedChannel == 149;
+            awdlBaTx80State = awdlBaTx80Active ? 1 : 2;
+        }
+        cmd.station_flags = htole32((awdlBaTx80Active ? IWX_STA_FLG_FAT_EN_80MHZ : IWX_STA_FLG_FAT_EN_20MHZ) |
+                                    IWX_STA_FLG_MIMO_EN_MIMO2 |
+                                    (awdlBaTx ? (awdlBaTx80Active ? awdlBaTxAgg : min(awdlBaTxAgg, 3U))
+                                                    << IWX_STA_FLG_MAX_AGG_SIZE_SHIFT : 0U));
+        cmd.station_flags_msk = htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK |
+                                        (awdlBaTx ? IWX_STA_FLG_MAX_AGG_SIZE_MSK | IWX_STA_FLG_AGG_MPDU_DENS_MSK : 0U));
+        status = IWX_ADD_STA_SUCCESS;
+        err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        awdlBaStationStatus = err ? 0x80000000U | uint32_t(err) : status;
+        if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+            awdlBaFailed = true;
+            return;
+        }
+        awdlBaStationAdded = true;
+        // Filters stay promiscuous, so frames for other BSSIDs and groups still arrive.
+        if (ItlAWDL::knownAddress(request.bssid)) {
+            awdlBaStep = 4;
+            memcpy(awdlBaBssid, request.bssid, sizeof(awdlBaBssid));
+            err = iwx_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY, 0);
+            awdlBaBssidResult = err ? 0x80000000U | uint32_t(err) : 1;
+            if (err) {
+                memset(awdlBaBssid, 0, sizeof(awdlBaBssid));
+                awdlBaFailed = true;
+                return;
+            }
+        }
+    }
+    // A new token means a new session, with its own start. The firmware's would still have the old one.
+    if ((awdlBaTids & (1U << request.tid)) && awdlBaTidToken[request.tid] != request.token) {
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.sta_id = kAwdlBaStationId;
+        cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+        cmd.add_modify = IWX_STA_MODE_MODIFY;
+        cmd.remove_immediate_ba_tid = request.tid;
+        cmd.modify_mask = IWX_STA_MODIFY_REMOVE_BA_TID;
+        status = IWX_ADD_STA_SUCCESS;
+        err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+            awdlBaSessionStatus = err ? 0x80000000U | uint32_t(err) : status;
+            awdlBaFailed = true;
+            return;
+        }
+        awdlBaTids &= ~(1U << request.tid);
+        ++awdlBaSessionRestarts;
+        awdlSessLog("rx session restart tid %u token %u -> %u\n", unsigned(request.tid),
+                    unsigned(awdlBaTidToken[request.tid]), unsigned(request.token));
+    }
+    if (!(awdlBaTids & (1U << request.tid))) {
+        awdlBaTidToken[request.tid] = request.token;
+        awdlBaStep = 2;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.sta_id = kAwdlBaStationId;
+        cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+        cmd.add_modify = IWX_STA_MODE_MODIFY;
+        cmd.add_immediate_ba_tid = request.tid;
+        cmd.add_immediate_ba_ssn = htole16(request.ssn);
+        cmd.rx_ba_window = htole16(request.window);
+        cmd.modify_mask = IWX_STA_MODIFY_ADD_BA_TID;
+        status = IWX_ADD_STA_SUCCESS;
+        err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+        awdlBaSessionStatus = err ? 0x80000000U | uint32_t(err) : status;
+        if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS || !(status & IWX_ADD_STA_BAID_VALID_MASK)) {
+            awdlBaFailed = true;
+            return;
+        }
+        awdlBaTids |= 1U << request.tid;
+    }
+    // The peer repeats its request until it hears an answer, so each one gets its own.
+    awdlBaStep = 3;
+    awdlBaResponseLength = ItlAWDL::buildAddbaResponse(awdlBaResponse, sizeof(awdlBaResponse), request, awdlOwnAddress, ++awdlBaSequence);
+}
+
+void ItlIwx::
+awdlBaTxStep(struct iwx_softc *sc)
+{
+    if (!awdlBaStationAdded || !awdlBaPeerAccepted || awdlBaTxState == kBaTxAgreed || awdlBaTxState == kBaTxFailed)
+        return;
+    if (awdlBaTxState == kBaTxOff) {
+        const int queue = iwx_tvqm_enable_txq(sc, kAwdlBaTxTid, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlBaStationId);
+        awdlBaTxQueueResult = queue < 0 ? 0x80000000U | uint32_t(-queue) : uint32_t(queue);
+        if (queue < 0) {
+            awdlBaTxState = kBaTxFailed;
+            return;
+        }
+        awdlBaTxQueue = queue;
+        awdlBaTxSequence = uint16_t(sc->txq[queue].cur);
+        // Rate control for the peer's station, which needs no node of its own here.
+        awdlBaTlc = true;
+        const int err = iwx_rs_init(sc, reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss), true);
+        awdlBaTlc = false;
+        if (err) {
+            awdlBaTxQueueResult = 0x40000000U | uint32_t(err);
+            awdlBaTxState = kBaTxFailed;
+            return;
+        }
+        awdlBaTxState = kBaTxAsking;
+    }
+    const uint64_t now = awdlUptimeUS();
+    if (awdlBaTxRestUntilUS && now < awdlBaTxRestUntilUS)
+        return;
+    awdlBaTxRestUntilUS = 0;
+    if (awdlBaResponseLength || (awdlBaTxLastAskUS && now - awdlBaTxLastAskUS < 200000))
+        return;
+    // An ask while the phone's schedule has it away can't be answered, so it isn't spent.
+    if (awdlPeerSchedule.shouldPause(now)) {
+        ++awdlBaTxAsksSkippedAway;
+        return;
+    }
+    if (awdlBaTxAsks >= kAwdlBaTxAsksMax) {
+        awdlBaTxAsks = 0;
+        ++awdlBaTxToken;
+        ++awdlBaTxAskRounds;
+        awdlBaTxRestUntilUS = now + kAwdlBaTxRestUS;
+        awdlSessLog("mac tx session: no answer to %u asks, asking again in %u s\n", unsigned(kAwdlBaTxAsksMax),
+                    unsigned(kAwdlBaTxRestUS / 1000000));
+        return;
+    }
+    awdlBaTxLastAskUS = now;
+    ++awdlBaTxAsks;
+    if (!awdlBaTxToken)
+        awdlBaTxToken = 0x5a;
+    awdlBaResponseLength = ItlAWDL::buildAddbaRequest(awdlBaResponse, sizeof(awdlBaResponse), awdlBaPeer, awdlOwnAddress,
+        kAwdlBssid, awdlBaTxToken, kAwdlBaTxTid, ItlAWDL::kBaWindowMax, awdlBaTxSequence, ++awdlBaSequence);
+}
+
+bool ItlIwx::
+awdlBaTxQueueFull(struct iwx_softc *sc)
+{
+    return awdlBaTxQueue >= 0 && uint32_t(sc->txq[awdlBaTxQueue].queued) >= awdlBaTxQueuedMax;
+}
+
+// Takes the packet on true. On false, the caller sends it the usual way.
+bool ItlIwx::
+awdlBaTxSend(struct iwx_softc *sc, mbuf_t packet)
+{
+    if (!awdlBaTx || awdlBaTxState != kBaTxAgreed || awdlBaTxQueue < 0 || mbuf_next(packet) ||
+        mbuf_len(packet) < 24 || !ItlAWDL::sameAddress(static_cast<const uint8_t *>(mbuf_data(packet)) + 4, awdlBaPeer))
+        return false;
+    if (!awdlBaTxBulk.bulk) {
+        ++awdlBaTxBulkSkipped;
+        return false;
+    }
+    mbuf_t qos = nullptr;
+    if (mbuf_getpacket(MBUF_DONTWAIT, &qos) || !qos)
+        return false;
+    const size_t length = ItlAWDL::buildQosData(static_cast<const uint8_t *>(mbuf_data(packet)), mbuf_len(packet), kAwdlBaTxTid,
+        awdlBaTxSequence, static_cast<uint8_t *>(mbuf_data(qos)), mbuf_maxlen(qos));
+    if (!length) {
+        mbuf_freem(qos);
+        return false;
+    }
+    mbuf_setlen(qos, length);
+    mbuf_pkthdr_setlen(qos, length);
+    auto *node = ieee80211_ref_node(sc->sc_ic.ic_bss);
+    awdlBurstSending = true;
+    awdlDataInFlight = 3; // Selects the firmware's rate control in iwx_tx_fill_cmd.
+    const int result = iwx_tx(sc, qos, node, EDCA_AC_BE, awdlBaTxQueue);
+    awdlDataInFlight = 0;
+    awdlBurstSending = false;
+    if (result) {
+        ieee80211_release_node(&sc->sc_ic, node);
+        ++awdlBaTxRefused;
+        return false;
+    }
+    awdlBaTxSequence = (awdlBaTxSequence + 1) & 0xfff;
+    ++awdlBaTxFrames;
+    ++awdlMonitorSubmitted;
+    sc->sc_tx_timer = 15;
+    IC2IFP(&sc->sc_ic)->if_timer = 1;
+    mbuf_freem(packet);
+    return true;
+}
+
+void ItlIwx::
+awdlCountryScan(struct iwx_softc *sc)
+{
+    const int generation = sc->sc_generation;
+    // Coming back down, there's nothing to look for yet.
+    if (awdlChannelMove.skipStartupScan) {
+        awdlChannelMove.skipStartupScan = false;
+        return;
+    }
+    // The map was refreshed from the firmware's reply earlier in this start.
+    const auto &channel149 = sc->sc_ic.ic_channels[149];
+    if (!ItlAWDL::startupScanNeeded(awdlFixedChannel, channel149.ic_freq &&
+            !(channel149.ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC))))
+        return;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(10, kSecondScale, reinterpret_cast<uint64_t *>(&deadline));
+    awdlCountryDiscovery = true;
+    awdlCountryNoticeSeen = false;
+    bool timedOut = false;
+    while (!awdlCountryNoticeSeen && !timedOut) {
+        awdlCountryScanDone = false;
+        const int err = iwx_umac_scan(sc, 0);
+        ++awdlCountryScans;
+        if (err) {
+            awdlLog("country scan failed: %d\n", err);
+            awdlCountryScanDone = true;
+            break;
+        }
+        while (!awdlCountryScanDone && !awdlCountryNoticeSeen) {
+            const int result = getMainCommandGate()->commandSleep(&awdlCountryDiscovery, deadline, THREAD_UNINT);
+            if (generation != sc->sc_generation) {
+                awdlCountryDiscovery = false;
+                return;
+            }
+            if (result != THREAD_AWAKENED) {
+                timedOut = true;
+                break;
+            }
+        }
+    }
+    if (!awdlCountryScanDone) {
+        (void)iwx_umac_scan_abort(sc);
+        AbsoluteTime stopDeadline;
+        clock_interval_to_deadline(1, kSecondScale, reinterpret_cast<uint64_t *>(&stopDeadline));
+        while (!awdlCountryScanDone && generation == sc->sc_generation) {
+            if (getMainCommandGate()->commandSleep(&awdlCountryDiscovery, stopDeadline, THREAD_UNINT) != THREAD_AWAKENED)
+                break;
+        }
+    }
+    awdlCountryDiscovery = false;
+    if (generation == sc->sc_generation && awdlCountryNoticeSeen)
+        (void)awdlCountryAnswer(sc);
+}
+
+extern IOCommandGate *_fCommandGate;
+static void itlMccScheduleApply()
+{
+    if (!mccUserCountry && !__atomic_load_n(&awdlStopping, __ATOMIC_ACQUIRE) && _fCommandGate && mccProbeTimer)
+        timeout_add_msec(&mccProbeTimer, 50);
+}
+
+int ItlIwx::
+iwx_mcc_apply_host_country(struct iwx_softc *sc, uint16_t country)
+{
+    static constexpr uint32_t kMccApiKey = 0xDEADBEE1U;
+    ItlAWDL::MccSample reply{};
+    const int generation = sc->sc_generation;
+    const int err = iwx_mcc_request(sc, country, IWX_MCC_SOURCE_MCC_API, &reply, true, kMccApiKey);
+    const bool accepted = !err && generation == sc->sc_generation &&
+        reply.status <= IWX_MCC_RESP_SAME_CHAN_PROFILE && reply.mcc == country;
+    char summary[200];
+    snprintf(summary, sizeof(summary),
+             "requested %c%c err %d status %u active %c%c src %u ch149 0x%04x ch36 0x%04x ch6 0x%04x gen %d accepted %u",
+             country >> 8, country & 255, err, reply.status,
+             (reply.mcc >> 8) >= 32 && (reply.mcc >> 8) < 127 ? (reply.mcc >> 8) : '?',
+             (reply.mcc & 255) >= 32 && (reply.mcc & 255) < 127 ? (reply.mcc & 255) : '?',
+             reply.source, reply.channel149, reply.channel36, reply.channel6, generation, accepted);
+    if (auto *root = IORegistryEntry::getRegistryRoot())
+        root->setProperty("ItlwmCountryOverride", summary);
+    if (!accepted) {
+        mccHostApplied = 0;
+        mccHostAppliedGen = -1;
+        return err ? err : EIO;
+    }
+    mccHostApplied = country;
+    mccHostAppliedGen = generation;
+    snprintf(sc->sc_fw_mcc, sizeof(sc->sc_fw_mcc), "%c%c", reply.mcc >> 8, reply.mcc & 255);
+    sc->sc_fw_mcc_int = htole16(reply.mcc);
+    if (sc->sc_ic.ic_event_handler)
+        (*sc->sc_ic.ic_event_handler)(&sc->sc_ic, IEEE80211_EVT_COUNTRY_CODE_UPDATE, nullptr);
+    return 0;
+}
+
+void ItlIwx::
+mccProbeTimeout(void *arg)
+{
+    auto *sc = static_cast<struct iwx_softc *>(arg);
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    auto *ic = &sc->sc_ic;
+    const uint16_t wanted = mccUserCountry ? mccUserCountry : uint16_t(__atomic_load_n(&mccHostCountry, __ATOMIC_ACQUIRE));
+    if (wanted && (mccHostApplied != wanted || mccHostAppliedGen != sc->sc_generation) &&
+        (IC2IFP(ic)->if_flags & IFF_RUNNING) && sc->sc_nvm.lar_enabled &&
+        !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL)))
+        (void)that->iwx_mcc_apply_host_country(sc, wanted);
+    const bool notice = mccProbeNoticePending;
+    mccProbeNoticePending = false;
+    if (mccProbe && (IC2IFP(ic)->if_flags & IFF_RUNNING) &&
+        !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL))) {
+        auto record = [&](uint16_t country, uint8_t source, uint8_t trigger) {
+            ItlAWDL::MccSample sample{};
+            sample.uptimeSeconds = mccUptimeSeconds();
+            sample.state = uint8_t(ic->ic_state);
+            sample.trigger = trigger;
+            if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss && ic->ic_bss->ni_chan)
+                sample.bssChannel = uint8_t(ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan));
+            if (that->iwx_mcc_request(sc, country, source, &sample, false) == 0)
+                ItlAWDL::regulatoryAppend(mccSamples, nitems(mccSamples), mccSampleCount, sample);
+        };
+        const uint16_t current = 'Z' << 8 | 'Z';
+        // Once, the way Linux offers it at startup: the laptop maker's value.
+        if (mccBiosCountry && !mccBiosSent) {
+            mccBiosSent = true;
+            record(mccBiosCountry, IWX_MCC_SOURCE_BIOS, ItlAWDL::kMccBiosReply);
+            record(current, IWX_MCC_SOURCE_GET_CURRENT, ItlAWDL::kMccRead);
+        }
+        // The firmware's own country and source, as it reported them.
+        if (notice) {
+            mccEchoAnswered = true;
+            mccEchoLastSeconds = mccUptimeSeconds();
+            record(mccEchoCountry, mccEchoSource, ItlAWDL::kMccEchoReply);
+        }
+        record(current, IWX_MCC_SOURCE_GET_CURRENT, notice ? ItlAWDL::kMccReadAfterNotice : ItlAWDL::kMccRead);
+        mccProbePublish();
+    }
+    if (mccProbe && !(sc->sc_flags & IWX_FLAG_SHUTDOWN) && mccSampleCount < nitems(mccSamples))
+        timeout_add_sec(&mccProbeTimer, 15);
+}
+
+int ItlIwx::
 iwx_send_update_mcc_cmd(struct iwx_softc *sc, const char *alpha2)
 {
     XYLog("%s\n", __FUNCTION__);
@@ -9975,7 +23653,9 @@ iwx_send_update_mcc_cmd(struct iwx_softc *sc, const char *alpha2)
     mcc_cmd.mcc = htole16(alpha2[0] << 8 | alpha2[1]);
     if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
         isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_LAR_MULTI_MCC))
-        mcc_cmd.source_id = IWX_MCC_SOURCE_GET_CURRENT;
+        // ZZ reads the firmware's current domain. A real country is a request the
+        // firmware may still refuse, and its reply is what fills the channel map.
+        mcc_cmd.source_id = alpha2[0] == 'Z' && alpha2[1] == 'Z' ? IWX_MCC_SOURCE_GET_CURRENT : IWX_MCC_SOURCE_ME;
     else
         mcc_cmd.source_id = IWX_MCC_SOURCE_OLD_FW;
     
@@ -10049,7 +23729,7 @@ iwx_init_hw(struct iwx_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
-    int err, i;
+    int err, i, generation = sc->sc_generation;
     
     err = iwx_preinit(sc);
     if (err)
@@ -10090,17 +23770,17 @@ iwx_init_hw(struct iwx_softc *sc)
     if (err) {
         XYLog("%s: could not init bt coex (error %d)\n",
                DEVNAME(sc), err);
-        return err;
+        goto err;
     }
     
     err = iwx_send_soc_conf(sc);
     if (err)
-        return err;
+        goto err;
     
     if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DQA_SUPPORT)){
         err = iwx_send_dqa_cmd(sc);
         if (err)
-            return err;
+            goto err;
     }
     
     /* Add auxiliary station for scanning */
@@ -10133,6 +23813,7 @@ iwx_init_hw(struct iwx_softc *sc)
         if (err) {
             XYLog("%s: PCIe LTR configuration failed (error %d)\n",
                   DEVNAME(sc), err);
+            goto err;
         }
     }
     
@@ -10150,12 +23831,31 @@ iwx_init_hw(struct iwx_softc *sc)
     }
     
     if (sc->sc_nvm.lar_enabled) {
-        err = iwx_send_update_mcc_cmd(sc, "ZZ");
+        const uint16_t initCountry = mccUserCountry ? mccUserCountry :
+            uint16_t(__atomic_load_n(&mccHostCountry, __ATOMIC_ACQUIRE));
+        if (initCountry) {
+            err = iwx_mcc_apply_host_country(sc, initCountry);
+            if (err) {
+                XYLog("%s: host country %c%c refused (%d), falling back to world domain\n",
+                      DEVNAME(sc), initCountry >> 8, initCountry & 255, err);
+                err = iwx_send_update_mcc_cmd(sc, awdlRx ? awdlCountry : "ZZ");
+            }
+        } else {
+            err = iwx_send_update_mcc_cmd(sc, awdlRx ? awdlCountry : "ZZ");
+            // A refused country must not take Wi-Fi down: fall back to the world domain.
+            if (err && awdlRx && strcmp(awdlCountry, "ZZ")) {
+                awdlLog("country %s refused: %d\n", awdlCountry, err);
+                memcpy(awdlCountry, "ZZ", sizeof(awdlCountry));
+                err = iwx_send_update_mcc_cmd(sc, "ZZ");
+            }
+        }
         if (err) {
             XYLog("%s: could not init LAR (error %d)\n",
                    DEVNAME(sc), err);
             goto err;
         }
+        if (mccProbe && !timeout_pending(&mccProbeTimer))
+            timeout_add_sec(&mccProbeTimer, 5);
     }
     
     err = iwx_config_umac_scan(sc);
@@ -10173,7 +23873,8 @@ iwx_init_hw(struct iwx_softc *sc)
     }
     
 err:
-    iwx_nic_unlock(sc);
+    if (generation == sc->sc_generation)
+        iwx_nic_unlock(sc);
     return err;
 }
 
@@ -10206,6 +23907,14 @@ iwx_allow_mcast(struct iwx_softc *sc)
 int ItlIwx::
 iwx_init(struct _ifnet *ifp)
 {
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                ItlIwx *that = (ItlIwx *)arg0;
+                return that->iwx_init((struct _ifnet *)arg1);
+            }, this, ifp);
+    }
+
     XYLog("%s\n", __FUNCTION__);
     struct iwx_softc *sc = (struct iwx_softc *)ifp->if_softc;
     struct ieee80211com *ic = &sc->sc_ic;
@@ -10224,11 +23933,22 @@ iwx_init(struct _ifnet *ifp)
     //    KASSERT(sc->task_refs.refs == 0);
     //    refcnt_init(&sc->task_refs);
     
-    err = iwx_init_hw(sc);
-    if (err) {
-        if (generation == sc->sc_generation)
-            iwx_stop_device(sc);
-        return err;
+#ifdef AIRPORT_WCL
+    if (ic->ic_event_handler)
+        ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
+#endif
+    for (int attempt = 0; ; attempt++) {
+        err = iwx_init_hw(sc);
+        if (generation != sc->sc_generation)
+            return ENXIO;
+        if (!err)
+            break;
+        generation = ++sc->sc_generation;
+        iwx_stop_device(sc);
+        if (attempt != 0 || err == ENXIO || !(ifp->if_flags & IFF_UP) ||
+            (sc->sc_flags & (IWX_FLAG_RFKILL | IWX_FLAG_HW_ERR)))
+            return err;
+        XYLog("%s: retrying firmware initialization after error %d\n", DEVNAME(sc), err);
     }
     
     if (sc->sc_nvm.sku_cap_11n_enable)
@@ -10245,8 +23965,42 @@ iwx_init(struct _ifnet *ifp)
     ifp->if_flags |= IFF_RUNNING;
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
+        // Before the channel map is refreshed below, so the reply reaches the active set.
+        if (awdlRx && awdlRxChannel6 && awdlWant149)
+            awdlCountryScan(sc);
+        if (awdlRx) {
+            // Initial attachment precedes firmware channel discovery. Unlike
+            // scanning, monitor RUN never refreshes the active set or fills
+            // the BSS legacy rate table. Use the normal net80211 routines.
+            err = ieee80211_setmode(ic, IEEE80211_MODE_AUTO);
+            if (err) {
+                awdlLog("monitor channel initialization failed: %d\n", err);
+                return err;
+            }
+        }
+        if (awdlRx) {
+            if (awdlRxChannel6) {
+                const auto &candidate = ic->ic_channels[149];
+                awdlFixedChannel = ItlAWDL::fixedChannelFor(awdlWant149,
+                    candidate.ic_freq && isset(ic->ic_chan_active, 149),
+                    candidate.ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC));
+            }
+            const unsigned first = awdlRxChannel6 ? awdlFixedChannel : awdlRxChannels[0];
+            if (!ic->ic_channels[first].ic_freq || !isset(ic->ic_chan_active, first)) {
+                awdlLog("monitor initial channel %u unavailable\n", first);
+                return EINVAL;
+            }
+            awdlLog("entering monitor RUN, ch%u flags %x\n", first, ic->ic_channels[first].ic_flags);
+            ic->ic_ibss_chan = &ic->ic_channels[first];
+        }
         ic->ic_bss->ni_chan = ic->ic_ibss_chan;
+        if (awdlRx) {
+            ic->ic_bss->ni_rates = ic->ic_sup_rates[ieee80211_chan2mode(ic, ic->ic_ibss_chan)];
+            ic->ic_bss->ni_txrate = 0;
+        }
         ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+        if (awdlRx && !awdlStopping && !timeout_pending(&awdlRxTimer))
+            timeout_add_sec(&awdlRxTimer, 6);
         return 0;
     }
     
@@ -10256,17 +24010,25 @@ iwx_init(struct _ifnet *ifp)
      * ieee80211_begin_scan() ends up scheduling iwx_newstate_task().
      * Wait until the transition to SCAN state has completed.
      */
-    do {
-        err = tsleep_nsec(&ic->ic_state, PCATCH, "iwxinit",
-            SEC_TO_NSEC(1));
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(1, kSecondScale,
+        reinterpret_cast<uint64_t *>(&deadline));
+    while (ic->ic_state != IEEE80211_S_SCAN) {
+        int result = getMainCommandGate()->commandSleep(&ic->ic_state, deadline, THREAD_UNINT);
         if (generation != sc->sc_generation)
             return ENXIO;
-        if (err) {
+        if (result != THREAD_AWAKENED && ic->ic_state != IEEE80211_S_SCAN) {
             iwx_stop(ifp);
-            return err;
+            return (result == THREAD_TIMED_OUT) ? EWOULDBLOCK : EINTR;
         }
-    } while (ic->ic_state != IEEE80211_S_SCAN);
-    
+    }
+    if (generation != sc->sc_generation)
+        return ENXIO;
+
+#ifdef AIRPORT_WCL
+    if (ic->ic_event_handler)
+        ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_READY, NULL);
+#endif
     return 0;
 }
 
@@ -10282,13 +24044,15 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
     mbuf_t m;
     int ac = EDCA_AC_BE; /* XXX */
     
-    if (!(ifp->if_flags & IFF_RUNNING) ||  ifq_is_oactive(&ifp->if_snd)) {
+    if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd) ||
+        (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_TXFLUSH)) ||
+        (ic->ic_state == IEEE80211_S_RUN && sc->ns_nstate != IEEE80211_S_RUN)) {
         return kIOReturnError;
     }
     
     for (;;) {
         /* why isn't this done per-queue? */
-        if (sc->qfullmsk != 0) {
+        if (!sc->qfullmsk.empty()) {
             ifq_set_oactive(&ifp->if_snd);
             break;
         }
@@ -10355,20 +24119,54 @@ iwx_start(struct _ifnet *ifp)
 {
     struct iwx_softc *sc = (struct iwx_softc*)ifp->if_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
-    that->getMainCommandGate()->attemptAction(_iwx_start_task, &that->com.sc_ic.ic_ac.ac_if);
+
+    IOReturn ret = that->getMainCommandGate()->runAction(
+        _iwx_start_task,
+        &that->com.sc_ic.ic_ac.ac_if
+    );
+
+    if (ret != kIOReturnSuccess)
+        XYLog("%s: iwx_start runAction ret=0x%x\n", DEVNAME(sc), ret);
 }
 
 void ItlIwx::
 iwx_stop(struct _ifnet *ifp)
 {
+    if (!getMainWorkLoop()->inGate()) {
+        getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                ItlIwx *that = (ItlIwx *)arg0;
+                that->iwx_stop((struct _ifnet *)arg1);
+                return kIOReturnSuccess;
+            }, this, ifp);
+        return;
+    }
+
     struct iwx_softc *sc = (struct iwx_softc *)ifp->if_softc;
+    // Wi-Fi off, sleep, or a firmware restart while connected: tell the network first (#130).
+    // The leave may wait with the gate released. If another stop and a new start ran meanwhile (a new generation
+    // with the interface running again), this older stop request is already superseded and must not take down the
+    // firmware that start brought up. A stop that ran alone left the card stopped, and stopping again is harmless.
+    const int leaveGeneration = sc->sc_generation;
+    iwx_leave_bss(sc);
+    if (leaveGeneration != sc->sc_generation && (ifp->if_flags & IFF_RUNNING))
+        return;
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     int i, s = splnet();
     
     //    rw_assert_wrlock(&sc->ioctl_rwl);
     
+#ifndef AIRPORT_WCL
+    nativeScan.reset(ECANCELED);
+    nativeNormalScanInFlight = nativeScanSubmitting = nativeDeferredState = false;
+#endif
     sc->sc_flags |= IWX_FLAG_SHUTDOWN; /* Disallow new tasks. */
+    sc->sc_generation++;
+    getMainCommandGate()->commandWakeup(&awdlCoexAddingGen);
+    getMainCommandGate()->commandWakeup(&sc->sc_uc.uc_intr);
+    getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
+    getMainCommandGate()->commandWakeup(&ic->ic_state);
     
     /* Cancel scheduled tasks and let any stale tasks finish up. */
     task_del(systq, &sc->init_task);
@@ -10383,13 +24181,17 @@ iwx_stop(struct _ifnet *ifp)
     
     /* Reset soft state. */
     
-    sc->sc_generation++;
-    for (i = 0; i < nitems(sc->sc_cmd_resp_pkt); i++) {
-        ::free(sc->sc_cmd_resp_pkt[i]);
-        sc->sc_cmd_resp_pkt[i] = NULL;
-        sc->sc_cmd_resp_len[i] = 0;
-    }
     ifp->if_flags &= ~IFF_RUNNING;
+#ifdef AIRPORT_WCL
+    // A stopped firmware scan cannot deliver its completion event.
+    ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
+    ic->ic_wcl_scan_requested = false;
+    ic->ic_wcl_scan_active = false;
+    ic->ic_wcl_scan_ssid_length = 0;
+    if (ic->ic_event_handler)
+        ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
+#endif
+
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
     
@@ -10405,7 +24207,6 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_flags &= ~IWX_FLAG_STA_ACTIVE;
     sc->sc_flags &= ~IWX_FLAG_TE_ACTIVE;
     sc->sc_flags &= ~IWX_FLAG_HW_ERR;
-    sc->sc_flags &= ~IWX_FLAG_SHUTDOWN;
     sc->sc_flags &= ~IWX_FLAG_TXFLUSH;
 
     sc->sc_rx_ba_sessions = 0;
@@ -10423,6 +24224,7 @@ iwx_stop(struct _ifnet *ifp)
     }
     
     ifp->if_timer = sc->sc_tx_timer = 0;
+    sc->sc_flags &= ~IWX_FLAG_SHUTDOWN;
     
     splx(s);
 }
@@ -10455,7 +24257,7 @@ iwx_watchdog(struct _ifnet *ifp)
             that->iwx_nic_error(sc);
 #endif
             if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
-                task_add(systq, &sc->init_task);
+                { itlFwNoteRestart(4); task_add(systq, &sc->init_task); }
             ifp->netStat->outputErrors++;
             return;
         }
@@ -10621,6 +24423,20 @@ iwx_nic_umac_error(struct iwx_softc *sc)
         return;
     }
     
+    if (itlFwCrashRec && itlFwCrashCount) {   // the UMAC's own assert, beside the LMAC table
+        ItlFwCrashRecord &r = itlFwCrashRecords[(itlFwCrashCount - 1) % 4];
+        r.uvalid = table.valid;
+        r.uid = table.error_id;
+        r.ublink1 = table.blink1;
+        r.ublink2 = table.blink2;
+        r.uilink1 = table.ilink1;
+        r.uilink2 = table.ilink2;
+        r.ud1 = table.data1;
+        r.ud2 = table.data2;
+        r.ud3 = table.data3;
+        r.ucmd = table.cmd_header;
+        itlFwRawUmacCount = iwx_read_mem(sc, base, itlFwRawUmac, kItlFwRawUmacWords) ? 0 : uint8_t(kItlFwRawUmacWords);
+    }
     if (ERROR_START_OFFSET <= table.valid * ERROR_ELEM_SIZE) {
         XYLog("%s: Start UMAC Error Log Dump:\n", DEVNAME(sc));
         XYLog("%s: Status: 0x%x, count: %d\n", DEVNAME(sc),
@@ -10718,6 +24534,27 @@ iwx_nic_error(struct iwx_softc *sc)
         XYLog("%s: errlog not found, skipping\n", DEVNAME(sc));
         return;
     }
+    if (itlFwCrashRec) {   // kept across the restart
+        ItlFwCrashRecord &r = itlFwCrashRecords[itlFwCrashCount % 4];
+        r = ItlFwCrashRecord{awdlUptimeUS(), sc->sc_generation, table.valid, table.error_id, table.trm_hw_status0,
+                             table.trm_hw_status1, table.blink2, table.ilink1, table.ilink2, table.data1, table.data2,
+                             table.data3, table.last_cmd_id, table.hcmd, table.gp2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        {   // the commands that led up to it
+            const uint64_t nowUS = r.upUS;
+            const uint32_t total = itlFwCmdHistNext < kItlFwCmdHist ? itlFwCmdHistNext : kItlFwCmdHist;
+            for (uint32_t k = 0; k < total; ++k) {
+                const unsigned slot = (itlFwCmdHistNext - total + k) % kItlFwCmdHist;
+                r.histCode[k] = itlFwCmdHistCode[slot];
+                r.histMsBefore[k] = uint32_t(nowUS > itlFwCmdHistUS[slot] ? (nowUS - itlFwCmdHistUS[slot]) / 1000 : 0);
+                r.histLen[k] = itlFwCmdHistLen[slot];
+            }
+            r.histCount = uint8_t(total);
+        }
+        itlFwRawUS = r.upUS;
+        itlFwRawUmacCount = 0;   // filled by iwx_nic_umac_error for this crash
+        itlFwRawLmacCount = iwx_read_mem(sc, base, itlFwRawLmac, kItlFwRawLmacWords) ? 0 : uint8_t(kItlFwRawLmacWords);
+        ++itlFwCrashCount;
+    }
     
     if (ERROR_START_OFFSET <= table.valid * ERROR_ELEM_SIZE) {
         XYLog("%s: Start Error Log Dump:\n", DEVNAME(sc));
@@ -10813,6 +24650,32 @@ struct iwl_pnvm_init_complete_ntfy {
     uint32_t status;
 } __packed; /* PNVM_INIT_COMPLETE_NTFY_S_VER_1 */
 
+/*
+ * Number of bytes of an RX buffer that iwx_rx_pkt() will consume. Must
+ * stop exactly where the packet loop in iwx_rx_pkt() stops; the bytes
+ * after this point are zeroed instead of copied from the bounce buffer.
+ */
+size_t ItlIwx::
+iwx_rx_buf_used(struct iwx_softc *sc, const uint8_t *buf)
+{
+    struct iwx_rx_packet *pkt;
+    const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
+    uint32_t offset = 0, len;
+    
+    while (offset + minsz < IWX_RBUF_SIZE) {
+        pkt = (struct iwx_rx_packet *)(buf + offset);
+        if (!iwx_rx_pkt_valid(pkt))
+            break;
+        len = sizeof(pkt->len_n_flags) + iwx_rx_packet_len(pkt);
+        if (len < minsz || len > (IWX_RBUF_SIZE - offset))
+            break;
+        offset += roundup(len, IWX_FH_RSCSR_FRAME_ALIGN);
+        if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
+            break;
+    }
+    return MIN(offset, IWX_RBUF_SIZE);
+}
+
 void ItlIwx::
 iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 {
@@ -10821,13 +24684,26 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
     uint32_t offset = 0, nextoff = 0, nmpdu = 0, len;
     mbuf_t m0, m;
     const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
-    int qid, idx, code, handled = 1;
+    int qid, idx, code, handled;
     
     //    bus_dmamap_sync(sc->sc_dmat, data->map, 0, IWX_RBUF_SIZE,
     //        BUS_DMASYNC_POSTREAD);
     
+    const uint8_t *rxbuf = (const uint8_t *)bus_dmamap_rx_data(data->map, IWX_RBUF_SIZE);
+    if (rxbuf) {
+        /* Copy only the packets the firmware wrote, zero the rest. */
+        if (!bus_dmamap_read_used(data->map, data->m,
+            iwx_rx_buf_used(sc, rxbuf), IWX_RBUF_SIZE)) {
+            ifp->netStat->inputErrors++;
+            return;
+        }
+    } else if (!bus_dmamap_read(data->map, data->m, IWX_RBUF_SIZE)) {
+        ifp->netStat->inputErrors++;
+        return;
+    }
     m0 = data->m;
     while (m0 && offset + minsz < IWX_RBUF_SIZE) {
+        handled = 1;
         pkt = (struct iwx_rx_packet *)((uint8_t*)mbuf_data(m0) + offset);
         qid = pkt->hdr.qid;
         idx = pkt->hdr.idx;
@@ -10845,7 +24721,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
          * LEGACY group. Firmware API versions >= 50 reject commands
          * in group 0, forcing us to use this hack.
          */
-        if (iwx_cmd_groupid(code) == IWX_LONG_GROUP) {
+        if (iwx_cmd_groupid(code) == IWX_LONG_GROUP &&
+            qid == IWX_DQA_CMD_QUEUE && idx < sc->txq[qid].ring_count) {
             struct iwx_tx_ring *ring = &sc->txq[qid];
             struct iwx_tx_data *txdata = &ring->data[idx];
             if (txdata->flags & IWX_TXDATA_FLAG_CMD_IS_NARROW)
@@ -10865,13 +24742,42 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             KASSERT(data->m != m0, "data->m != m0");
         }
         
+        if (code == IWX_STATISTICS_NOTIFICATION || code == IWX_STATISTICS_CMD) {
+            const size_t length = iwx_rx_packet_payload_len(pkt);
+            const bool observe = awdlRadioProbe && (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) &&
+                sc->sc_ic.ic_opmode == IEEE80211_M_MONITOR && sc->sc_ic.ic_state == IEEE80211_S_RUN &&
+                !awdlBackgroundScanActive && !awdlCountryDiscovery;
+            if (observe) {
+                if (code == IWX_STATISTICS_CMD)
+                    awdlRadioLastCommandLength = uint32_t(length);
+                else
+                    awdlRadioLastNotificationLength = uint32_t(length);
+                if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_NEW_RX_STATS) &&
+                    length == sizeof(iwx_notif_statistics)) {
+                    const struct iwx_notif_statistics *stats;
+                    SYNC_RESP_STRUCT(stats, pkt, const struct iwx_notif_statistics *);
+                    awdlNoteRadioStatistics(stats->general.common);
+                    awdlRadioReportUS = awdlUptimeUS();
+                } else if (!isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_NEW_RX_STATS) &&
+                           length == sizeof(iwx_notif_statistics_v11)) {
+                    const struct iwx_notif_statistics_v11 *stats;
+                    SYNC_RESP_STRUCT(stats, pkt, const struct iwx_notif_statistics_v11 *);
+                    awdlNoteRadioStatistics(stats->general.common);
+                    awdlRadioReportUS = awdlUptimeUS();
+                } else if (code == IWX_STATISTICS_NOTIFICATION || length > sizeof(uint32_t)) {
+                    ++awdlRadioUnexpectedLengths;
+                }
+            }
+        }
         switch (code) {
             case IWX_REPLY_RX_PHY_CMD:
                 iwx_rx_rx_phy_cmd(sc, pkt, data);
                 break;
                 
             case IWX_REPLY_RX_MPDU_CMD: {
-                size_t maxlen = IWX_RBUF_SIZE - offset - minsz;
+                // This notification's own payload length (checked above against the buffer), not the
+                // space left in the buffer: a firmware record can't then reach into the next one.
+                size_t maxlen = iwx_rx_packet_payload_len(pkt);
                 nextoff = offset +
                 roundup(len, IWX_FH_RSCSR_FRAME_ALIGN);
                 nextpkt = (struct iwx_rx_packet *)
@@ -10935,7 +24841,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                         sc->sc_uc.uc_ok = 1;
                     else
                         sc->sc_uc.uc_ok = 0;
-                } else {
+                } else if (IWX_NOTIF_FITS(pkt, struct iwx_alive_resp_v5)) {
                     SYNC_RESP_STRUCT(resp5, pkt, struct iwx_alive_resp_v5 *);
                     sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
                                                                      resp5->lmac_data[0].dbg_ptrs.error_event_table_ptr);
@@ -10958,10 +24864,13 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                                  sc->sku_id[0],
                                  sc->sku_id[1],
                                  sc->sku_id[2]);
+                } else {
+                    // Neither known size: report a failed start instead of reading past the record.
+                    sc->sc_uc.uc_ok = 0;
                 }
                 
                 sc->sc_uc.uc_intr = 1;
-                wakeupOn(&sc->sc_uc);
+                getMainCommandGate()->commandWakeup(&sc->sc_uc.uc_intr);
                 break;
             }
                 
@@ -10969,9 +24878,13 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 struct iwx_notif_statistics *stats;
                 struct iwx_notif_statistics_v11 *stats_v11;
                 if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_NEW_RX_STATS)) {
+                    if (iwx_rx_packet_payload_len(pkt) < sizeof(*stats))
+                        break;
                     SYNC_RESP_STRUCT(stats, pkt, struct iwx_notif_statistics *);
                     sc->sc_noise = iwx_get_noise((uint8_t *)&stats->rx.general.beacon_silence_rssi_a);
                 } else {
+                    if (iwx_rx_packet_payload_len(pkt) < sizeof(*stats_v11))
+                        break;
                     SYNC_RESP_STRUCT(stats_v11, pkt, struct iwx_notif_statistics_v11 *);
                     sc->sc_noise = iwx_get_noise((uint8_t *)&stats_v11->rx.general.beacon_silence_rssi_a);
                 }
@@ -10991,9 +24904,9 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_ct_kill_notif *);
                 XYLog("%s: device at critical temperature (%u degC), "
                        "stopping device\n",
-                       DEVNAME(sc), le16toh(notif->temperature));
+                       DEVNAME(sc), IWX_NOTIF_FITS(pkt, struct iwx_ct_kill_notif) ? le16toh(notif->temperature) : 0);
                 sc->sc_flags |= IWX_FLAG_HW_ERR;
-                task_add(systq, &sc->init_task);
+                { itlFwNoteRestart(5); task_add(systq, &sc->init_task); }
                 break;
             }
                 
@@ -11025,7 +24938,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_SCD_QUEUE_CFG: {
                 size_t pkt_len;
                 
-                if (sc->sc_cmd_resp_pkt[idx] == NULL)
+                if (qid != IWX_DQA_CMD_QUEUE ||
+                    idx >= sc->txq[IWX_DQA_CMD_QUEUE].ring_count ||
+                    !(sc->txq[IWX_DQA_CMD_QUEUE].data[idx].flags & IWX_TXDATA_FLAG_CMD_PENDING) ||
+                    sc->sc_cmd_resp_pkt[idx] == NULL)
                     break;
                 
                 //            bus_dmamap_sync(sc->sc_dmat, data->map, 0,
@@ -11049,20 +24965,56 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             }
                 
             case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP, IWX_PNVM_INIT_COMPLETE_NTFY):
-                wakeupOn(&sc->sc_init_complete);
+                sc->sc_init_complete |= IWX_PNVM_COMPLETE;
+                getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
                 struct iwl_pnvm_init_complete_ntfy *pnvm_ntf;
                 SYNC_RESP_STRUCT(pnvm_ntf, pkt, struct iwl_pnvm_init_complete_ntfy *);
-                XYLog("PNVM complete notification received with status 0x%0x\n", le32toh(pnvm_ntf->status));
+                if (IWX_NOTIF_FITS(pkt, struct iwl_pnvm_init_complete_ntfy))
+                    XYLog("PNVM complete notification received with status 0x%0x\n", le32toh(pnvm_ntf->status));
                 break;
                 
             case IWX_INIT_COMPLETE_NOTIF:
                 sc->sc_init_complete |= IWX_INIT_COMPLETE;
-                wakeupOn(&sc->sc_init_complete);
+                getMainCommandGate()->commandWakeup(&sc->sc_init_complete);
                 break;
                 
             case IWX_SCAN_COMPLETE_UMAC: {
                 struct iwx_umac_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_umac_scan_complete *);
+#ifndef AIRPORT_WCL
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_complete)) break;
+                const uint32_t uid = le32toh(notif->uid);
+                if (nativeScan.owns(uid)) {
+                    if (nativeScan.pending)
+                        nativeScan.finish(notif->status == IWX_SCAN_OFFLOAD_COMPLETED ? 0 : ECANCELED);
+                    nativeScan.draining = nativeScan.submitted = false;
+                    sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+                    if (nativeDeferredState) {
+                        nativeDeferredState = false;
+                        sc->ns_nstate = nativeNextState;
+                        sc->ns_arg = nativeNextArg;
+                        iwx_add_task(sc, sc->sc_nswq, &sc->newstate_task);
+                    }
+                    break;
+                }
+                if (uid || nativeScan.submitted) break; // stale native or normal completion
+                nativeNormalScanInFlight = false;
+                if (nativeScan.pending) {
+                    awdlBackgroundScanActive = false;
+                    if (awdlCountryDiscovery) {
+                        awdlCountryScanDone = true;
+                        getMainCommandGate()->commandWakeup(&awdlCountryDiscovery);
+                    }
+                    sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+                    sc->sc_ic.ic_flags &= ~IEEE80211_F_BGSCAN;
+                    break;
+                }
+#endif
+                awdlBackgroundScanActive = false;
+                if (awdlCountryDiscovery) {
+                    awdlCountryScanDone = true;
+                    getMainCommandGate()->commandWakeup(&awdlCountryDiscovery);
+                }
                 iwx_endscan(sc);
                 break;
             }
@@ -11070,12 +25022,23 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_SCAN_ITERATION_COMPLETE_UMAC: {
                 struct iwx_umac_scan_iter_complete_notif *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_umac_scan_iter_complete_notif *);
+#ifndef AIRPORT_WCL
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_iter_complete_notif)) break;
+                if (le32toh(notif->uid) || nativeScan.busy()) break;
+#endif
+                awdlBackgroundScanActive = false;
+                if (awdlCountryDiscovery) {
+                    awdlCountryScanDone = true;
+                    getMainCommandGate()->commandWakeup(&awdlCountryDiscovery);
+                }
                 iwx_endscan(sc);
                 break;
             }
                 
             case IWX_MCC_CHUB_UPDATE_CMD: {
                 struct iwx_mcc_chub_notif *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_mcc_chub_notif))
+                    break;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_mcc_chub_notif *);
                 iwx_mcc_update(sc, notif);
                 break;
@@ -11083,6 +25046,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 
             case IWX_REPLY_ERROR: {
                 struct iwx_error_resp *resp;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_error_resp))
+                    break;
                 SYNC_RESP_STRUCT(resp, pkt, struct iwx_error_resp *);
                 XYLog("%s: firmware error 0x%x, cmd 0x%x\n",
                       DEVNAME(sc), le32toh(resp->error_type),
@@ -11093,6 +25058,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_TIME_EVENT_NOTIFICATION: {
                 struct iwx_time_event_notif *notif;
                 uint32_t action;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_time_event_notif))
+                    break;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_time_event_notif *);
                 
                 if (sc->sc_time_event_uid != le32toh(notif->unique_id))
@@ -11137,6 +25104,9 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 break; /* happens in monitor mode; ignore for now */
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_TLC_MNG_CONFIG_CMD):
                 break;
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_STA_HE_CTXT_CMD):
+                /* Empty command ACK; complete the synchronous HE setup below. */
+                break;
                 
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP,
                              IWX_TLC_MNG_UPDATE_NOTIF): {
@@ -11149,7 +25119,93 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 
             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_NOTIF): {
                 struct iwx_session_prot_notif *notif;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_session_prot_notif))
+                    break;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_session_prot_notif *);
+                // the listener's own sessions, kept away from the station's bookkeeping below.
+                if (awdlSchedSp && awdlSchedSpSent && le32toh(notif->mac_id) == awdlSchedSpMacId) {
+                    const uint64_t spNow = awdlUptimeUS();
+                    const bool spOK = le32toh(notif->status) != 0;
+                    if (!spOK)
+                        ++awdlSchedSpFails;
+                    if (le32toh(notif->start) && !spOK) {
+                        // a failed start opens no window; wait for its paired end before the next request.
+                        ++awdlSchedSpFailedStarts;
+                        awdlSchedSpActive = false;
+                        awdlSchedSpRunStartUS = 0;
+                        awdlSchedSpPublish();
+                    } else if (le32toh(notif->start)) {
+                        if (awdlSlotDiag) {
+                            awdlSlotRunOpen = true;
+                            awdlSlotRunPlanStartUS = awdlSchedSpAwaitStart ? awdlSchedSpRunStartUS : 0;
+                            awdlSlotRunPlanEndUS = awdlSchedSpPlannedEndUS;
+                            awdlSlotRunReqUS = awdlSchedSpSentUS;
+                            awdlSlotRunActionMark = awdlCoexAwdlAction;
+                            awdlSlotRunUcastMark = awdlSlotUcastToUs;
+                            awdlSlotRunChannel = uint8_t(awdlSchedSpMacId == kAwdlSchedCh6MacId ?
+                                                         kAwdlSchedCh6Channel : awdlCoexChannel);
+                            awdlSlotRunFlags = uint8_t((awdlCoexPromiscLive ? ItlAWDL::kSlotFlagPromiscStart : 0) |
+                                (awdlPeerAnyAdded() ? ItlAWDL::kSlotFlagStationStart : 0));
+                        }
+                        if (!awdlStartFirstOkUS)
+                            awdlStartFirstOkUS = spNow;
+                        ++awdlSchedSpStarts;
+                        awdlSchedStartedGen = sc->sc_generation;
+                        awdlSchedSpActive = true;
+                        awdlSchedSpStartUS = spNow;
+                        awdlSchedSpAwdlMark = awdlCoexAwdlAction + awdlCoexAwdlData;
+                        // where the session really began against its run (plan runs only).
+                        if (awdlSchedSpAwaitStart && awdlSchedSpRunStartUS) {
+                            const uint64_t run = awdlSchedSpRunStartUS;
+                            if (awdlSchedSpSentUS > run) {
+                                ++awdlSchedStartMidRun;   // requested after the run had begun
+                            } else if (spNow <= run) {
+                                ++awdlSchedStartEarly;
+                                awdlSchedStartEarlySumUS += run - spNow;
+                            } else {
+                                const uint64_t late = spNow - run;
+                                ++(late < 1000 ? awdlSchedStartLate1 : late < 2000 ? awdlSchedStartLate2 :
+                                   late < 4000 ? awdlSchedStartLate4 : late < 8000 ? awdlSchedStartLate8 :
+                                   awdlSchedStartLateMore);
+                                if (late > awdlSchedStartLateMaxUS)
+                                    awdlSchedStartLateMaxUS = late;
+                            }
+                            awdlSchedSpRunStartUS = 0;
+                        }
+                        if (awdlSchedSpAwaitStart && spNow >= awdlSchedSpSentUS) {
+                            const uint64_t delay = spNow - awdlSchedSpSentUS;
+                            ++awdlSchedSpDelays;
+                            awdlSchedSpDelaySumUS += delay;
+                            if (delay < awdlSchedSpDelayMinUS) awdlSchedSpDelayMinUS = delay;
+                            if (delay > awdlSchedSpDelayMaxUS) awdlSchedSpDelayMaxUS = delay;
+                        }
+                        awdlSchedSpAwaitStart = false;
+                    } else {
+                        ++awdlSchedSpEnds;
+                        awdlSchedSpEndedUS = spNow;
+                        if (awdlSlotDiag && awdlSlotRunOpen && awdlSchedSpActive && awdlSchedSpStartUS)
+                            awdlSlotDiagState.noteRun(awdlSchedPlanClockNow,
+                                                      ItlAWDL::SlotDiag::bankFor(awdlSchedPlanListener),
+                                                      awdlSlotRunChannel, awdlSlotRunReqUS, awdlSlotRunPlanStartUS,
+                                                      awdlSlotRunPlanEndUS, awdlSchedSpStartUS, spNow,
+                                                      uint16_t(awdlCoexAwdlAction - awdlSlotRunActionMark),
+                                                      uint16_t(awdlSlotUcastToUs - awdlSlotRunUcastMark),
+                                                      uint8_t(awdlSlotRunFlags |
+                                                          (awdlCoexPromiscLive ? ItlAWDL::kSlotFlagPromiscEnd : 0) |
+                                                          (awdlPeerAnyAdded() ? ItlAWDL::kSlotFlagStationEnd : 0)));
+                        awdlSlotRunOpen = false;
+                        if (awdlSchedSpActive && awdlSchedSpStartUS) {
+                            const uint64_t len = spNow - awdlSchedSpStartUS;
+                            awdlSchedSpInUS += len;
+                            if (len < awdlSchedSpLenMinUS) awdlSchedSpLenMinUS = len;
+                            if (len > awdlSchedSpLenMaxUS) awdlSchedSpLenMaxUS = len;
+                            awdlSchedSpAwdlIn += awdlCoexAwdlAction + awdlCoexAwdlData - awdlSchedSpAwdlMark;
+                        }
+                        awdlSchedSpActive = false;
+                        awdlSchedSpAwaitStart = false;
+                    }
+                    break;
+                }
                 if (!notif->status) {
                     XYLog("Session protection failure\n");
                     sc->sc_flags &= ~IWX_FLAG_TE_ACTIVE;
@@ -11168,6 +25224,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             
             case IWX_WIDE_ID(IWX_LEGACY_GROUP, IWX_BAR_FRAME_RELEASE): {
                 struct iwx_bar_frame_release *release;
+                if (!IWX_NOTIF_FITS(pkt, struct iwx_bar_frame_release))     // before any field is read
+                    break;
                 SYNC_RESP_STRUCT(release, pkt, struct iwx_bar_frame_release *);
                 unsigned int baid = le32_get_bits(release->ba_info,
                                   IWX_BAR_FRAME_RELEASE_BAID_MASK);
@@ -11193,6 +25251,14 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                     break;
                 }
                 
+                if (sta_id == kAwdlBaStationId)
+                    ++awdlBaBarReleases;
+                // a cleared or never used entry has no buffer to release (and buf_size 0 would divide by zero).
+                if (!baid_data->reorder_buf.buf_size || baid_data->reorder_buf.removed ||
+                    baid_data->baid != baid) {
+                    ++awdlRxBaReleaseStale;
+                    break;
+                }
                 if (tid != baid_data->tid || sta_id != baid_data->sta_id) {
                     DPRINTFN(1, ("baid 0x%x is mapped to sta:%d tid:%d, but BAR release received for sta:%d tid:%d\n",
                                  baid, baid_data->sta_id, baid_data->tid, sta_id,
@@ -11330,7 +25396,7 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
         handled |= IWX_CSR_INT_BIT_RF_KILL;
         XYLog("%s RF_KILL has been toggled\n", __FUNCTION__);
         that->iwx_check_rfkill(sc);
-        task_add(systq, &sc->init_task);
+        { itlFwNoteRestart(6); task_add(systq, &sc->init_task); }
         rv = 1;
         goto out_ena;
     }
@@ -11356,7 +25422,7 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
         
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
         if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
-            task_add(systq, &sc->init_task);
+            { itlFwNoteRestart(7); task_add(systq, &sc->init_task); }
         rv = 1;
         goto out;
         
@@ -11367,7 +25433,7 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
         XYLog("%s: hardware error, stopping device \n", DEVNAME(sc));
         if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
             sc->sc_flags |= IWX_FLAG_HW_ERR;
-            task_add(systq, &sc->init_task);
+            { itlFwNoteRestart(8); task_add(systq, &sc->init_task); }
         }
         rv = 1;
         goto out;
@@ -11468,20 +25534,20 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
         
         XYLog("%s: fatal firmware error\n", DEVNAME(sc));
         if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
-            task_add(systq, &sc->init_task);
+            { itlFwNoteRestart(9); task_add(systq, &sc->init_task); }
         return 1;
     }
     
     if (inta_hw & IWX_MSIX_HW_INT_CAUSES_REG_RF_KILL) {
         that->iwx_check_rfkill(sc);
-        task_add(systq, &sc->init_task);
+        { itlFwNoteRestart(10); task_add(systq, &sc->init_task); }
     }
     
     if (inta_hw & IWX_MSIX_HW_INT_CAUSES_REG_HW_ERR) {
         XYLog("%s: hardware error, stopping device \n", DEVNAME(sc));
         if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
             sc->sc_flags |= IWX_FLAG_HW_ERR;
-            task_add(systq, &sc->init_task);
+            { itlFwNoteRestart(11); task_add(systq, &sc->init_task); }
         }
         return 1;
     }
@@ -12710,9 +26776,17 @@ iwx_match(IOPCIDevice *device)
 int ItlIwx::
 iwx_preinit(struct iwx_softc *sc)
 {
+    if (!getMainWorkLoop()->inGate()) {
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                ItlIwx *that = (ItlIwx *)arg0;
+                return that->iwx_preinit((struct iwx_softc *)arg1);
+            }, this, sc);
+    }
+
     struct ieee80211com *ic = &sc->sc_ic;
     struct _ifnet *ifp = IC2IFP(ic);
-    int err;
+    int err, generation = sc->sc_generation;
     static int attached;
     
     err = iwx_prepare_card_hw(sc);
@@ -12735,6 +26809,8 @@ iwx_preinit(struct iwx_softc *sc)
     }
     
     err = iwx_run_init_mvm_ucode(sc, 1);
+    if (generation != sc->sc_generation)
+        return ENXIO;
     iwx_stop_device(sc);
     if (err)
         return err;
@@ -13039,6 +27115,345 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     
     ic->ic_phytype = IEEE80211_T_OFDM;    /* not only, but not used */
     ic->ic_opmode = IEEE80211_M_STA;    /* default to BSS mode */
+    {
+        int dummy;
+        mccUserCountry = 0;
+        {
+            char country[3] = {};
+            if (PE_parse_boot_argn("itlwm_cc", country, sizeof(country))) {
+                unsigned a = uint8_t(country[0]), b = uint8_t(country[1]);
+                if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
+                if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
+                if (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z' &&
+                    !(a == 'Z' && b == 'Z') && !(a == 'X' && b == 'X'))
+                    mccUserCountry = uint16_t((a << 8) | b);
+            }
+        }
+        mccProbe = PE_parse_boot_argn("-itlmccprobe", &dummy, sizeof(dummy));
+        /*
+         * WPA3-Personal (SAE) is opt-in: it changes the RSN IE we advertise
+         * (MFP capability and the RSNXE element) and switches the handshake
+         * to the SAE commit/confirm exchange.  Without -itlwmwpa3 SAE is
+         * disabled and WPA2 joins behave exactly as before.
+         */
+        ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
+        timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
+        awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
+        // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
+        // reaches kprintf) on in normal use, and publish it as ITLAWDLLog, so a failed wake or firmware restart
+        // can be read back afterwards with ioreg. Works with or without the AirDrop flags.
+        if (PE_parse_boot_argn("-itllog", &dummy, sizeof(dummy)) && !itlLogOn) {
+            itlLogOn = true;
+            if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlLogSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLLog", live);
+                live->release();
+            }
+        }
+        awdlCoexProbe = itlAWDLBuildAllowed() && itlAWDLFlag("-itlawdlcoexprobe") &&
+            !PE_parse_boot_argn("-itlawdlrx", &dummy, sizeof(dummy));
+        // A new attach in the same loaded image starts with its timers allowed again.
+        awdlStopping = false;
+        awdlRawSamples = PE_parse_boot_argn("-itlawdlsamples", &dummy, sizeof(dummy));
+        awdlCoexRx = awdlCoexProbe && itlAWDLFlag("-itlawdlcoexrx");
+        awdlCoexTx = awdlCoexRx && itlAWDLFlag("-itlawdlcoextx");
+        awdlCoexMulti = awdlCoexTx && itlAWDLFlag("-itlawdlcoexmulti");
+        awdlCoexData = awdlCoexTx && itlAWDLFlag("-itlawdlcoexdata");
+        awdlCoexBaTxEnabled = awdlCoexData && itlAWDLFlag("-itlawdlcoexbatx");
+        // On by default since 0.6.0 (PR #47; A/B on 149/149 and 44/44 by three testers). The old opt-in
+        // flag -itlawdlcoexsamechprobe is still accepted and changes nothing; -itlawdlnosamechprobe turns it off.
+        awdlCoexSameChannelProbe.enabled = awdlCoexBaTxEnabled &&
+            !PE_parse_boot_argn("-itlawdlnosamechprobe", &dummy, sizeof(dummy));
+        awdlCoexPeerHandoffEnabled = awdlCoexData && PE_parse_boot_argn("-itlawdlpeerhandoff", &dummy, sizeof(dummy));
+        // On by default from 0.7.0-beta.2 (AWDLCacheStations.hpp); -itlawdlnocachestations keeps the old rules.
+        awdlCacheStationsOn = awdlCoexData && !PE_parse_boot_argn("-itlawdlnocachestations", &dummy, sizeof(dummy));
+        awdlCacheStations.clearWants();
+        // On by default from 0.7.0-beta.1 (part of the tested set: -itlawdlnomultipeer or -itlawdlnodefaults turns
+        // it off; -itlawdlmultipeer stays accepted).
+        awdlCoexMultiPeer = awdlCoexData && itlAWDLFlag("-itlawdlmultipeer");
+        {
+            uint32_t skip = 0;
+            awdlSimSlotSkip = awdlCoexMultiPeer && PE_parse_boot_argn("itlsimslotskip", &skip, sizeof(skip)) &&
+                skip < ItlAWDL::kMaxPeerSlots ? skip : 0;
+        }
+        for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i)
+            awdlPeers[i].station = ItlAWDL::stationForSlot(i);
+        awdlCoexStationTestEnabled = awdlCoexData && PE_parse_boot_argn("-itlawdlstatest", &dummy, sizeof(dummy));
+        awdlCoexPeerHandoff.clear();
+        awdlCoexBaPeerPauseEnabled = awdlCoexBaTxEnabled && itlAWDLFlag("-itlawdlcoexpeerpause");
+        awdlCoexBaTraceEnabled = awdlCoexBaTxEnabled && itlAWDLFlag("-itlawdlcoexbatrace");
+        // Completion-driven refill: after each Block Ack notification, the next frames go to the firmware at once
+        // instead of at the next pump. On by default from 0.7.0-alpha.4 (part of the tested set, so
+        // -itlawdlnocoexbarefill or -itlawdlnodefaults turns it off): with it, the time awdl0 held frames while
+        // the aggregation queue sat empty fell from 11.2% to 0.1% of Mac -> iPhone sending, and 105 MB sends went
+        // from 18.4 to 24.8 MB/s on average (ITLAWDLAirtime, 2026-11-25).
+        awdlCoexBaRefillEnabled = awdlCoexBaTxEnabled && itlAWDLFlag("-itlawdlcoexbarefill");
+        awdlCoexBaFilterHysteresis = awdlCoexData &&
+            PE_parse_boot_argn("-itlawdlcoexbafilterhyst", &dummy, sizeof(dummy));
+        awdlCoexBaFilterBySession = PE_parse_boot_argn("-itlawdlfilterbysession", &dummy, sizeof(dummy));
+        awdlCoexAwHold = awdlCoexData && PE_parse_boot_argn("-itlawdlcoexawhold", &dummy, sizeof(dummy));
+        // -itlawdlcoexlowlat is disabled: on the AX211 the firmware rejected LOW_LATENCY_CMD (error 35)
+        // and each listener setup then took normal Wi-Fi down with it. The flag is ignored.
+        awdlCoexLowLatency = false;
+        awdlCoexOrder = !PE_parse_boot_argn("-itlawdlcoexnoorder", &dummy, sizeof(dummy));
+        awdlCoexAwSyncAssume = awdlCoexData && PE_parse_boot_argn("-itlawdlcoexawsync0", &dummy, sizeof(dummy));
+        awdlCoexGate = !PE_parse_boot_argn("-itlawdlcoexnogate", &dummy, sizeof(dummy));
+        awdlRxLoss = itlResFlag("-itlrxloss", kItlResDiag);
+        awdlSlotDiag = itlResFlag("-itlslotdiag", kItlResDiag);
+        const bool frameDumpWanted = itlResFlag("-itlawdlframedump", 0);
+        if (frameDumpWanted && !awdlFrameDumpStore) {   // kept for the driver's lifetime once made
+            awdlFrameDumpStore = static_cast<AwdlFrameDumpStore *>(IOMalloc(sizeof(AwdlFrameDumpStore)));
+            if (awdlFrameDumpStore)
+                memset(awdlFrameDumpStore, 0, sizeof(AwdlFrameDumpStore));
+        }
+        awdlFrameDump = frameDumpWanted && awdlFrameDumpStore;
+        awdlMcastAw = itlResFlag("-itlawdlmcastaw", kItlResWork);
+        awdlMcastRepeat = awdlMcastAw && itlResFlag("-itlawdlmcastrepeat", kItlResWork);
+        awdlCoexAssumeZero = !PE_parse_boot_argn("-itlawdlcoexcalwait", &dummy, sizeof(dummy));
+        awdlCoexPeerSchedule.assumeZero = awdlCoexAssumeZero;
+        for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i)
+            awdlPeers[i].schedule.assumeZero = awdlCoexAssumeZero;
+        if (awdlCoexData) {
+            // What made dedicated mode fast and quick to connect, for the listener beside Wi-Fi too:
+            // the service-record merge (iface81), AW-timed idle sync frames (iface106), and shorter
+            // interrupt coalescing (iface92). These were parsed only inside the -itlawdlrx block.
+            awdlServiceMerge = itlAWDLFlag("-itlawdlsvcmerge");
+            awdlAwSync = itlAWDLFlag("-itlawdlawsync");
+            // The tested set's itlawdlintcoal=4 is the default; a value that is set still wins.
+            int coexCoalescing = itlAWDLDefaults() ? 4 : -1;
+            PE_parse_boot_argn("itlawdlintcoal", &coexCoalescing, sizeof(coexCoalescing));
+            if (coexCoalescing >= IWX_HOST_INT_TIMEOUT_MIN && coexCoalescing <= IWX_HOST_INT_TIMEOUT_MAX)
+                awdlIntCoalescing = uint8_t(coexCoalescing);
+        }
+        // Bluetooth coexistence mode, for both AWDL modes (#19): it used to be read only inside the
+        // -itlawdlrx block below, so itlawdlbtcoex=1 did nothing beside normal Wi-Fi.
+        int requestedCoexBt = -1;
+        if (PE_parse_boot_argn("itlawdlbtcoex", &requestedCoexBt, sizeof(requestedCoexBt)))
+            awdlBtCoexRequest = requestedCoexBt;
+        awdlCoexSameBand = PE_parse_boot_argn("-itlawdlsameband", &dummy, sizeof(dummy));
+        awdlCoexOverlap80 = PE_parse_boot_argn("-itlawdloverlap80", &dummy, sizeof(dummy));
+        awdlCoexNoSearch6 = itlResFlag("-itlawdlnosearch6", kItlResWork);
+        awdlSchedSp = itlResFlag("-itlschedsp", kItlResWork);
+        awdlSchedStatusPublish();   // ITLAWDLSchedStatus from the start, "off (...)" included
+        itlFwCrashRec = itlResFlag("-itlfwcrashrec", kItlResDiag);
+        itlRxDiag = itlResFlag("-itlrxdiag", 0);
+        awdlAirtime = itlResFlag("-itlawdlairtime", kItlResDiag);
+        awdlAmsduRx = PE_parse_boot_argn("-itlawdlamsdurx", &dummy, sizeof(dummy));
+        awdlAmsduTx = PE_parse_boot_argn("-itlawdlamsdutx", &dummy, sizeof(dummy));
+        // Part of itlawdlsched=1 (#26, #101: the user can't tell when the router's width or channel puts the
+        // listener in an overlap). -itlschedoldoverlap keeps the old 20 MHz / skip rules, for comparison.
+        {
+            const bool oldOverlap = PE_parse_boot_argn("-itlschedoldoverlap", &dummy, sizeof(dummy));
+            awdlSched160 = !oldOverlap && itlResFlag("-itlsched160", kItlResWork);
+            awdlSched80 = !oldOverlap && itlResFlag("-itlsched80", kItlResWork);
+        }
+        awdlSimSta160 = PE_parse_boot_argn("-itlsimsta160", &dummy, sizeof(dummy));
+        awdlSimUnusable = PE_parse_boot_argn("-itlsimunusable", &dummy, sizeof(dummy));
+        {
+            int simCh = 0;
+            if (PE_parse_boot_argn("itlsimmacchan", &simCh, sizeof(simCh)) && simCh >= 36 && simCh <= 177)
+                awdlSimMacChan = unsigned(simCh);
+        }
+        if (awdlSchedSp) {
+            // The follower: session protection (P2P_GO_NEGOTIATION) on the handle before each run of the
+            // listener's channel in macOS's plan, with the settings the scheduler set was tested with.
+            awdlSchedSpState = "waiting";
+            awdlSchedAdvertise = itlResFlag("-itlschedadvertise", kItlResWork);
+            awdlSchedAdvStation = awdlSchedAdvertise && itlResFlag("-itlschedadvstation", 0);   // old behaviour
+            awdlSchedHandle = itlResFlag("-itlschedhandle", kItlResWork);
+            awdlSchedClock = itlResFlag("-itlschedclock", kItlResWork);
+            {
+                uint32_t minRssi = 0;
+                if (awdlSchedClock && PE_parse_boot_argn("itlschedelecrssi", &minRssi, sizeof(minRssi)) &&
+                    minRssi >= 40 && minRssi <= 95)
+                    awdlSchedElectionMinRssi = -int32_t(minRssi);
+                else if (awdlSchedClock && PE_parse_boot_argn("-itlschedelecrssi", &dummy, sizeof(dummy)))
+                    awdlSchedElectionMinRssi = ItlAWDL::kElectionDefaultMinRssi;
+                // With IO80211's election rules, -itlschedelecrssi alone means "use macOS's thresholds".
+                awdlSchedElectionApple = awdlSchedClock && itlResFlag("-itlschedelecapple", kItlResWork);
+                awdlSchedFollowMacOS = awdlSchedClock && itlResFlag("-itlschedelecapple", kItlResWork) &&
+                    !PE_parse_boot_argn("-itlschedownelect", &dummy, sizeof(dummy));
+                if (awdlSchedElectionApple && awdlSchedElectionMinRssi == ItlAWDL::kElectionDefaultMinRssi &&
+                    !PE_parse_boot_argn("itlschedelecrssi", &minRssi, sizeof(minRssi)))
+                    awdlSchedElectionMinRssi = 0;
+            }
+            awdlSchedCh6 = awdlSchedHandle && itlResFlag("-itlschedch6", kItlResWork);
+            awdlSchedCh6Quiet = awdlSchedCh6 && itlResFlag("-itlschedch6quiet", kItlResWork);
+            awdlCoexCh6Group = awdlSchedCh6 && itlResFlag("-itlawdlch6group", kItlResWork);
+            awdlSchedCh6Peer = awdlSchedCh6 && itlResFlag("-itlschedch6peer", 0);   // experiment, flag only
+            awdlSchedCh6Tx = awdlSchedCh6 && itlResFlag("-itlschedch6tx", kItlResWork);
+            awdlSchedMiFirst = itlResFlag("-itlschedmifirst", kItlResWork);
+            awdlSchedMiNow = itlResFlag("-itlschedminow", kItlResWork);
+            awdlSchedOnAir = itlResFlag("-itlschedonair", kItlResWork);
+            awdlSchedMacChan = itlResFlag("-itlschedmacchan", kItlResWork);
+            awdlSchedSub = itlResFlag("-itlschedsub", kItlResWork) &&
+                !PE_parse_boot_argn("-itlschednosub", &dummy, sizeof(dummy));
+            awdlUmi = PE_parse_boot_argn("-itlawdlumi", &dummy, sizeof(dummy));   // experiment, flag only
+            awdlSchedHandover = itlResFlag("-itlschedhandover", kItlResWork);
+            // The second 5 GHz channel (#45) is part of itlawdlsched=1 from 0.7.0-alpha.4: listening, sending and
+            // announcing the visits together. -itlschednosecond turns all three off; each old flag still turns its
+            // part on by itself.
+            const bool secondOff = PE_parse_boot_argn("-itlschednosecond", &dummy, sizeof(dummy));
+            awdlSchedSecond = awdlSchedHandle && !secondOff && itlResFlag("-itlschedsecond", kItlResWork);
+            {
+                int simSecond = 0;
+                uint32_t simMask = 0;
+                if (awdlSchedHandle && PE_parse_boot_argn("itlsimsecond", &simSecond, sizeof(simSecond)) &&
+                    simSecond >= 36 && simSecond <= 177) {
+                    awdlSimSecondChan = unsigned(simSecond);
+                    awdlSchedSecond = true;
+                    if (PE_parse_boot_argn("itlsimsecondmask", &simMask, sizeof(simMask)) && (simMask & 0xffff))
+                        awdlSimSecondMask = uint16_t(simMask);
+                }
+                uint32_t variant = 0;
+                if (awdlSchedSecond && PE_parse_boot_argn("itlsecondvar", &variant, sizeof(variant)))
+                    awdlSchedSecondVariant = variant & 3;
+                awdlSchedSecondTx = awdlSchedSecond && itlResFlag("-itlschedsecondtx", kItlResWork);
+                awdlSchedSecondSync = awdlSchedSecondTx && itlResFlag("-itlschedsecondsync", kItlResWork);
+            }
+            awdlSchedSkew = itlResFlag("-itlschedskew", kItlResDiag);
+            awdlSchedSyncTx = itlResFlag("-itlschedsynctx", kItlResWork);
+            awdlSyncFirst = awdlSchedSyncTx && PE_parse_boot_argn("-itlschedsyncfirst", &dummy, sizeof(dummy));
+            awdlSchedSafe = itlResFlag("-itlschedsafe", kItlResWork);
+            {   // itlschedstartdelay=N s (0-60), default 3
+                uint32_t delayS = 0;
+                awdlSchedStartDelayUS = PE_parse_boot_argn("itlschedstartdelay", &delayS, sizeof(delayS)) && delayS <= 60 ?
+                    uint64_t(delayS) * 1000000ULL : 3000000ULL;
+            }
+            {   // itlschedlead=N us (1000-20000), default 12000
+                uint32_t lead = 0;
+                awdlSchedLeadUS = PE_parse_boot_argn("itlschedlead", &lead, sizeof(lead)) && lead >= 1000 &&
+                    lead <= 20000 ? lead : 12000;
+            }
+            awdlSchedHonorOff = itlResFlag("-itlschedawdloff", kItlResWork);
+            awdlSchedExtend = itlResFlag("-itlschedextend", kItlResWork);
+            awdlSchedAwStart = awdlSchedHandle && itlResFlag("-itlawstart", kItlResWork);
+            awdlSchedAwEnd = awdlSchedAwStart && itlResFlag("-itlawend", kItlResWork);
+            awdlSchedSpConf = IWX_SESSION_PROTECT_CONF_P2P_GO_NEGOTIATION;
+            awdlSchedSpDurationTU = ItlAWDL::kFollowDutyTU;
+            timeout_set(&awdlSchedFollowTimer, awdlSchedFollowTimeout, sc);
+            task_set(&awdlSchedFollowTaskEntry, awdlSchedFollowTask, sc, "awdlSchedFollowTask");
+        }
+        awdlCoexStation44 = PE_parse_boot_argn("-itlawdlsta44", &dummy, sizeof(dummy));
+        awdlCoexNoSharedBa = PE_parse_boot_argn("-itlawdlnosharedba", &dummy, sizeof(dummy));
+        awdlCoexMultiState = awdlCoexMulti ? "not-added" : "off";
+        if (awdlCoexTx) {
+            task_set(&awdlCoexTxTaskEntry, awdlCoexTxTask, sc, "awdlCoexTxTask");
+            timeout_set(&awdlCoexTxTimer, awdlCoexTxTimeout, sc);
+            timeout_add_msec(&awdlCoexTxTimer, kAwdlCoexTxPeriodMS);
+        }
+        uint32_t requestedCoexCycle = 0;
+        if (awdlCoexProbe && PE_parse_boot_argn("itlawdlcoexcycle", &requestedCoexCycle, sizeof(requestedCoexCycle)) &&
+            requestedCoexCycle >= 10 && requestedCoexCycle <= 3600) {
+            awdlCoexCycleSecs = requestedCoexCycle;
+            task_set(&awdlCoexTaskEntry, awdlCoexCycleTask, sc, "awdlCoexCycleTask");
+            timeout_set(&awdlCoexTimer, awdlCoexCycleTimeout, sc);
+            timeout_add_sec(&awdlCoexTimer, awdlCoexCycleSecs);
+        }
+        uint32_t requestedCoexFilter = 0;
+        if (PE_parse_boot_argn("itlawdlcoexfilter", &requestedCoexFilter, sizeof(requestedCoexFilter)) &&
+            requestedCoexFilter <= 3)
+            awdlCoexFilter = requestedCoexFilter;
+        else if (awdlCoexData)
+            awdlCoexFilter = 3; // Data needs it; see awdlCoexMacSend.
+        if (itlAWDLBuildAllowed() && PE_parse_boot_argn("-itlawdlrx", &dummy, sizeof(dummy))) {
+            awdlRx = true;
+            awdlQueueProbe = PE_parse_boot_argn("-itlawdlqueue", &dummy, sizeof(dummy));
+            awdlRxChannel6 = PE_parse_boot_argn("-itlawdl6", &dummy, sizeof(dummy));
+            awdlWant149 = awdlRxChannel6 && PE_parse_boot_argn("-itlawdlch149", &dummy, sizeof(dummy));
+            awdlPeerCountryTest = PE_parse_boot_argn("-itlawdlpeercctest", &dummy, sizeof(dummy));
+            awdlBackgroundScan = awdlWant149 && PE_parse_boot_argn("-itlawdlbgscan", &dummy, sizeof(dummy));
+            awdlBaProbe = PE_parse_boot_argn("-itlawdlba", &dummy, sizeof(dummy));
+            if (awdlBaProbe) {
+                awdlBaNoPromisc = PE_parse_boot_argn("-itlawdlbanopromisc", &dummy, sizeof(dummy));
+                awdlBaFilterKeepOff = awdlBaNoPromisc && PE_parse_boot_argn("-itlawdlbafilterkeepoff", &dummy, sizeof(dummy));
+                awdlBaTx = PE_parse_boot_argn("-itlawdlbatx", &dummy, sizeof(dummy));
+                awdlBaTx80 = awdlBaTx && PE_parse_boot_argn("-itlawdlbatx80", &dummy, sizeof(dummy));
+                int requestedFixedMcs = -1;
+                if (awdlBaTx80 && PE_parse_boot_argn("itlawdlbatxrate", &requestedFixedMcs, sizeof(requestedFixedMcs)) &&
+                    requestedFixedMcs >= 0 && requestedFixedMcs <= 9)
+                    awdlBaTxFixedMcs = requestedFixedMcs;
+                uint32_t requestedMinMcs = 0;
+                if (awdlBaTx80 && PE_parse_boot_argn("itlawdlbatxminmcs", &requestedMinMcs, sizeof(requestedMinMcs)) &&
+                    requestedMinMcs <= 9)
+                    awdlBaTxMinMcs = requestedMinMcs;
+                uint32_t requestedAgg = 0, requestedQueue = 0;
+                if (PE_parse_boot_argn("itlawdlbatxagg", &requestedAgg, sizeof(requestedAgg)) && requestedAgg <= 7)
+                    awdlBaTxAgg = requestedAgg;
+                if (PE_parse_boot_argn("itlawdlbatxq", &requestedQueue, sizeof(requestedQueue)) &&
+                    requestedQueue >= 4 && requestedQueue <= 128)
+                    awdlBaTxQueuedMax = requestedQueue;
+                uint32_t requestedMac = 0;
+                if (PE_parse_boot_argn("itlawdlbamac", &requestedMac, sizeof(requestedMac)) &&
+                    (requestedMac == IWX_FW_MAC_TYPE_IBSS || requestedMac == IWX_FW_MAC_TYPE_BSS_STA ||
+                     requestedMac == IWX_FW_MAC_TYPE_P2P_STA))
+                    awdlBaMacType = requestedMac;
+            }
+            if (PE_parse_boot_argn("-itlawdlht", &dummy, sizeof(dummy)))
+                awdlDataRate.top = ItlAWDL::kDataRateSteps - 1;
+            int requestedMoveTest = 0;
+            if (PE_parse_boot_argn("itlawdlmovetest", &requestedMoveTest, sizeof(requestedMoveTest)) && requestedMoveTest > 0)
+                awdlMoveTestSeconds = unsigned(requestedMoveTest);
+            int requestedRepeats = 1;
+            awdlMcastUnicast = PE_parse_boot_argn("-itlawdlmcastuc", &dummy, sizeof(dummy));
+            awdlNoPeerPsf = PE_parse_boot_argn("-itlawdlnopsf", &dummy, sizeof(dummy));
+            awdlServiceMerge = PE_parse_boot_argn("-itlawdlsvcmerge", &dummy, sizeof(dummy));
+            awdlRadioProbe = PE_parse_boot_argn("-itlawdlradioprobe", &dummy, sizeof(dummy));
+            awdlWide80 = PE_parse_boot_argn("-itlawdlwide80", &dummy, sizeof(dummy));
+            awdlAdvertise80 = awdlWide80 && PE_parse_boot_argn("-itlawdladv80", &dummy, sizeof(dummy));
+            awdlTx80 = awdlAdvertise80 && PE_parse_boot_argn("-itlawdltx80", &dummy, sizeof(dummy));
+            awdlPeerPause = PE_parse_boot_argn("-itlawdlpeerpause", &dummy, sizeof(dummy));
+            awdlAwSync = PE_parse_boot_argn("-itlawdlawsync", &dummy, sizeof(dummy));
+            int requestedCoalescing = -1;
+            if (PE_parse_boot_argn("itlawdlintcoal", &requestedCoalescing, sizeof(requestedCoalescing)) &&
+                requestedCoalescing >= IWX_HOST_INT_TIMEOUT_MIN && requestedCoalescing <= IWX_HOST_INT_TIMEOUT_MAX)
+                awdlIntCoalescing = uint8_t(requestedCoalescing);
+            if (PE_parse_boot_argn("itlawdlmcastrepeat", &requestedRepeats, sizeof(requestedRepeats)))
+                awdlMulticastCopies = ItlAWDL::multicastRepeatsFor(requestedRepeats);
+            int requestedWindow = 1;
+            if (PE_parse_boot_argn("itlawdlwindow", &requestedWindow, sizeof(requestedWindow)))
+                awdlWindow = ItlAWDL::txWindowFor(requestedWindow);
+            int requestedBtCoex = -1;
+            if (PE_parse_boot_argn("itlawdlbtcoex", &requestedBtCoex, sizeof(requestedBtCoex)))
+                awdlBtCoexRequest = requestedBtCoex;
+            char requestedCountry[4] = {};
+            if (PE_parse_boot_argn("itlawdlcc", requestedCountry, sizeof(requestedCountry)) &&
+                ItlAWDL::validCountry(requestedCountry))
+                memcpy(awdlCountry, requestedCountry, sizeof(awdlCountry));
+            awdlSyncProbe = PE_parse_boot_argn("-itlawdlsyncprobe", &dummy, sizeof(dummy));
+            awdlSyncTrain = awdlSyncProbe && PE_parse_boot_argn("-itlawdlsynctrain", &dummy, sizeof(dummy));
+            awdlFastProbe = awdlSyncTrain && PE_parse_boot_argn("-itlawdlfastprobe", &dummy, sizeof(dummy));
+            awdlPeerTrain = awdlFastProbe && PE_parse_boot_argn("-itlawdlpeertrain", &dummy, sizeof(dummy));
+            awdlAckProbe = awdlPeerTrain && PE_parse_boot_argn("-itlawdlackprobe", &dummy, sizeof(dummy));
+            awdlMacProbe = awdlPeerTrain && PE_parse_boot_argn("-itlawdlmacaddr", &dummy, sizeof(dummy));
+            awdlElicit = awdlMacProbe && PE_parse_boot_argn("-itlawdlelicit", &dummy, sizeof(dummy));
+            awdlForeignControl = awdlElicit && PE_parse_boot_argn("-itlawdlackcontrol", &dummy, sizeof(dummy));
+            awdlDataTx = awdlMacProbe && PE_parse_boot_argn("-itlawdldatatx", &dummy, sizeof(dummy));
+            itlLogOn = true;
+            if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlLogSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLLog", live);
+                live->release();
+            }
+            if (OSSerializer *live = OSSerializer::forTarget(awdlEventLines, itlLogSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLEvents", live);
+                live->release();
+            }
+            if (OSSerializer *live = OSSerializer::forTarget(nullptr, awdlSessLogSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSessionEvents", live);
+                live->release();
+            }
+            if (OSSerializer *live = OSSerializer::forTarget(nullptr, awdlTxLogSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLTXEvents", live);
+                live->release();
+            }
+            ic->ic_opmode = IEEE80211_M_MONITOR;
+            task_set(&awdlRxTaskEntry, awdlRxTask, sc, "awdlRxTask");
+            timeout_set(&awdlRxTimer, awdlRxTimeout, sc);
+            if (awdlRxChannel6)
+                awdlLog("receive test on, monitor mode, fixed channel 6; hopping disabled\n");
+            else
+                awdlLog("receive test on, monitor mode, channels %u and %u\n", awdlRxChannels[0], awdlRxChannels[1]);
+        }
+    }
     ic->ic_state = IEEE80211_S_INIT;
     
     /* Set device capabilities. */
@@ -13050,6 +27465,13 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     IEEE80211_C_MONITOR |    /* monitor mode supported */
     IEEE80211_C_SHSLOT |    /* short slot time supported */
     IEEE80211_C_SHPREAMBLE;    /* short preamble supported */
+    /*
+     * Management frame protection is needed for SAE; the software BIP
+     * implementation is used because this driver only offloads CCMP.
+     */
+    if (ic->ic_wpa3) {
+        ic->ic_caps |= IEEE80211_C_MFP;
+    }
     
     ic->ic_htcaps = IEEE80211_HTCAP_SGI20;
     ic->ic_htcaps |=
@@ -13172,8 +27594,17 @@ iwx_init_task(void *arg1)
 {
     XYLog("%s\n", __FUNCTION__);
     struct iwx_softc *sc = (struct iwx_softc *)arg1;
-    struct _ifnet *ifp = &sc->sc_ic.ic_if;
     ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_init_task(arg0);
+                return kIOReturnSuccess;
+            }, arg1);
+        return;
+    }
+    struct _ifnet *ifp = &sc->sc_ic.ic_if;
+
     int s = splnet();
     int generation = sc->sc_generation;
     int fatal = (sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL));
@@ -13191,7 +27622,19 @@ iwx_init_task(void *arg1)
         sc->sc_flags &= ~IWX_FLAG_HW_ERR;
     
     if (!fatal && (ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP)
+#ifdef AIRPORT_WCL
+    {
+        int error = that->iwx_init(ifp);
+        if (error && error != ENXIO && !(ifp->if_flags & IFF_RUNNING)) {
+            sc->sc_ic.ic_wcl_mac_reconfig = false;
+            ifp->if_flags &= ~IFF_UP;
+            if (sc->sc_ic.ic_event_handler)
+                sc->sc_ic.ic_event_handler(&sc->sc_ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
+        }
+    }
+#else
         that->iwx_init(ifp);
+#endif
     
     //    rw_exit(&sc->ioctl_rwl);
     splx(s);
@@ -13230,11 +27673,8 @@ iwx_activate(struct iwx_softc *sc, int act)
     
     switch (act) {
         case DVACT_QUIESCE:
-            if (ifp->if_flags & IFF_RUNNING) {
-                //            rw_enter_write(&sc->ioctl_rwl);
-                iwx_stop(ifp);
-                //            rw_exit(&sc->ioctl_rwl);
-            }
+            /* Also cancel a firmware load that has not reached IFF_RUNNING. */
+            iwx_stop(ifp);
             break;
         case DVACT_RESUME:
             err = iwx_resume(sc);
@@ -13245,7 +27685,7 @@ iwx_activate(struct iwx_softc *sc, int act)
         case DVACT_WAKEUP:
             /* Hardware should be up at this point. */
             if (iwx_set_hw_ready(sc))
-                task_add(systq, &sc->init_task);
+                { itlFwNoteRestart(12); task_add(systq, &sc->init_task); }
             break;
     }
     
