@@ -297,12 +297,23 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender);
 
 #include "AirportItlwmSkywalkInterface.hpp"
 #include "IOPCIEDeviceWrapper.hpp"
+// The tested set, on by default from 0.7.0-alpha.2 (AWDLBuildGuard.cpp, built for every target).
+extern bool itlAWDLFlag(const char *name);
+extern bool itlAWDLDefaults();
+// The card's own spatial streams, from the HAL's MCS set: MCS 8-15 exists only with MIMO enabled and
+// two receive antennas (iwx_setup_ht_rates). 0 until the set is known. A one-antenna card (9461, 9462,
+// AX101; #87) must not tell macOS or peers it has two streams. Outside the AWDL block: the Skywalk
+// interface reports the card's HT/VHT capabilities from it on every V2 target, Sonoma 14.0 included.
+static volatile int gItlAWDLCardStreams = 0;
+int itlAWDLNoteCardStreams(const struct ieee80211com *ic)
+{
+    if (ic && ic->ic_sup_mcs[0])
+        gItlAWDLCardStreams = ic->ic_sup_mcs[1] ? 2 : 1;
+    return gItlAWDLCardStreams;
+}
 #if defined(ITL_AWDL_NATIVE)
 #include "AirportAWDLInterface.hpp"
 #include <Airport/IO80211ManagementBuffer.h>
-// The tested set, on by default from 0.7.0-alpha.2 (AWDLBuildGuard.cpp).
-extern bool itlAWDLFlag(const char *name);
-extern bool itlAWDLDefaults();
 #include <AWDLManagementFrame.hpp>
 #include <AWDLLocalSchedule.hpp>
 #include <AWDLPeerProbe.hpp>
@@ -842,16 +853,6 @@ extern unsigned itlAWDLFixedChannel();
 extern unsigned itlAWDLChannelClass();
 extern bool itlAWDLBuildAllowed();
 extern const char *itlAWDLBuildStatus();
-// The card's own spatial streams, from the HAL's MCS set: MCS 8-15 exists only with MIMO enabled and
-// two receive antennas (iwx_setup_ht_rates). 0 until the set is known. A one-antenna card (9461, 9462,
-// AX101; #87) must not tell macOS or peers it has two streams.
-static volatile int gItlAWDLCardStreams = 0;
-int itlAWDLNoteCardStreams(const struct ieee80211com *ic)
-{
-    if (ic && ic->ic_sup_mcs[0])
-        gItlAWDLCardStreams = ic->ic_sup_mcs[1] ? 2 : 1;
-    return gItlAWDLCardStreams;
-}
 
 // With -itlawdlcaps the driver reports two HT streams and VHT to macOS; our TLV 7 says the same.
 // Two streams only while the card isn't known to have one.
@@ -2459,6 +2460,7 @@ static void itlReportAWDLData(AirportItlwm *self)
     itlAwdlStatsLastTx = tx;
     if (!rxDelta && !txDelta)
         return;
+#if defined(ITL_AWDL_NATIVE)   // elsewhere fAWDLInterface stays null and the checks above have returned
     // The peer manager through macOS's own accessor, and only if it is one: its vtable must be
     // IO80211AWDLPeerManager's (address point = symbol + two words). Anything else turns the counters off for good.
     auto *pm = static_cast<uint8_t *>(itlSkywalkGetPeerManager(static_cast<IO80211SkywalkInterface *>(
@@ -2487,6 +2489,7 @@ static void itlReportAWDLData(AirportItlwm *self)
         __atomic_fetch_add(reinterpret_cast<uint32_t *>(state + kItlAwdlPmTxOff), txDelta, __ATOMIC_RELAXED);
         itlAwdlStatsAddedTx += txDelta;
     }
+#endif
 }
 
 // see itlAwStartState.
@@ -2495,13 +2498,17 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
     auto self = OSDynamicCast(AirportItlwm, owner);
     if (!self || !sender)
         return;
-    uint8_t ev[36];
     uint64_t next = 100000;
     if ((itlAwStartPosted + itlAwStartIdle) % 4 == 0) {
         itlReportAWDLData(self);   // about 4 per second
+#if defined(ITL_AWDL_NATIVE)
         if (self->fAWDLInterface)
             static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->runPeerCache();
+#endif
     }
+#if defined(ITL_AWDL_NATIVE)
+    // Without the native AWDL interface (Sonoma 14.0-14.3) fAWDLInterface stays null: every tick is idle.
+    uint8_t ev[36];
     // close the AW that just ended before opening the next one, as the chip does.
     uint8_t end[40];
     if (self->fAWDLInterface && itlAWDLAwEnd(end, sizeof(end)))
@@ -2522,7 +2529,9 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
             memcpy(payload, &role, sizeof(role));
             awdl->postMessage(46 /* sync role */, payload, sizeof(payload), false);
         }
-    } else {
+    } else
+#endif
+    {
         ++itlAwStartIdle;
         if (!itlAWDLSyncOn)
             itlSyncRole.update(false, false);
@@ -2634,9 +2643,11 @@ void AirportItlwm::reportRoam()
     if (!itlRoam.update(ic->ic_roam_starts, ic->ic_roam_target, running, ni ? ni->ni_bssid : nullptr, searching,
                         ns / 1000, &status))
         return;
+#if defined(ITL_AWDL_NATIVE)
     if (fAWDLInterface)
         static_cast<ItlAWDLInterface *>(fAWDLInterface)->postMessage(80 /* roam complete */, &status, sizeof(status),
                                                                      false);
+#endif
     char text[128];
     snprintf(text, sizeof(text), "roams %u: completed %u, failed %u, timed out %u; last status 0x%x; sync role posts %u",
              itlRoam.seen, itlRoam.ok, itlRoam.failed, itlRoam.timedOut, status, itlSyncRole.posts);
@@ -2837,7 +2848,7 @@ initCCLogs()
     driverLogOptions.pad10 = 2;
     driverLogOptions.file_options = 0;
     driverLogOptions.log_policy = 0;
-    driverLogPipe = CCPipe::withOwnerNameCapacity(this, "org.forbiddenitlwm.ForbiddenItlwm", "DriverLogs", &driverLogOptions);
+    driverLogPipe = CCPipe::withOwnerNameCapacity(this, "com.zxystd.AirportItlwm", "DriverLogs", &driverLogOptions);
     XYLog("%s driverLogPipeRet %d\n", __FUNCTION__, driverLogPipe != NULL);
 #ifdef AIRPORT_WCL
     if (!driverLogPipe || !getWorkLoop())
@@ -2868,7 +2879,7 @@ initCCLogs()
     driverLogOptions.pad10 = LOWER32(0x202800000);
     driverLogOptions.file_options = 0;
     driverLogOptions.log_policy = 0;
-    driverDataPathPipe = CCPipe::withOwnerNameCapacity(this, "org.forbiddenitlwm.ForbiddenItlwm", "DatapathEvents", &driverLogOptions);
+    driverDataPathPipe = CCPipe::withOwnerNameCapacity(this, "com.zxystd.AirportItlwm", "DatapathEvents", &driverLogOptions);
     XYLog("%s driverDataPathPipeRet %d\n", __FUNCTION__, driverDataPathPipe != NULL);
 #ifdef AIRPORT_WCL
     if (!driverDataPathPipe)
@@ -2885,7 +2896,7 @@ initCCLogs()
     strlcpy(driverLogOptions.name, "0", sizeof(driverLogOptions.name));
     strlcpy(driverLogOptions.directory_name, "WiFi", sizeof(driverLogOptions.directory_name));
     driverLogOptions.pipe_size = 128;
-    driverSnapshotsPipe = CCPipe::withOwnerNameCapacity(this, "org.forbiddenitlwm.ForbiddenItlwm", "StateSnapshots", &driverLogOptions);
+    driverSnapshotsPipe = CCPipe::withOwnerNameCapacity(this, "com.zxystd.AirportItlwm", "StateSnapshots", &driverLogOptions);
     XYLog("%s driverSnapshotsPipeRet %d\n", __FUNCTION__, driverSnapshotsPipe != NULL);
 #ifdef AIRPORT_WCL
     if (!driverSnapshotsPipe)
@@ -3010,18 +3021,18 @@ bool AirportItlwm::startDriver(IOService *provider)
     // On any other version it doesn't start, rather than risk a kernel panic.
 #if __IO80211_TARGET == __MAC_15_2
     if (version_major != 24 || version_minor < 2) {
-        IOLog("ForbiddenItlwm: this kext is for macOS Sequoia; not starting on Darwin %d.%d\n", version_major, version_minor);
+        IOLog("AirportItlwm: this kext is for macOS Sequoia; not starting on Darwin %d.%d\n", version_major, version_minor);
         return false;
     }
 #elif __IO80211_TARGET == __MAC_26_0
     if (version_major != 25) {
-        IOLog("ForbiddenItlwm: this kext is for macOS Tahoe; not starting on Darwin %d.%d\n", version_major, version_minor);
+        IOLog("AirportItlwm: this kext is for macOS Tahoe; not starting on Darwin %d.%d\n", version_major, version_minor);
         return false;
     }
 #elif __IO80211_TARGET == __MAC_14_4
     // Sonoma 14.4 and later (Darwin 23.4+): the IO80211FamilyV2 API changed at 14.4.
     if (version_major != 23 || version_minor < 4) {
-        IOLog("ForbiddenItlwm: this kext is for macOS Sonoma 14.4 or later; not starting on Darwin %d.%d\n", version_major, version_minor);
+        IOLog("AirportItlwm: this kext is for macOS Sonoma 14.4 or later; not starting on Darwin %d.%d\n", version_major, version_minor);
         return false;
     }
 #endif

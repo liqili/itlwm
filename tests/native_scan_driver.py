@@ -108,7 +108,7 @@ int main() {
 '''
 # Regression: the native callback must pass the manager's full allocation, not
 # sizeof the inherited 128-channel declaration. Compile its actual decode call.
-callback = (root / 'ForbiddenItlwm/AirportItlwmSkywalkInterface.cpp').read_text()
+callback = (root / 'AirportItlwm/AirportItlwmSkywalkInterface.cpp').read_text()
 call = re.search(r'ItlNativeScan::decode\(sd, [^\n]+?, scan\)', callback).group(0)
 # Regression: an unrecognised request, or one that arrives during a directed
 # scan, must keep the old cache path instead of failing macOS's scan.

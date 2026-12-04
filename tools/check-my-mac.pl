@@ -99,9 +99,9 @@ our %IMPORTS = (
 my @TABLES = qw(__ZTV19IO80211AWDLProtocol __ZTV17IO80211Controller __ZTV20IO80211InfraProtocol __ZTV21IO80211InfraInterface
                 __ZTV23IO80211SkywalkInterface __ZTV23IO80211VirtualInterface);
 
-# What the driver uses on each macOS family (ForbiddenItlwm/AirportItlwmV2.cpp): the interface -> private -> peer
+# What the driver uses on each macOS family (AirportItlwm/AirportItlwmV2.cpp): the interface -> private -> peer
 # manager chain, the peer manager state's RX and TX packet counters, and the IO80211AWDLProtocol slot count the driver's
-# build guard expects (ForbiddenItlwm/AWDLBuildGuard.cpp; the vtable symbol also covers the 3-entry header).
+# build guard expects (AirportItlwm/AWDLBuildGuard.cpp; the vtable symbol also covers the 3-entry header).
 my %EXPECT = (
     tahoe   => { priv => 0x120, pm => 0x28, rx => 0x79c, tx => 0x7b0, slots => 568 },
     sequoia => { priv => 0x110, pm => 0x28, rx => 0x78c, tx => 0x7a0, slots => 563 },

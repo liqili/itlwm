@@ -4,7 +4,11 @@
 #include "IO80211Interface.h"
 #include "apple_private_spi.h"
 
+#ifdef IO80211FAMILY_V2
 struct IO80211FlowQueueHash;   // Sonoma 14.8.9 (23J631): a struct
+#else
+typedef UInt64 IO80211FlowQueueHash;   // the V1 family (up to Ventura), as IO80211Interface.h declares it
+#endif
 typedef UInt kIO80211InterfaceType;
 class IO80211PeerManager;
 class RSNSupplicant;

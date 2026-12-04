@@ -4,8 +4,8 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-cpp = (root / "ForbiddenItlwm/AirportItlwmV2.cpp").read_text()
-wcl = (root / "ForbiddenItlwm/WCL/WCL.cpp").read_text()
+cpp = (root / "AirportItlwm/AirportItlwmV2.cpp").read_text()
+wcl = (root / "AirportItlwm/WCL/WCL.cpp").read_text()
 start = wcl.index("case IEEE80211_EVT_DRIVER_READY:", wcl.index("::handleWCLEvent("))
 delivery = wcl[start:wcl.index("case IEEE80211_EVT_BEACON:", start)]
 assert delivery.index("consumeMacReconfiguration") < delivery.index("wclPost(AirportWCL::DriverAvailable")

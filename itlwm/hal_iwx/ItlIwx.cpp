@@ -107,7 +107,7 @@
  */
 
 #ifdef AIRPORT_WCL
-#include "../../ForbiddenItlwm/WCL/WCL.hpp"
+#include "../../AirportItlwm/WCL/WCL.hpp"
 #endif
 #include "ItlIwx.hpp"
 // The tested set, on by default from 0.7.0-alpha.2 (AWDLBuildGuard.cpp).
@@ -6567,6 +6567,27 @@ extern unsigned itlAWDLTransmitQueued(IOEthernetController*);
 #else
 // No AirDrop interface on this macOS target: nothing is ever queued for it.
 static inline unsigned itlAWDLTransmitQueued(IOEthernetController*) { return 0; }
+// awdlCoexAmsduTry is compiled on every target; without the interface there is never a second frame to add.
+static inline IOReturn itlAWDLBuildTransmitFor(IOEthernetController*, mbuf_t*, const uint8_t*, size_t)
+{
+    return kIOReturnUnsupported;
+}
+#endif
+#ifndef IO80211FAMILY_V2
+// AirportItlwmV2.cpp defines the AirDrop interface's shared state on IO80211FamilyV2 targets. The V1 targets (up to
+// Ventura) and itlwm have no such interface, but this file still reads the state: define it here, never set, or the
+// kext would import these names and fail to load ("symbol not found").
+uint8_t itlAWDLPlanChannels[16];
+volatile uint32_t itlAWDLPlanVersion, itlAWDLSyncOn;
+volatile uint32_t itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown, itlAWDLSelfElectionId,
+    itlAWDLSelfElectionIdKnown;
+volatile int32_t itlAWDLElectionRssiFromMacOS;
+volatile uint32_t itlAWDLMacChoiceParams, itlAWDLMacChoiceAdvertisers, itlAWDLMacChoiceRejected;
+volatile uint32_t itlAWDLReqSecondaryMaster, itlAWDLUmiPending, itlAWDLUmiGo;
+volatile uint64_t itlAWDLUmiAtUS, itlAWDLTemplateChangeUS;
+volatile uint32_t itlAWDLRxParseBad, itlAWDLRxNotOurs, itlAWDLRxSelf, itlAWDLRxAllocFail, itlAWDLRxPrepFail,
+    itlAWDLRxCopyFail, itlAWDLRxQueueFail, itlAWDLRxDelivered, itlAWDLRxDisabled, itlAWDLRxMetaOther, itlAWDLRxMetaLast;
+volatile uint32_t itlAWDLTemplateChanges, itlAWDLMiBitmap, itlAWDLMiOffsetUS;
 #endif
 extern bool itlAWDLBuildAllowed();
 static bool awdlRx;
@@ -20014,11 +20035,11 @@ static void awdlSchedSpPublish()
     if (awdlSchedSp && awdlSchedSpOff && !awdlSchedFallbackSinceUS) {
         awdlSchedFallbackSinceUS = awdlUptimeUS() ? awdlUptimeUS() : 1;
         ++awdlSchedFallbacks;
-        IOLog("ForbiddenItlwm: AirDrop scheduler %s. AirDrop keeps working on the firmware's own timing, as in "
+        IOLog("AirportItlwm: AirDrop scheduler %s. AirDrop keeps working on the firmware's own timing, as in "
               "0.6.0-beta.4 (ITLAWDLSchedStatus).\n", awdlSchedSpState);
     } else if (awdlSchedSp && !awdlSchedSpOff && awdlSchedFallbackSinceUS) {
         awdlSchedFallbackSinceUS = 0;
-        IOLog("ForbiddenItlwm: AirDrop scheduler %s.\n", awdlSchedSpState);
+        IOLog("AirportItlwm: AirDrop scheduler %s.\n", awdlSchedSpState);
     }
     awdlSchedStatusPublish();
     const uint64_t total = awdlSchedSpFirstUS ? awdlUptimeUS() - awdlSchedSpFirstUS : 0;

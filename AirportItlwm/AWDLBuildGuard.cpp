@@ -140,7 +140,7 @@ bool itlAWDLBuildAllowed()
     if (PE_parse_boot_argn("-itlawdloff", &dummy, sizeof(dummy))) {
         gStatus = "off: -itlawdloff";
         gAllowed = 0;
-        IOLog("ForbiddenItlwm: AirDrop %s\n", gStatus);
+        IOLog("AirportItlwm: AirDrop %s\n", gStatus);
         return false;
     }
     const bool anyBuild = PE_parse_boot_argn("-itlawdlanybuild", &dummy, sizeof(dummy));
@@ -166,7 +166,7 @@ bool itlAWDLBuildAllowed()
         gStatus = "blocked: unverified macOS build";
         gAllowed = 0;
     }
-    IOLog("ForbiddenItlwm: AirDrop %s\n", gStatus);
+    IOLog("AirportItlwm: AirDrop %s\n", gStatus);
     return gAllowed == 1;
 }
 
@@ -208,7 +208,7 @@ bool itlAWDLBuildVerified()
     if (!pairVerified) {
         snprintf(statusText, sizeof(statusText), "allowed: kernel verified, macOS build %s not verified", osBuild);
         gStatus = statusText;
-        IOLog("ForbiddenItlwm: AirDrop %s; the master indication copy and packet counters %s\n", gStatus,
+        IOLog("AirportItlwm: AirDrop %s; the master indication copy and packet counters %s\n", gStatus,
               gAnyBuild ? "run anyway (-itlawdlanybuild)" : "stay off");
     }
     return pairVerified == 1;

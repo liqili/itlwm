@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess, tempfile
 root = Path(__file__).resolve().parents[1]
-source = (root / 'ForbiddenItlwm/AirportItlwmV2.cpp').read_text()
+source = (root / 'AirportItlwm/AirportItlwmV2.cpp').read_text()
 a = source.index('bool ItlAWDLInterface::popTransmit(')
 b = source.index('\nbool ItlAWDLInterface::serviceTransmit()', a)
 program = r'''

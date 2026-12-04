@@ -70,6 +70,9 @@ def process_files(target_file, dir):
     target_file_handle = open(target_file, "w")
     target_file_handle.write(copyright)
     for root, dirs, files in os.walk(dir):
+        # One firmware table: a subdirectory (an editor's or tool's hidden folder) would emit a second fwList.
+        dirs[:] = []
+        files = sorted(f for f in files if not f.startswith("."))
         for file in files:
             path = os.path.join(root, file)
             write_single_file(target_file_handle, path, file)

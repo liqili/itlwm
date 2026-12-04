@@ -21,6 +21,51 @@
 /* End PBXAggregateTarget section */
 
 /* Begin PBXBuildFile section */
+		3412EE76351D8E1482AE7739 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		1C600D45F57CB6EFD6B7F7A1 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		95A5E824D731C8E6CEB5DC95 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		4312D13F9D44D23164B17C2D /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		627DDD390597403C8A51808E /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		F0460E1E991071F2E25E8D68 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		6693627EE5D7913C2695F9A2 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		68DA413CC0BB6B93E4D0CA4F /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		8701CD666E6492F4B22F0B90 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
+		C791783D9BD1439AB0A7F81D /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		BDE356580B95DF9E3D967B70 /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		CB64D1DFC9BD19F4F6F304DC /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		8BCEDEC86CEF90837688D091 /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		CEF22ED1442F980AAC8ECDF7 /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		3169837A944A024D23F32CE2 /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		D8B1047207CED600DCEEC8D0 /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		4D452243BB785931948541C2 /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		DCEDB8EF9689E7EA4FA945F4 /* ItlDma.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */; };
+		6CFA89501AF0308789B3FEB7 /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		E1237EE443B8CE0CD418E557 /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		CB3870079201FB67F3D41B14 /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		457E8B6575A2CF8B24A3A83A /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		91C466FCE94B794FAEAD31FF /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		FDC3AFDA3BF92849F50314A8 /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		C86AD253D8C6ABA43A8A0368 /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		EAF0BC8412954D2936FB2027 /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		51C49802BC1F66A84B792CA3 /* i31.c in Sources */ = {isa = PBXBuildFile; fileRef = 1DE390CCB7F414CDC1786E09 /* i31.c */; };
+		29244EDB9A399E8E8F554538 /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		7C1180F0D1E422BDA22207A3 /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		79200AE3877EDE122F7490FD /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		0FB928DDA7367918A4CEBA7A /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		70FA731984070BD2A99F522A /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		A59B297A2CBEA174CD21CC02 /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		8DACFC7A27B1C727EFE06E0E /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		2AE0B7F5E2C2BCE636DB089B /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		941763B3ECEB0945DC24E9BE /* ec_p256_m31.c in Sources */ = {isa = PBXBuildFile; fileRef = FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */; };
+		B22C5F10CF424A6286E331E5 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		C9494921CFDC09B0096C44B4 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		4192F396E895FEBA5D4040E4 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		10335968B2C90DC5B6A5BF98 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		0B93221BDD73B53427246F78 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		72891D48DEEB36465B54D729 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		70C292A1F7DFDD068F7A83AE /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		4001B72E1095393442138D95 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
+		0524316EC68BB2F8003393C9 /* ieee80211_sae.c in Sources */ = {isa = PBXBuildFile; fileRef = 5AD8B598686631F889672B80 /* ieee80211_sae.c */; };
 		024A07B023FCBC3C009FBA6C /* itlwm.hpp in Headers */ = {isa = PBXBuildFile; fileRef = 024A07AF23FCBC3C009FBA6C /* itlwm.hpp */; };
 		024A07B223FCBC3C009FBA6C /* itlwm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 024A07B123FCBC3C009FBA6C /* itlwm.cpp */; };
 		024A082E23FCBC6C009FBA6C /* aes.c in Sources */ = {isa = PBXBuildFile; fileRef = 024A07C923FCBC6C009FBA6C /* aes.c */; };
@@ -1060,6 +1105,11 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = AWDLBuildGuard.cpp; path = AirportItlwm/AWDLBuildGuard.cpp; sourceTree = SOURCE_ROOT; };
+		F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = ItlDma.cpp; path = itl80211/ItlDma.cpp; sourceTree = SOURCE_ROOT; };
+		1DE390CCB7F414CDC1786E09 /* i31.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = i31.c; path = itl80211/openbsd/crypto/i31.c; sourceTree = SOURCE_ROOT; };
+		FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ec_p256_m31.c; path = itl80211/openbsd/crypto/ec_p256_m31.c; sourceTree = SOURCE_ROOT; };
+		5AD8B598686631F889672B80 /* ieee80211_sae.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = ieee80211_sae.c; path = itl80211/openbsd/net80211/ieee80211_sae.c; sourceTree = SOURCE_ROOT; };
 		024A07AC23FCBC3C009FBA6C /* itlwm.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = itlwm.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 		024A07AF23FCBC3C009FBA6C /* itlwm.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = itlwm.hpp; sourceTree = "<group>"; };
 		024A07B123FCBC3C009FBA6C /* itlwm.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = itlwm.cpp; sourceTree = "<group>"; };
@@ -1386,6 +1436,11 @@
 		024A07A223FCBC3C009FBA6C = {
 			isa = PBXGroup;
 			children = (
+				8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */,
+				F05C03DB1FFF7CC84C9DA72B /* ItlDma.cpp */,
+				1DE390CCB7F414CDC1786E09 /* i31.c */,
+				FE5A2904679D14E1755D1C8D /* ec_p256_m31.c */,
+				5AD8B598686631F889672B80 /* ieee80211_sae.c */,
 				5088ECB8252883BF0068A63D /* README.md */,
 				5088ECB9252883C60068A63D /* LICENSE */,
 				5088ECBA252884060068A63D /* iwlwifi-firmware-license */,
@@ -2486,6 +2541,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				3412EE76351D8E1482AE7739 /* AWDLBuildGuard.cpp in Sources */,
+				C791783D9BD1439AB0A7F81D /* ItlDma.cpp in Sources */,
+				6CFA89501AF0308789B3FEB7 /* i31.c in Sources */,
+				29244EDB9A399E8E8F554538 /* ec_p256_m31.c in Sources */,
+				B22C5F10CF424A6286E331E5 /* ieee80211_sae.c in Sources */,
 				F8A4307325062CE300EA545E /* zutil.c in Sources */,
 				F8294FE424FCBF5100239253 /* FwBinary.cpp in Sources */,
 				F8ED134424FBB5B70068C831 /* ItlIwx.cpp in Sources */,
@@ -2564,6 +2624,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				1C600D45F57CB6EFD6B7F7A1 /* AWDLBuildGuard.cpp in Sources */,
+				BDE356580B95DF9E3D967B70 /* ItlDma.cpp in Sources */,
+				E1237EE443B8CE0CD418E557 /* i31.c in Sources */,
+				7C1180F0D1E422BDA22207A3 /* ec_p256_m31.c in Sources */,
+				C9494921CFDC09B0096C44B4 /* ieee80211_sae.c in Sources */,
 				35CBE671251CB89700435CBC /* _mbuf.cpp in Sources */,
 				F8C594D725FD935B0007D19C /* ieee80211_ra.c in Sources */,
 				35CBE672251CB89700435CBC /* _task.cpp in Sources */,
@@ -2644,6 +2709,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				95A5E824D731C8E6CEB5DC95 /* AWDLBuildGuard.cpp in Sources */,
+				CB64D1DFC9BD19F4F6F304DC /* ItlDma.cpp in Sources */,
+				CB3870079201FB67F3D41B14 /* i31.c in Sources */,
+				79200AE3877EDE122F7490FD /* ec_p256_m31.c in Sources */,
+				4192F396E895FEBA5D4040E4 /* ieee80211_sae.c in Sources */,
 				35CBE6DB251CB8BF00435CBC /* _mbuf.cpp in Sources */,
 				F8C594D525FD935B0007D19C /* ieee80211_ra.c in Sources */,
 				35CBE6DC251CB8BF00435CBC /* _task.cpp in Sources */,
@@ -2724,6 +2794,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				4312D13F9D44D23164B17C2D /* AWDLBuildGuard.cpp in Sources */,
+				8BCEDEC86CEF90837688D091 /* ItlDma.cpp in Sources */,
+				457E8B6575A2CF8B24A3A83A /* i31.c in Sources */,
+				0FB928DDA7367918A4CEBA7A /* ec_p256_m31.c in Sources */,
+				10335968B2C90DC5B6A5BF98 /* ieee80211_sae.c in Sources */,
 				35CBE746251CB8CA00435CBC /* _mbuf.cpp in Sources */,
 				F8C594D425FD935B0007D19C /* ieee80211_ra.c in Sources */,
 				35CBE747251CB8CA00435CBC /* _task.cpp in Sources */,
@@ -2804,6 +2879,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				627DDD390597403C8A51808E /* AWDLBuildGuard.cpp in Sources */,
+				CEF22ED1442F980AAC8ECDF7 /* ItlDma.cpp in Sources */,
+				91C466FCE94B794FAEAD31FF /* i31.c in Sources */,
+				70FA731984070BD2A99F522A /* ec_p256_m31.c in Sources */,
+				0B93221BDD73B53427246F78 /* ieee80211_sae.c in Sources */,
 				F897ECCB266EFF93005EE8F7 /* _mbuf.cpp in Sources */,
 				F897ECCC266EFF93005EE8F7 /* ieee80211_ra.c in Sources */,
 				F897ECCD266EFF93005EE8F7 /* _task.cpp in Sources */,
@@ -2885,6 +2965,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F0460E1E991071F2E25E8D68 /* AWDLBuildGuard.cpp in Sources */,
+				3169837A944A024D23F32CE2 /* ItlDma.cpp in Sources */,
+				FDC3AFDA3BF92849F50314A8 /* i31.c in Sources */,
+				A59B297A2CBEA174CD21CC02 /* ec_p256_m31.c in Sources */,
+				72891D48DEEB36465B54D729 /* ieee80211_sae.c in Sources */,
 				F89B6C20250232DC000F77FF /* _mbuf.cpp in Sources */,
 				F8C594D625FD935B0007D19C /* ieee80211_ra.c in Sources */,
 				F89B6C21250232DC000F77FF /* _task.cpp in Sources */,
@@ -2965,6 +3050,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				6693627EE5D7913C2695F9A2 /* AWDLBuildGuard.cpp in Sources */,
+				D8B1047207CED600DCEEC8D0 /* ItlDma.cpp in Sources */,
+				C86AD253D8C6ABA43A8A0368 /* i31.c in Sources */,
+				8DACFC7A27B1C727EFE06E0E /* ec_p256_m31.c in Sources */,
+				70C292A1F7DFDD068F7A83AE /* ieee80211_sae.c in Sources */,
 				F8876A4E28B71F5400A21E42 /* rs.cpp in Sources */,
 				F8AE650A285471560085B4CF /* _mbuf.cpp in Sources */,
 				F8AE650B285471560085B4CF /* ieee80211_ra.c in Sources */,
@@ -3046,6 +3136,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				68DA413CC0BB6B93E4D0CA4F /* AWDLBuildGuard.cpp in Sources */,
+				4D452243BB785931948541C2 /* ItlDma.cpp in Sources */,
+				EAF0BC8412954D2936FB2027 /* i31.c in Sources */,
+				2AE0B7F5E2C2BCE636DB089B /* ec_p256_m31.c in Sources */,
+				4001B72E1095393442138D95 /* ieee80211_sae.c in Sources */,
 				F8F84F682ADE26F1002808DE /* rs.cpp in Sources */,
 				F8B210BC2A2EC2680043ECBD /* _mbuf.cpp in Sources */,
 				F8B210BD2A2EC2680043ECBD /* ieee80211_ra.c in Sources */,
@@ -3126,6 +3221,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				8701CD666E6492F4B22F0B90 /* AWDLBuildGuard.cpp in Sources */,
+				DCEDB8EF9689E7EA4FA945F4 /* ItlDma.cpp in Sources */,
+				51C49802BC1F66A84B792CA3 /* i31.c in Sources */,
+				941763B3ECEB0945DC24E9BE /* ec_p256_m31.c in Sources */,
+				0524316EC68BB2F8003393C9 /* ieee80211_sae.c in Sources */,
 				F8D94CA62B9ABFE20081A3C4 /* rs.cpp in Sources */,
 				F8D94CA72B9ABFE20081A3C4 /* _mbuf.cpp in Sources */,
 				F8D94CA82B9ABFE20081A3C4 /* ieee80211_ra.c in Sources */,
