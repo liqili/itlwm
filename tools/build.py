@@ -4,7 +4,7 @@
 --target tahoe    macOS 26.7.x (default)
 --target sequoia  macOS 15.8.x
 --target sonoma   macOS 14.8.9 (Sonoma 14.4 and later; AirDrop only on 14.8.9)
---target ventura  macOS 13 (IO80211FamilyLegacy, as the Xcode AirportItlwm-Ventura target; no AirDrop yet)
+--target ventura  macOS 13 (IO80211FamilyLegacy, as the Xcode AirportItlwm-Ventura target; AirDrop only on 13.7.8, untested)
 --target itlwm    itlwm.kext for HeliPort, any macOS
 --target sonoma14.0, monterey, bigsur, catalina, mojave, highsierra: upstream's other AirportItlwm targets (no AirDrop)
 
@@ -45,7 +45,10 @@ TARGETS={
 V2_ONLY=['AirportItlwm/AirportItlwmV2.cpp','AirportItlwm/AirportItlwmEthernetInterface.cpp','AirportItlwm/AirportItlwmSkywalkInterface.cpp',
          'AirportItlwm/IOPCIEDeviceWrapper.cpp','AirportItlwm/WCL/WCL.cpp']
 V1_ONLY=['AirportItlwm/AirportItlwm.cpp','AirportItlwm/AirportItlwmInterface.cpp','AirportItlwm/AirportSTAIOCTL.cpp',
-         'AirportItlwm/AirportVirtualIOCTL.cpp','AirportItlwm/AirportAWDL.cpp']
+         'AirportItlwm/AirportVirtualIOCTL.cpp','AirportItlwm/AirportAWDL.cpp',
+         'AirportItlwm/AirportAWDLLegacy.cpp']   # AirDrop on Ventura; empty on the older V1 targets
+# The upstream V1 sources keep upstream's warning level; the Ventura AirDrop file is this project's own.
+V1_UPSTREAM=[n for n in V1_ONLY if n!='AirportItlwm/AirportAWDLLegacy.cpp']
 ITLWM_ONLY=['itlwm/itlwm.cpp','itlwm/ItlNetworkUserClient.cpp','itlwm/pm.cpp']
 # Warnings for AirportItlwm/ sources. The disabled ones only fire in Apple's private headers.
 PROJECT_WARNINGS=['-Wall','-Wextra','-Wsign-compare','-Wuninitialized','-Wsometimes-uninitialized','-Werror=sign-compare','-Werror=uninitialized','-Werror=sometimes-uninitialized',
@@ -101,7 +104,7 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
         # The inherited driver stays at -w. This project's own files get warnings, and
         # the two classes that hide memory bugs (sign mixing, uninitialised reads) fail the build.
         # The V1 controller is upstream itlwm's code as it is, so it keeps upstream's warning level.
-        if src.is_relative_to(R/'AirportItlwm') and str(src.relative_to(R)) not in V1_ONLY:extra+=PROJECT_WARNINGS
+        if src.is_relative_to(R/'AirportItlwm') and str(src.relative_to(R)) not in V1_UPSTREAM:extra+=PROJECT_WARNINGS
         cmd=base+extra
         if PROJECT_WARNINGS[0] in extra:cmd=[x for x in cmd if x!='-w']
         r=subprocess.run(cmd+['-c',str(src),'-o',str(o)],capture_output=True,text=True)

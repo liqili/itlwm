@@ -14,8 +14,9 @@ We highly recommend exploring our documentation before using this Kernel Extensi
 
 AirportItlwm can run AirDrop (AWDL) beside normal Wi-Fi on macOS Tahoe, Sequoia 15.2+ and Sonoma 14.4+ with Intel
 Wi-Fi 6/6E cards (AX210/AX211, AX200/AX201, AX101 and 10th-gen+ 9560/9461/9462). It needs BTLEAdvFixup and
-`-btleadv`. Ventura and older get normal Wi-Fi only for now. What works, which kext to build, AX201 notes and the
-Ventura 13.7.x plan: [docs/AIRDROP.md](docs/AIRDROP.md).
+`-btleadv`. Ventura 13.7.8 (22H730) has a test build that hasn't been run on hardware yet; other Ventura builds
+and older macOS get normal Wi-Fi only. What works, which kext to build, AX201 and Ventura notes:
+[docs/AIRDROP.md](docs/AIRDROP.md).
 
 ## Download
 

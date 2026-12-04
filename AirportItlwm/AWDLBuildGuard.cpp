@@ -7,7 +7,8 @@
 //  2. Apple's IO80211AWDLProtocol virtual table, which ItlAWDLInterface subclasses slot for slot,
 //     still has the expected functions at spread-out anchor slots, its own pure methods where
 //     expected, and ends where expected (568 slots on Tahoe, 563 on Sequoia, 547 on Sonoma). This catches a changed
-//     table on any build.
+//     table on any build. On Ventura the table is IO80211P2PInterface's (320 slots), which ItlAWDLLegacyInterface
+//     (AirportAWDLLegacy.cpp) subclasses.
 //  -itlawdlanybuild skips check 1 (never check 2), and -itlawdloff fails both. When AWDL may not start, the driver
 //  behaves like plain AirportItlwm: normal Wi-Fi works and nothing AWDL-related is created or sent.
 //
@@ -46,7 +47,7 @@ bool itlAWDLFlag(const char *name)
     return itlAWDLDefaults() || PE_parse_boot_argn(name, &dummy, sizeof(dummy));
 }
 
-#if !defined(ITL_AWDL_NATIVE)
+#if !defined(ITL_AWDL_GLUE)
 // A target without the AirDrop port: the driver is plain Wi-Fi, and nothing here
 // may reference Apple's AWDL classes, which this kext would then need at load time.
 bool itlAWDLBuildAllowed() { return false; }
@@ -55,6 +56,19 @@ bool itlAWDLBuildForced() { return false; }
 const char *itlAWDLBuildStatus() { return "unavailable: AirDrop isn't ported to this macOS version yet"; }
 #else
 
+#if defined(ITL_AWDL_GUARD_VENTURA)
+// Ventura: awdl0 subclasses IO80211P2PInterface (AirportAWDLLegacy.cpp), so its table is the one checked.
+extern "C" {
+extern const uintptr_t itlLegacyP2PVtable[] __asm__("__ZTV19IO80211P2PInterface");
+void itlAnchorVirtualFree() __asm__("__ZN23IO80211VirtualInterface4freeEv");
+void itlAnchorVirtualInit() __asm__("__ZN23IO80211VirtualInterface4initEP17IO80211ControllerP10ether_addrjPKc");
+void itlAnchorP2PCreatePeerManager() __asm__("__ZN19IO80211P2PInterface17createPeerManagerEP10ether_addrPP18IO80211PeerManager");
+void itlAnchorOutputPacket() __asm__("__ZN23IO80211VirtualInterface12outputPacketEP6__mbufPv");
+void itlAnchorInputPacket() __asm__("__ZN23IO80211VirtualInterface11inputPacketEP6__mbufP15packet_info_tag");
+void itlAnchorP2PConfigureIfnet() __asm__("__ZN19IO80211P2PInterface14configureIfnetEv");
+void itlAnchorP2PReserved15() __asm__("__ZN19IO80211P2PInterface30_RESERVEDIO80211P2PInterface15Ev");
+}
+#else
 extern "C" {
 extern const uintptr_t itlNativeAWDLProtocolVtable[] __asm__("__ZTV19IO80211AWDLProtocol");
 void itlAnchorAWDLProtocolD1() __asm__("__ZN19IO80211AWDLProtocolD1Ev");
@@ -69,6 +83,7 @@ void itlAnchorSyncDPSStats() __asm__("__ZN23IO80211SkywalkInterface12syncDPSStat
 void itlAnchorReserved15() __asm__("__ZN23IO80211VirtualInterface34_RESERVEDIO80211VirtualInterface15Ev");
 void itlAnchorPureVirtual() __asm__("___cxa_pure_virtual");
 }
+#endif
 
 namespace {
 // Slots counted from the address point (the vtable symbol plus two words), as in the 25G241 table
@@ -83,9 +98,26 @@ const char *gStatus = "not-checked";
 
 bool vtableMatches()
 {
+#if defined(ITL_AWDL_GUARD_VENTURA)
+    // From 22H730's kernel collection: 320 slots, the zero word after them, and the slots awdl0 overrides or the
+    // family calls on it (free, init, the peer manager, the packet paths, the ifnet setup).
+    const uintptr_t *slots = itlLegacyP2PVtable + 2;
+    const Anchor anchors[] = {
+        {18, reinterpret_cast<uintptr_t>(&itlAnchorVirtualFree)},
+        {266, reinterpret_cast<uintptr_t>(&itlAnchorVirtualInit)},
+        {267, reinterpret_cast<uintptr_t>(&itlAnchorP2PCreatePeerManager)},
+        {271, reinterpret_cast<uintptr_t>(&itlAnchorOutputPacket)},
+        {274, reinterpret_cast<uintptr_t>(&itlAnchorInputPacket)},
+        {287, reinterpret_cast<uintptr_t>(&itlAnchorP2PConfigureIfnet)},
+        {319, reinterpret_cast<uintptr_t>(&itlAnchorP2PReserved15)},
+        {320, 0},
+    };
+#else
     const uintptr_t *slots = itlNativeAWDLProtocolVtable + 2;
     const uintptr_t pure = reinterpret_cast<uintptr_t>(&itlAnchorPureVirtual);
-#if defined(ITL_AWDL_GUARD_SONOMA)
+#endif
+#if defined(ITL_AWDL_GUARD_VENTURA)
+#elif defined(ITL_AWDL_GUARD_SONOMA)
     // From 23J631's Kernel Debug Kit: 547 slots, 62 AWDL pure virtuals from 485.
     const Anchor anchors[] = {
         {0, reinterpret_cast<uintptr_t>(&itlAnchorAWDLProtocolD1)},
@@ -147,7 +179,11 @@ bool itlAWDLBuildAllowed()
     gAnyBuild = anyBuild;
     const ItlAWDL::BuildCheck build = ItlAWDL::checkBuild(version, nullptr);
     if (!vtableMatches()) {
+#if defined(ITL_AWDL_GUARD_VENTURA)
+        gStatus = "blocked: IO80211P2PInterface table differs";
+#else
         gStatus = "blocked: IO80211AWDLProtocol table differs";
+#endif
         gAllowed = 0;
     } else if (build == ItlAWDL::BuildCheck::Verified) {
         gStatus = "verified";

@@ -121,6 +121,7 @@ static unsigned awdlSchedSecondNow, awdlPeerSlotsUsable = 2;
 static int awdlCoexBaGen = 7;
 enum { kCoexSlotBaAnswer = 3 };
 #define ITL_AWDL_NATIVE 1
+#define ITL_AWDL_GLUE 1   // the HAL's glue blocks (ItlAWDLTargets.hpp)
 static unsigned mgmtSends; static bool mgmtFail;
 static bool awdlSchedSecondSyncOpen();
 static unsigned awdlSchedFollowFired, awdlSchedOffStale, awdlSchedFollowStale, awdlSchedFollowLateN, awdlSchedFollowAligned;

@@ -22,6 +22,8 @@
 // way (identical tables and AWDL code; IONetworkingFamily identical). 23J520 (14.8.7), 23J620 (14.8.8) and 24G824
 // (15.7.8) from their installers' kernel collections (tools/check-my-mac.pl --kc): the protocol table, the six
 // IO80211 tables' sizes and names, the AWDL layouts it checks and every import match.
+// Ventura: 22H730 (13.7.8) only, from its kernel collection (AirportItlwm/AirportAWDLLegacy.cpp); not run on
+// hardware yet.
 #include <stddef.h>
 #include <string.h>
 
@@ -40,6 +42,13 @@ constexpr VerifiedBuild kVerifiedBuilds[] = {
     {"23J520", "xnu-10063.141.1.712.16~1/RELEASE_X86_64"},   // macOS 14.8.7 (installer's KC)
     {"23J620", "xnu-10063.141.1.713.39~1/RELEASE_X86_64"},   // macOS 14.8.8 (installer's KC; 14.8.9's kernel)
     {"23J631", "xnu-10063.141.1.713.39~1/RELEASE_X86_64"},   // macOS 14.8.9
+};
+#elif defined(__MAC_13_0) && __IO80211_TARGET == __MAC_13_0
+// Ventura: 22H730 (13.7.8) offline, from its kernel collection: IO80211P2PInterface's 320 slots, the AWDL requests'
+// layouts and the awdl0 frame and packet paths (AirportItlwm/AirportAWDLLegacy.cpp), and every import of the kext.
+#define ITL_AWDL_GUARD_VENTURA 1
+constexpr VerifiedBuild kVerifiedBuilds[] = {
+    {"22H730", "xnu-8796.141.3.713.2~2/RELEASE_X86_64"},   // macOS 13.7.8
 };
 #elif defined(__MAC_15_2) && __IO80211_TARGET == __MAC_15_2
 #define ITL_AWDL_GUARD_SEQUOIA 1

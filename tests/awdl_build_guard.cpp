@@ -24,6 +24,18 @@ int main() {
     puts("macOS build allow-list (Sonoma): passed (offline only)");
     return 0;
 #endif
+#ifdef ITL_AWDL_GUARD_VENTURA
+    const char *v8 = "Darwin Kernel Version 22.6.0: Tue Jul 15 08:22:28 PDT 2025; root:xnu-8796.141.3.713.2~2/RELEASE_X86_64";
+    assert(checkBuild(v8, "22H730") == BuildCheck::Verified && buildPairVerified(v8, "22H730"));
+    assert(checkBuild(v8, nullptr) == BuildCheck::Verified && !buildPairVerified(v8, nullptr));
+    assert(checkBuild(v8, "22H722") == BuildCheck::UnknownBuild && !buildPairVerified(v8, "22H722"));   // 13.7.7
+    // Older 13.7.x kernels and Ventura's development kernel weren't checked; nothing is "expected" on Ventura.
+    assert(checkBuild("root:xnu-8796.141.3.712.2~1/RELEASE_X86_64", "22H722") == BuildCheck::UnknownKernel);
+    assert(checkBuild("root:xnu-8796.141.3.713.2~2/DEVELOPMENT_X86_64", nullptr) == BuildCheck::UnknownKernel);
+    assert(checkBuild("root:xnu-10063.141.1.713.39~1/RELEASE_X86_64", "23J631") == BuildCheck::UnknownKernel);   // Sonoma
+    puts("macOS build allow-list (Ventura): passed (offline only)");
+    return 0;
+#endif
 #ifdef ITL_AWDL_GUARD_SEQUOIA
     const char *s1 = "Darwin Kernel Version 24.6.0: Sun Aug 23 20:30:56 PDT 2026; root:xnu-11417.140.69.712.69~1/RELEASE_X86_64";
     const char *s3 = "Darwin Kernel Version 24.6.0: Sun Oct 11 23:36:58 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_X86_64";

@@ -67,10 +67,12 @@ public:
     virtual IOReturn controllerWillChangePowerState(IO80211Controller *,unsigned long,UInt,IOService *);
     virtual IOReturn controllerDidChangePowerState(IO80211Controller *,unsigned long,UInt,IOService *);
     virtual bool handleDebugCmd(apple80211_debug_command *);
+#if __IO80211_TARGET < __MAC_13_0   // gone from IO80211FamilyLegacy on 13.7.8 (22H730): signalOutputThread follows handleDebugCmd
     virtual IOReturn postPeerPresence(ether_addr *,int,int,int,char *);
     virtual IOReturn postPeerAbsence(ether_addr *);
 #if __IO80211_TARGET >= __MAC_10_15
     virtual IOReturn postPeerPresenceIPv6(ether_addr *,int,int,int,char *,unsigned char *);
+#endif
 #endif
     virtual void signalOutputThread();
     virtual bool isOutputFlowControlled();

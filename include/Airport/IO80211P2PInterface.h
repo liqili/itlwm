@@ -7,6 +7,16 @@ class IO80211P2PInterface : public IO80211VirtualInterface {
     OSDeclareDefaultStructors(IO80211P2PInterface)
     
 public:
+#if __IO80211_TARGET >= __MAC_13_0
+    // IO80211FamilyLegacy on 13.7.8 (22H730): IO80211P2PInterface overrides only these (and its destructor);
+    // every other slot is IO80211VirtualInterface's. A subclass built from the older list would import
+    // IO80211P2PInterface symbols Ventura doesn't have.
+    virtual bool createPeerManager(ether_addr *,IO80211PeerManager **) APPLE_KEXT_OVERRIDE;
+    virtual void setUnitNumber(char const*) APPLE_KEXT_OVERRIDE;
+    virtual bool initIfnetEparams(ifnet_init_eparams *) APPLE_KEXT_OVERRIDE;
+    virtual bool attachToBpf() APPLE_KEXT_OVERRIDE;
+    virtual bool configureIfnet() APPLE_KEXT_OVERRIDE;
+#else
     virtual void free(void) APPLE_KEXT_OVERRIDE;
 #if __IO80211_TARGET >= __MAC_11_0
     virtual bool willTerminate(IOService *,uint) APPLE_KEXT_OVERRIDE;
@@ -49,10 +59,12 @@ public:
     virtual IOReturn controllerWillChangePowerState(IO80211Controller *,unsigned long,UInt,IOService *) APPLE_KEXT_OVERRIDE;
     virtual IOReturn controllerDidChangePowerState(IO80211Controller *,unsigned long,UInt,IOService *) APPLE_KEXT_OVERRIDE;
     virtual bool handleDebugCmd(apple80211_debug_command *) APPLE_KEXT_OVERRIDE;
+#if __IO80211_TARGET < __MAC_13_0   // see IO80211VirtualInterface.h
     virtual IOReturn postPeerPresence(ether_addr *,int,int,int,char *) APPLE_KEXT_OVERRIDE;
     virtual IOReturn postPeerAbsence(ether_addr *) APPLE_KEXT_OVERRIDE;
 #if __IO80211_TARGET >= __MAC_10_15
     virtual IOReturn postPeerPresenceIPv6(ether_addr *,int,int,int,char *,unsigned char *) APPLE_KEXT_OVERRIDE;
+#endif
 #endif
     virtual void signalOutputThread() APPLE_KEXT_OVERRIDE;
     virtual bool isOutputFlowControlled() APPLE_KEXT_OVERRIDE;
@@ -64,6 +76,7 @@ public:
     virtual bool initIfnetEparams(ifnet_init_eparams *) APPLE_KEXT_OVERRIDE;
     virtual bool attachToBpf() APPLE_KEXT_OVERRIDE;
     virtual bool configureIfnet() APPLE_KEXT_OVERRIDE;
+#endif
     OSMetaClassDeclareReservedUnused( IO80211P2PInterface,  0);
     OSMetaClassDeclareReservedUnused( IO80211P2PInterface,  1);
     OSMetaClassDeclareReservedUnused( IO80211P2PInterface,  2);

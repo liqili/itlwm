@@ -7,6 +7,7 @@
 //
 
 #include "AirportItlwm.hpp"
+#include "AirportAWDLLegacy.hpp"
 #include <sys/_netstat.h>
 
 extern IOCommandGate *_fCommandGate;
@@ -1492,6 +1493,32 @@ setVIRTUAL_IF_CREATE(OSObject *object, struct apple80211_virt_if_create_data* da
 {
     // From Ventura, the virtual interface sequence has channged, now temporary disabled the virtual interface creation because it is no functionality. This fix the issue of delaying start time of associating to AP.
 #if __IO80211_TARGET >= __MAC_13_0
+#if defined(ITL_AWDL_LEGACY)
+    // Except awdl0 with -itlawdliface (AirportAWDLLegacy.cpp). As 13.7.8's AirPort_BrcmNIC (createVirtIf):
+    // attachVirtualInterface creates it through createVirtualInterface, attaches and registers it, and the
+    // request returns its BSD name.
+    if (data && data->role == APPLE80211_VIF_AWDL && itlAWDLLegacyEnabled()) {
+        if (!fAWDLInterface) {
+            struct ether_addr addr;
+            IO80211VirtualInterface *vif = NULL;
+            memcpy(addr.octet, data->mac, 6);
+            if (!attachVirtualInterface(&vif, &addr, data->role, true) || !vif) {
+                XYLog("%s AWDL interface not created\n", __FUNCTION__);
+                return kIOReturnError;
+            }
+            fAWDLInterface = OSDynamicCast(IO80211P2PInterface, vif);
+            if (!fAWDLInterface) {
+                detachVirtualInterface(vif, false);
+                vif->release();
+                return kIOReturnError;
+            }
+        }
+        if (const char *name = fAWDLInterface->getBSDName())
+            strlcpy((char *)data->bsd_name, name, sizeof(data->bsd_name));
+        XYLog("%s AWDL interface %s\n", __FUNCTION__, data->bsd_name);
+        return kIOReturnSuccess;
+    }
+#endif
     return kIOReturnUnsupported;
 #else
     struct ether_addr addr;
@@ -1543,6 +1570,13 @@ setVIRTUAL_IF_DELETE(OSObject *object, struct apple80211_virt_if_delete_data *da
     IO80211VirtualInterface *vif = OSDynamicCast(IO80211VirtualInterface, object);
     if (vif == NULL)
         return kIOReturnError;
+    // Forget the interface before it goes, so nothing (the link-state path, the HAL's AWDL glue) uses it after.
+    if (vif == fAWDLInterface)
+        fAWDLInterface = NULL;
+    if (vif == fP2PDISCInterface)
+        fP2PDISCInterface = NULL;
+    if (vif == fP2PGOInterface)
+        fP2PGOInterface = NULL;
     detachVirtualInterface(vif, false);
     vif->release();
     return kIOReturnSuccess;

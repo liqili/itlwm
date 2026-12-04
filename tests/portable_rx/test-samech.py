@@ -186,4 +186,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # only with the flag (one line changed; every receive check and the hand-off are unchanged).
 # The receive isolation's listener test moves into awdlCoexListenerFrame, shared with iwx_rx_mpdu_mq (same rule;
 # tests/awdl_scan_visibility.py runs it).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='3e9ec82fe650681ac01234e625d0390bf0f1fa584440cfff61875ad44f5ce56a'
+# AirportItlwm port: the two AirDrop blocks are built for Ventura's awdl0 too (#if defined(ITL_AWDL_GLUE) in place of
+# ITL_AWDL_NATIVE; two lines changed, the code inside them is unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='4249803ee6672f06d9c83d2bf18b360834600d2afae7c1cfeec40c907e14ea78'

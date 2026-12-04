@@ -68,6 +68,12 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    python3 tools/build.py --target sonoma --out build-sonoma
    ```
 
+   For Ventura 13.7.8 (AirportItlwm port only; test build, not yet run on hardware, see [AIRDROP.md](AIRDROP.md#ventura-1378)):
+
+   ```bash
+   python3 tools/build.py --target ventura --out build-ventura
+   ```
+
    The result is `AirportItlwm.kext` in the output folder (in ForbiddenItlwm's own repository, `ForbiddenItlwm.kext`). The first build also generates `include/FwBinary.cpp` from the firmware in `itlwm/firmware`.
 
 3. Build BTLEAdvFixup. It needs the Lilu SDK, which comes with Lilu's **DEBUG** release. Make a folder holding `MacKernelSDK` and the DEBUG `Lilu.kext`, then:
@@ -76,7 +82,7 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    python3 tools/build_btleadv.py --out build/btleadv --tree /path/to/that/folder
    ```
 
-   For Sequoia, add `--target sequoia`, and for Sonoma `--target sonoma`, each with its own output folder. The result is `BTLEAdvFixup.kext` in the output folder.
+   For Sequoia, add `--target sequoia`, for Sonoma `--target sonoma`, and for Ventura 13.7.8 `--target ventura`, each with its own output folder. The result is `BTLEAdvFixup.kext` in the output folder.
 
 4. Optional, for developers: run the offline tests and the ABI audit. The audit checks every virtual slot of the AWDL interface against its macOS version's own table. It must report 568 of 568 for Tahoe, 563 of 563 for Sequoia with `--target sequoia --build build-sequoia`, and 547 of 547 for Sonoma with `--target sonoma --build build-sonoma`:
 
@@ -111,6 +117,7 @@ All of this goes on the **USB stick's** EFI.
    | Tahoe | 25.0.0 | 25.99.99 |
    | Sequoia | 24.2.0 | 24.99.99 |
    | Sonoma | 23.4.0 | 23.99.99 |
+   | Ventura (AirportItlwm port) | 22.0.0 | 22.99.99 |
 
    Set `IntelBTPatcher.kext` to `Enabled` = false if you have it. This is required. Make sure no `AirportItlwm.kext` or `itlwm.kext` entry is still enabled.
 

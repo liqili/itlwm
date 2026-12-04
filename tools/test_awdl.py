@@ -7,7 +7,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_build_guard", "awdl_rx_fuzz", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
         output = Path(directory) / name
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
@@ -19,6 +19,12 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
     # The build check again, as the Sonoma kext compiles it.
     output = Path(directory) / "awdl_build_guard_sonoma"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-D__MAC_14_4=140400", "-D__IO80211_TARGET=140400",
+                    "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "awdl_build_guard.cpp"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
+    # The build check again, as the Ventura kext compiles it.
+    output = Path(directory) / "awdl_build_guard_ventura"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-D__MAC_13_0=130000", "-D__IO80211_TARGET=130000",
                     "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "awdl_build_guard.cpp"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
@@ -50,8 +56,15 @@ pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673"}.get(build, 
 # about the code, so it is skipped there; the FORBIDDEN_*_BLUETOOTHD paths below check other builds' copies.
 if build.startswith("25"):
     subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
+elif build == "22H730":
+    # Ventura 13.7.8: the Ventura set (BTLEAdvPatchesVentura.hpp) against this Mac's own bluetoothd.
+    subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--target", "ventura"], check=True)
 else:
-    print("btleadv_patterns: skipped, this Mac runs %s, not Tahoe (set FORBIDDEN_*_BLUETOOTHD to check a copy)" % build)
+    print("btleadv_patterns: skipped, this Mac runs %s, not Tahoe or 22H730 (set FORBIDDEN_*_BLUETOOTHD to check a copy)" % build)
+# The Ventura set needs a 13.7.8 bluetoothd. Point this at one to check it.
+if os.environ.get("FORBIDDEN_VENTURA_BLUETOOTHD"):
+    subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--target", "ventura",
+                    "--binary", os.environ["FORBIDDEN_VENTURA_BLUETOOTHD"]], check=True)
 # -btleadvlocalkeys & -btleadvirklist (Instant Hotspot): check against this Mac's bluetoothd on Tahoe.
 if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and build.startswith("25"):
     subprocess.run(["python3", str(root / "tests/btleadv_localkeys.py")], check=True)
@@ -101,8 +114,13 @@ subprocess.run(["python3", str(root / "tests/native_scan_driver.py")], check=Tru
 
 subprocess.run(["python3", str(root / "tests/native_scan_notifications.py")], check=True)
 
-# AX201 (22000 family): its real firmware's capabilities, and the HAL's RX MAC-context and TX command code run
-# against v1 descriptors and gen2 commands next to the AX210's v3 and gen3.
+# AX201 (22000 family): every 22000-family firmware's capabilities and command versions against the listener's
+# commands, and the HAL's RX MAC-context and TX command code run against v1 descriptors and gen2 commands next to
+# the AX210's v3 and gen3, with a descriptor fuzz.
 subprocess.run(["python3", str(root / "tests/ax201_sim.py")], check=True)
 # Every Xcode target compiles what tools/build.py compiles for that macOS.
 subprocess.run(["python3", str(root / "tests/xcode_sources.py")], check=True)
+# Ventura's awdl0: the transmit queue is Sonoma's code, and every glue name the HAL imports is defined.
+subprocess.run(["python3", str(root / "tests/awdl_legacy.py")], check=True)
+# Ventura's awdl0 run on the host against a model of 13.7.8's IO80211, under ASan and UBSan.
+subprocess.run(["python3", str(root / "tests/awdl_legacy_sim.py")], check=True)

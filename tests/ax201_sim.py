@@ -12,6 +12,20 @@ No AX201, firmware or macOS is involved: this runs on the host, under ASan/UBSan
 3. Transmit. The driver's own TX command fill, cut from ItlIwx.cpp, builds the gen2 command an AX201 gets and the
    gen3 command an AX210 gets. The AWDL rate words for the AX201's TX_CMD version are decoded with iwlwifi's rate
    format, and the AX201's transmit chains come from its firmware.
+4. The listener's command sequence on every 22000-family image the driver ships (AX201, AX200 and the Qu 9560s,
+   all of which get v1 descriptors and gen2 commands): each capability and command version the sequence branches
+   on (own-channel mode and the low-latency command need dynamic quota; the binding's size and LMAC; the PHY
+   context's layout; the internal aux station), read with the driver's first-match lookup, has to take the AX210's
+   branch, and the station numbers the listener and its peers use (AWDLPeerSlot.hpp) have to fit each image's
+   station count. The command layouts sent are checked against iwlwifi's sizes for those versions, and the
+   firmware's ordering rules (a MAC before the binding naming it, the binding gone before the MAC) against the
+   order of the sends in the source.
+5. A bounded, deterministic fuzz of RX descriptors of both versions through the same driver code: each descriptor
+   is exactly its version's size on the heap, so ASan stops any read past it, and every answer is checked against
+   iwlwifi's field offsets and the classifier's contract.
+
+What this can't show: that the firmware accepts the commands (only hardware answers that), and the HAL's own
+functions run here only where they're cut out whole; the command order is read from the source, not executed.
 """
 from pathlib import Path
 import re
@@ -36,17 +50,26 @@ TLV_API_CHANGES_SET = define("IWX_UCODE_TLV_API_CHANGES_SET")
 TLV_ENABLED_CAPABILITIES = define("IWX_UCODE_TLV_ENABLED_CAPABILITIES")
 TLV_PHY_SKU = define("IWX_UCODE_TLV_PHY_SKU")
 TLV_CMD_VERSIONS = define("IWX_UCODE_TLV_CMD_VERSIONS")
+TLV_FW_NUM_STATIONS = int(re.search(r"#define IWX_UCODE_TLV_CONST_BASE\s+(0x[0-9a-f]+)", registers).group(1), 16)
+assert re.search(r"#define IWX_UCODE_TLV_FW_NUM_STATIONS\s+\(IWX_UCODE_TLV_CONST_BASE \+ 0\)", registers)
 CAPA_SESSION_PROT_CMD = define("IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD")
+CAPA_BINDING_CDB_SUPPORT = define("IWX_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT")
+CAPA_CDB_SUPPORT = define("IWX_UCODE_TLV_CAPA_CDB_SUPPORT")
+CAPA_DYNAMIC_QUOTA = define("IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA")
 TX_CHAIN_POS = define("IWX_FW_PHY_CFG_TX_CHAIN_POS")
+CMD_VER_UNKNOWN = define("IWX_FW_CMD_VER_UNKNOWN")
+MAX_FW_CMD_VERSIONS = int(re.search(r"#define IWX_MAX_FW_CMD_VERSIONS\s+(\d+)",
+                                    (root / "itlwm/hal_iwx/if_iwxvar.h").read_text()).group(1))
+STATION_COUNT_MAX = int(re.search(r"#define IWX_STATION_COUNT_MAX\s+(\d+)", source).group(1))
 
 
 def read_firmware(name):
-    """The driver's view of one ucode image: capabilities, command versions, PHY configuration."""
+    """The driver's view of one ucode image: capabilities, command versions, PHY configuration, station count."""
     data = (firmware / name).read_bytes()
     zero, magic = struct.unpack_from("<II", data, 0)
     assert zero == 0 and magic == 0x0A4C5749, name + ": not a TLV image"
     offset = 8 + 64 + 4 + 4 + 8
-    capabilities, commands, phy_config = set(), {}, None
+    capabilities, commands, phy_config, stations, version_lists = set(), {}, None, None, 0
     while offset + 8 <= len(data):
         kind, length = struct.unpack_from("<II", data, offset)
         offset += 8
@@ -55,13 +78,42 @@ def read_firmware(name):
             index, bits = struct.unpack("<II", body)
             capabilities |= {index * 32 + bit for bit in range(32) if bits >> bit & 1}
         elif kind == TLV_CMD_VERSIONS:
+            # iwx_read_firmware refuses a second list or one longer than its table; iwx_lookup_cmd_ver takes the
+            # first entry for a command (these images list one other command twice, group 0xe's 0x17).
+            version_lists += 1
+            assert length // 4 <= MAX_FW_CMD_VERSIONS, name + ": command versions don't fit the driver's table"
             for at in range(0, length - length % 4, 4):
                 command, group, version, notification = struct.unpack_from("<BBBB", body, at)
-                commands[(group, command)] = version
+                commands.setdefault((group, command), version)
         elif kind == TLV_PHY_SKU and length >= 4:
             phy_config = struct.unpack_from("<I", body)[0]
+        elif kind == TLV_FW_NUM_STATIONS and length == 4:
+            stations = struct.unpack_from("<I", body)[0]
+            assert stations <= STATION_COUNT_MAX, name + ": the driver refuses this station count"
         offset += (length + 3) & ~3
-    return capabilities, commands, phy_config
+    assert version_lists == 1, name + ": the driver needs exactly one command version list"
+    return capabilities, commands, phy_config, stations
+
+
+def image_families():
+    """Each firmware image the driver's device configurations name, with their device families."""
+    families, read = {}, 0
+    for block in re.finditer(r"const struct iwl_cfg \w+ = \{(.*?)\n\};", source, re.S):
+        image = re.search(r'\.fwname = "([^"]+)"', block.group(1))
+        family = re.search(r"\.device_family = (IWX_DEVICE_FAMILY_\w+)", block.group(1))
+        if image:
+            read += 1
+            families.setdefault(image.group(1), set()).add(family.group(1) if family else None)
+    assert read == source.count('.fwname = "'), "a device configuration this test can't read"
+    return families
+
+
+families = image_families()
+# Every 22000-family image the kext carries: the AX201's three, the AX200's and the Qu 9560s'.
+FAMILY_22000 = sorted(name for name, family in families.items()
+                      if family == {"IWX_DEVICE_FAMILY_22000"} and (firmware / name).exists())
+assert set(AX201) <= set(FAMILY_22000) and "iwlwifi-cc-a0-68.ucode" in FAMILY_22000
+assert families[AX210] == {"IWX_DEVICE_FAMILY_AX210"}
 
 
 # (group, command) as the driver looks them up for AWDL: listen dwell, the P2P MAC/PHY/binding, the broadcast
@@ -72,31 +124,63 @@ COMMANDS = {
     "MAC_CONTEXT_CMD": (LONG, 0x28), "BINDING_CONTEXT_CMD": (LONG, 0x2b),
     "SESSION_PROTECTION_CMD": (MAC_CONF, 0x05),
 }
+# The listener's low-latency command (MAC_CONF group); unlisted in these images.
+LOW_LATENCY = (MAC_CONF, int(re.search(r"constexpr uint8_t kIwxLowLatencyCmd = (0x[0-9a-f]+);", source).group(1), 16))
 # The listen dwell needs SESSION_PROTECTION_CMD; the driver checks this capability before using it.
 assert "isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD)" in source
 for name in AX201:
     assert '.fwname = "%s"' % name in source, name + " is not an image the driver loads"
 assert 'const char iwl_ax201_name[] = "Intel(R) Wi-Fi 6 AX201 160MHz";' in source
 
-reference_capabilities, reference_commands, _ = read_firmware(AX210)
+# Capabilities the listener's commands branch on: whether it gets its own channel (and the low-latency command),
+# the binding's layout and LMAC, the listen dwell.
+BRANCHES = {"dynamic quota": CAPA_DYNAMIC_QUOTA, "binding with LMAC": CAPA_BINDING_CDB_SUPPORT,
+            "CDB": CAPA_CDB_SUPPORT, "session protection": CAPA_SESSION_PROT_CMD}
+
+
+def low_latency_version(capabilities, commands):
+    """awdlCoexListener's rule (checked against the source below): unlisted counts as v1 with dynamic quota."""
+    version = commands.get(LOW_LATENCY, CMD_VER_UNKNOWN)
+    if version == CMD_VER_UNKNOWN and CAPA_DYNAMIC_QUOTA in capabilities:
+        version = 1
+    return version
+
+
+reference_capabilities, reference_commands, _, _ = read_firmware(AX210)
 tx_cmd_versions = set()
 tx_chains = set()
-for name in AX201:
-    capabilities, commands, phy_config = read_firmware(name)
+station_counts = []
+for name in FAMILY_22000:
+    capabilities, commands, phy_config, stations = read_firmware(name)
+    for what, capability in BRANCHES.items():
+        assert (capability in capabilities) == (capability in reference_capabilities), (
+            "%s: %s differs from the AX210, so the listener's commands take another branch" % (name, what))
     assert CAPA_SESSION_PROT_CMD in capabilities, name + ": no session protection, so no AWDL listen dwell"
+    assert CAPA_DYNAMIC_QUOTA in capabilities, name + ": no dynamic quota, so no own channel for the listener"
+    # iwlwifi sends a binding without lmac_id (24 bytes) to firmware without this; the driver always sends 28.
+    assert CAPA_BINDING_CDB_SUPPORT in capabilities, name + ": wants the binding without its LMAC"
     for command, key in COMMANDS.items():
         assert key in commands, "%s: no version for %s" % (name, command)
         if command != "TX_CMD":
             # Same command layout as the AX210 the AWDL code was brought up on.
             assert commands[key] == reference_commands[key], "%s: %s v%d, AX210 has v%d" % (
                 name, command, commands[key], reference_commands[key])
+    # PHY_CONTEXT_CMD v3: iwx_phy_ctxt_cmd_v3's 32-byte command, whatever the ultra-high-band capability says.
+    assert commands[COMMANDS["PHY_CONTEXT_CMD"]] == 3
+    # ADD_STA 12 and up: the firmware keeps its own aux station, so station 1 is never the host's.
+    assert commands[COMMANDS["ADD_STA"]] >= 12
+    assert low_latency_version(capabilities, commands) == 1 == low_latency_version(reference_capabilities,
+                                                                                    reference_commands)
     # TX_CMD above 8 selects the rate format the AWDL rate words use (iwx_tx_fill_cmd: cmdver > 8).
     assert 8 < commands[COMMANDS["TX_CMD"]] < 99
     tx_cmd_versions.add(commands[COMMANDS["TX_CMD"]])
     assert phy_config is not None
     tx_chains.add((phy_config >> TX_CHAIN_POS) & 0xf)
-    print("%s: session protection, TX_CMD v%d, MAC/PHY/binding/station/session-protection versions as on AX210, "
-          "TX chains 0x%x" % (name, commands[COMMANDS["TX_CMD"]], (phy_config >> TX_CHAIN_POS) & 0xf))
+    station_counts.append(stations or 0)   # none listed: awdlFirmwareStations stays 0, which means 16
+    print("%s: TX_CMD v%d, PHY_CONTEXT v3, ADD_STA v%d, low latency v1, dynamic quota, binding with LMAC (5 GHz on LMAC %d), "
+          "session protection, other versions as on AX210, TX chains 0x%x, %s stations" % (
+              name, commands[COMMANDS["TX_CMD"]], commands[COMMANDS["ADD_STA"]],
+              1 if CAPA_CDB_SUPPORT in capabilities else 0, (phy_config >> TX_CHAIN_POS) & 0xf, stations), flush=True)
 assert len(tx_cmd_versions) == 1 and len(tx_chains) == 1
 ax201_tx_cmd, = tx_cmd_versions
 ax201_tx_chains, = tx_chains
@@ -143,13 +227,83 @@ ht_rate = lines_between("        if (awdlCmdVer > 8 && awdlCmdVer != IWX_FW_CMD_
 wide_rate = ("IWX_RATE_MCS_VHT_MSK | IWX_RATE_MCS_CHAN_WIDTH_80 |\n"
              "                                    IWX_RATE_MCS_NSS_MSK | IWX_RATE_MCS_ANT_AB_MSK | 4U")
 assert wide_rate in source
+# The whole descriptor is there before any field of it is read.
+assert rx_mq.index("    if (maxlen < desc_size) {") < rx_mq.index("desc->status")
+rx_channel_valid = "awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, "
+assert rx_mq.count(rx_channel_valid) == 2   # what listenerFrame and the fuzz below pass as chanValid
+
+
+def in_order(text, what, *steps):
+    """The steps appear in this order in the text, each after the one before."""
+    at = 0
+    for step in steps:
+        found = text.find(step, at)
+        assert found >= 0, "%s: %r missing or out of order" % (what, step)
+        at = found + len(step)
+
+
+# The rules the listener's command sequence branches on, as the firmware checks above assume them.
+listener = text_block("int ItlIwx::\nawdlCoexListener(struct iwx_softc *sc, bool add)")
+assert listener.endswith("    awdlCoexPublish();\n    return err;\n}")
+assert ('if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {\n'
+        '            awdlCoexMultiState = "no-dynamic-quota";') in listener
+assert ("const bool llCapable = isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA);\n"
+        "            if (llVer == IWX_FW_CMD_VER_UNKNOWN && llCapable)\n                llVer = 1;") in listener
+assert "} else if (llVer != 1) {" in listener and "struct iwx_mac_low_latency_cmd ll = {};" in listener
+assert ("!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT) ?\n"
+        "                           IWX_LMAC_24G_INDEX : IWX_LMAC_5G_INDEX);") in listener
+assert "    if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 3)\n        return iwx_phy_ctxt_cmd_v3(" in source
+phy_v3 = text_block("int ItlIwx::\niwx_phy_ctxt_cmd_v3(")
+assert "    struct iwx_phy_context_cmd cmd;" in phy_v3
+assert "return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);" in phy_v3
+assert "    if (cmdver != IWX_FW_CMD_VER_UNKNOWN && cmdver >= 12)\n        return 0;" in text_block(
+    "int ItlIwx::\niwx_add_aux_sta(")
+# The firmware's ordering rules: a context exists before a binding names it, and leaves the binding (and loses its
+# station) before it goes.
+bind_send = "iwx_send_cmd_pdu_status(sc, IWX_BINDING_CONTEXT_CMD, sizeof(bind), &bind, &status);"
+in_order(listener, "listener added",
+         "const int phyErr = iwx_phy_ctxt_cmd(sc, own, 1, 1, IWX_FW_CTXT_ACTION_MODIFY, 0);",
+         "err = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_ADD);",
+         "bind.macs[multi ? 0 : 1] = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlCoexMacId, 0));", bind_send,
+         "iwx_cmd_id(kIwxLowLatencyCmd, IWX_MAC_CONF_GROUP, 0)")
+in_order(listener, "listener removed",
+         "const int peerErr = awdlCoexBaRemoveAllPeers(sc);", "const int txErr = awdlCoexTxTeardown(sc);",
+         "err = " + bind_send, "const int macErr = awdlCoexMacSend(sc, IWX_FW_CTXT_ACTION_REMOVE);",
+         "awdlSchedCh6Remove(sc);", "awdlSchedHandleMac(sc, IWX_FW_CTXT_ACTION_REMOVE)")
+in_order(text_block("bool ItlIwx::\nawdlSchedHandleEnsure("), "handle added",
+         "int err = awdlSchedHandleMac(sc, IWX_FW_CTXT_ACTION_ADD);",
+         "bind.macs[1] = htole32(IWX_FW_CMD_ID_AND_COLOR(kAwdlSchedHandleMacId, 0));", "err = " + bind_send)
+in_order(text_block("bool ItlIwx::\nawdlSchedCh6Ensure("), "channel 6 added",
+         "int err = iwx_phy_ctxt_cmd(sc, phy, 1, 1, IWX_FW_CTXT_ACTION_MODIFY, 0);",
+         "mac.action = htole32(IWX_FW_CTXT_ACTION_ADD);", "err = iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD",
+         "bind.action = htole32(IWX_FW_CTXT_ACTION_ADD);", "err = " + bind_send)
+in_order(text_block("void ItlIwx::\nawdlSchedCh6Remove("), "channel 6 removed",
+         "awdlCh6TxTeardown(sc);", "bind.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);", "int err = " + bind_send,
+         "mac.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);", "iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD")
+assert "    cmd.sta_id = IWX_MONITOR_STA_ID;" in text_block("int ItlIwx::\nawdlCoexTxSetup(")
+low_latency_struct = text_block("struct iwx_mac_low_latency_cmd {")
+assert source.startswith(" __packed;", source.index(low_latency_struct) + len(low_latency_struct))
+
+
+def constant(name):
+    return re.search(r"constexpr (?:int|uint8_t|uint32_t) %s = (\d+);" % name, source).group(1)
+
+
+identifiers = "".join("constexpr unsigned %s = %s;\n" % (name, constant(name)) for name in (
+    "kAwdlSchedHandleMacId", "kAwdlSchedCh6MacId", "kAwdlCoexPhyId", "kAwdlSchedCh6PhyId", "kAwdlBaStationId",
+    "kAwdlCh6TxStaId"))
+softc_header = (root / "itlwm/hal_iwx/if_iwxvar.h").read_text()
+identifiers += "".join("constexpr unsigned %s = %s;\n" % (name, re.search(r"#define %s (\d+)" % name, softc_header).group(1))
+                       for name in ("IWX_STATION_ID", "IWX_AUX_STA_ID", "IWX_MONITOR_STA_ID"))
 
 program = r'''
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include "AWDLPeerSlot.hpp"
 #define __packed __attribute__((packed))
 #define __aligned(x) __attribute__((aligned(x)))
 typedef uint16_t __le16; typedef uint32_t __le32; typedef uint64_t __le64; typedef uint16_t __be16;
@@ -186,6 +340,8 @@ static unsigned awdlCoexChannel;
 constexpr uint32_t kAwdlCoexMacId = ''' + listener_mac_id + r''';
 static bool awdlRxMacMaskValid;
 static uint8_t awdlRxMacMask;
+// The listener's other contexts and stations (ItlIwx.cpp, if_iwxvar.h).
+''' + identifiers + low_latency_struct + r''' __packed;
 ''' + mac_context + "\n" + classifier + r'''
 
 struct RxView { size_t desc_size; uint8_t chan; uint32_t rate; uint8_t mask; bool maskValid; };
@@ -279,6 +435,91 @@ static uint32_t awdlHtRate(uint8_t awdlCmdVer, int awdlMcs)
 static uint16_t le16(const uint8_t *p) { return uint16_t(p[0] | p[1] << 8); }
 static uint32_t le32(const uint8_t *p) { return uint32_t(p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24); }
 
+// The classifier's contract, stated apart from its code (the comment above awdlCoexListenerFrame): only while the
+// listener receives promiscuously, a frame is the listener's if the MAC mask names the listener and not the
+// station, or if it came in on the listener's channel while the station is on another.
+static bool contract(bool promiscuous, unsigned stationChannel, unsigned listenerChannel, uint8_t chan, uint8_t mask)
+{
+    if (!promiscuous)
+        return false;
+    if ((mask & 1U << kAwdlCoexMacId) && !(mask & 1U))
+        return true;
+    return chan && stationChannel && chan == listenerChannel && stationChannel != listenerChannel;
+}
+
+static uint64_t fuzzState = 0x243f6a8885a308d3ULL;
+static uint32_t fuzzNext()
+{
+    fuzzState ^= fuzzState << 13;
+    fuzzState ^= fuzzState >> 7;
+    fuzzState ^= fuzzState << 17;
+    return uint32_t(fuzzState >> 32);
+}
+
+// Descriptors of both versions, random but biased to the channels and masks that matter, through the driver's
+// field reads and classifier, in random listener states. Each descriptor is exactly its size on the heap.
+static void fuzzReceive(iwx_softc *ax201, iwx_softc *ax210)
+{
+    static const uint8_t channels[] = {0, 1, 6, 11, 36, 44, 149, 165, 255};
+    static const uint8_t masks[] = {0, 1, 2, 3, 4, 6, 0xfd, 0xfe, 0xff};
+    const uint8_t listenerBit = 1U << kAwdlCoexMacId;
+    unsigned outcomes[2][4] = {};   // per version: not promiscuous, station's, listener's by mask, by channel
+    const unsigned rounds = 200000;
+    for (unsigned round = 0; round < rounds; ++round) {
+        const bool v3 = fuzzNext() & 1;
+        iwx_softc *sc = v3 ? ax210 : ax201;
+        const size_t size = v3 ? sizeof(iwx_rx_mpdu_desc) : IWX_RX_DESC_SIZE_V1;
+        // iwlwifi's offsets: RX_MPDU_RES_START_API_S_VER_1 (22000 family) and _VER_3 (AX210 family).
+        const size_t chanAt = v3 ? 42 : 34, maskAt = v3 ? 43 : 35, rateAt = v3 ? 36 : 28;
+        uint8_t *desc = (uint8_t *)malloc(size);
+        for (size_t at = 0; at < size; ++at)
+            desc[at] = uint8_t(fuzzNext());
+        if (fuzzNext() & 1)
+            desc[chanAt] = channels[fuzzNext() % nitems(channels)];
+        if (fuzzNext() & 1)
+            desc[maskAt] = masks[fuzzNext() % nitems(masks)];
+        const RxView v = view(sc, desc);
+        assert(v.desc_size == size && v.chan == desc[chanAt] && v.mask == desc[maskAt] && v.maskValid);
+        assert(v.rate == le32(desc + rateAt));
+        const RxView old = before(sc, desc);
+        assert(old.chan == v.chan && old.maskValid == v3 && (!v3 || old.mask == v.mask));
+
+        // The scene: the station's channel (0: no channel, or no station at all), the listener's (often the same).
+        const bool node = fuzzNext() % 8;
+        const unsigned stationChannel = fuzzNext() % 4 ? channels[fuzzNext() % nitems(channels)] : 0;
+        const unsigned listenerChannel = fuzzNext() % 4 ? channels[fuzzNext() % nitems(channels)] : stationChannel;
+        const bool probe = fuzzNext() % 8, live = fuzzNext() & 1, uncertain = !(fuzzNext() % 4);
+        ieee80211_channel stationChan = {stationChannel};
+        iwx_phy_ctxt phy = {stationChannel ? &stationChan : nullptr};
+        iwx_node stationNode = {&phy};
+        sc->sc_ic.ic_bss = node ? &stationNode : nullptr;
+        awdlCoexProbe = probe;
+        awdlCoexPromiscLive = live;
+        awdlCoexPromiscUncertain = uncertain;
+        awdlCoexChannel = listenerChannel;
+        const bool chanValid = v.chan > 0 && v.chan < nitems(sc->sc_ic.ic_channels);
+        const bool got = awdlCoexListenerFrame(&sc->sc_ic, chanValid, v.chan, v.maskValid, v.mask);
+        sc->sc_ic.ic_bss = nullptr;
+        const bool promiscuous = probe && (live || uncertain);
+        const unsigned seen = node ? stationChannel : 0;
+        assert(got == contract(promiscuous, seen, listenerChannel, v.chan, v.mask));
+        // On a channel the station shares with the listener, or on the station's own, the station keeps every
+        // frame the mask doesn't give to the listener alone.
+        const bool maskListener = (v.mask & listenerBit) && !(v.mask & 1U);
+        if (!maskListener && seen && (seen == listenerChannel || v.chan == seen))
+            assert(!got);
+        ++outcomes[v3][!promiscuous ? 0 : !got ? 1 : maskListener ? 2 : 3];
+        free(desc);
+    }
+    for (int version = 0; version < 2; ++version)
+        for (int outcome = 0; outcome < 4; ++outcome)
+            assert(outcomes[version][outcome] > 100);
+    printf("  RX fuzz: %u descriptors (v1 %zu bytes, v3 %zu), field offsets and the classifier's contract held; "
+           "v1: %u station's, %u listener's by mask, %u by channel, %u not promiscuous\n", rounds,
+           size_t(IWX_RX_DESC_SIZE_V1), sizeof(iwx_rx_mpdu_desc), outcomes[0][1], outcomes[0][2], outcomes[0][3],
+           outcomes[0][0]);
+}
+
 int main()
 {
     // The layout iwlwifi documents for these firmware APIs (iwl_rx_mpdu_desc, TX_CMD_API_S_VER_7 and _VER_8).
@@ -287,6 +528,45 @@ int main()
     static_assert(offsetof(iwx_rx_mpdu_desc, v1.mac_context) == 35, "v1 MAC context mask");
     static_assert(IWX_RX_DESC_SIZE_V1 == 48, "AX201 descriptor size");
     static_assert(sizeof(iwx_tx_cmd_gen2) == 20 && sizeof(iwx_tx_cmd_gen3) == 28, "TX command sizes");
+    static_assert(offsetof(iwx_rx_mpdu_desc, v3.rate_n_flags) == 36 && offsetof(iwx_rx_mpdu_desc, v3.channel) == 42 &&
+                  offsetof(iwx_rx_mpdu_desc, v3.mac_context) == 43, "v3 fields");
+    // The listener's commands at the versions every 22000-family image lists (checked from the firmware):
+    // BINDING_CMD_API_S_VER_2 (VER_1 is the 24 bytes before lmac_id), PHY_CONTEXT_CMD_API_VER_3,
+    // SESSION_PROTECTION_CMD_API_S_VER_1, and the low-latency command's v1.
+    static_assert(sizeof(iwx_binding_cmd) == 28 && offsetof(iwx_binding_cmd, lmac_id) == 24, "binding v2");
+    static_assert(sizeof(iwx_phy_context_cmd) == 32 && offsetof(iwx_phy_context_cmd, lmac_id) == 16, "PHY v3");
+    static_assert(sizeof(iwx_session_prot_cmd) == 24, "session protection v1");
+    static_assert(sizeof(iwx_mac_low_latency_cmd) == 8, "low latency v1");
+    // Contexts: the station's MAC 0 and PHY 0, then the listener's, the handle's and channel 6's, each its own
+    // and inside what every one of these firmwares has (4 MACs and 3 PHY contexts for the driver), at most
+    // two MACs (listener and handle) in one binding.
+    static_assert(kAwdlCoexMacId && kAwdlSchedHandleMacId && kAwdlSchedCh6MacId, "MAC 0 is the station's");
+    static_assert(kAwdlCoexMacId != kAwdlSchedHandleMacId && kAwdlCoexMacId != kAwdlSchedCh6MacId &&
+                  kAwdlSchedHandleMacId != kAwdlSchedCh6MacId, "distinct MACs");
+    static_assert(kAwdlCoexMacId < IWX_NUM_MAC_INDEX_DRIVER && kAwdlSchedHandleMacId < IWX_NUM_MAC_INDEX_DRIVER &&
+                  kAwdlSchedCh6MacId < IWX_NUM_MAC_INDEX_DRIVER, "MAC numbers");
+    static_assert(kAwdlCoexPhyId && kAwdlSchedCh6PhyId && kAwdlCoexPhyId != kAwdlSchedCh6PhyId &&
+                  kAwdlCoexPhyId < IWX_NUM_PHY_CTX && kAwdlSchedCh6PhyId < IWX_NUM_PHY_CTX, "PHY numbers");
+    static_assert(IWX_MAX_MACS_IN_BINDING >= 2, "listener and handle share a binding");
+    // Stations: the listener's (the monitor's number), channel 6's, and each peer slot's, below each image's
+    // station count, through the driver's own slot rules.
+    static_assert(ItlAWDL::kFirstPeerStation == kAwdlBaStationId && ItlAWDL::kChannel6Station == kAwdlCh6TxStaId,
+                  "slot numbering");
+    static const unsigned firmwareStations[] = FW_STATIONS;
+    for (unsigned stations : firmwareStations) {
+        const unsigned limit = stations ? stations : 16, slots = ItlAWDL::usablePeerSlots(true, stations);
+        assert(IWX_MONITOR_STA_ID < limit && kAwdlCh6TxStaId < limit && kAwdlBaStationId < limit);
+        assert(slots >= 1 && ItlAWDL::stationForSlot(slots - 1) < limit);
+        for (unsigned slot = 0; slot < slots; ++slot) {
+            const uint8_t station = ItlAWDL::stationForSlot(slot);
+            assert(station != IWX_STATION_ID && station != IWX_AUX_STA_ID && station != IWX_MONITOR_STA_ID &&
+                   station != kAwdlCh6TxStaId);
+        }
+    }
+    printf("  Listener commands: binding v2, PHY v3, session protection v1, low latency v1 layouts; MACs %u/%u/%u, "
+           "PHYs %u/%u; %u peer stations on %u firmware stations\n", kAwdlCoexMacId, kAwdlSchedHandleMacId,
+           kAwdlSchedCh6MacId, kAwdlCoexPhyId, kAwdlSchedCh6PhyId, ItlAWDL::usablePeerSlots(true, firmwareStations[0]),
+           firmwareStations[0]);
 
     uint8_t buffer[256];
     iwx_softc ax201 = {IWX_DEVICE_FAMILY_22000, {}};
@@ -326,6 +606,7 @@ int main()
                was201 ? "listener" : "station", now210 ? "listener" : "station");
     }
     assert(fixed == 1);
+    fuzzReceive(&ax201, &ax210);
 
     // Transmit: the AX201 gets the gen2 command, the AX210 gen3, each with the 802.11 header right after it.
     ieee80211_frame header = {};
@@ -362,6 +643,8 @@ with tempfile.TemporaryDirectory(prefix="ax201-sim-") as directory:
     src.write_text(program)
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-Wno-everything", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=all", "-DAX201_TX_CMD=%d" % ax201_tx_cmd,
-                    "-DAX201_TX_CHAINS=%d" % ax201_tx_chains, "-I" + str(root / "itlwm/hal_iwx"), str(src),
+                    "-DAX201_TX_CHAINS=%d" % ax201_tx_chains,
+                    "-DFW_STATIONS={%s}" % ",".join(str(n) for n in station_counts),
+                    "-I" + str(root / "itlwm/hal_iwx"), "-I" + str(root / "include"), str(src),
                     "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

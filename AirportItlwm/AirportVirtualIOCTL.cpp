@@ -7,6 +7,7 @@
 //
 
 #include "AirportItlwm.hpp"
+#include "AirportAWDLLegacy.hpp"
 
 
 SInt32 AirportItlwm::
@@ -15,7 +16,14 @@ apple80211VirtualRequest(UInt request_type, int request_number, IO80211VirtualIn
     if (request_type != SIOCGA80211 && request_type != SIOCSA80211)
         return kIOReturnError;
     IOReturn ret = kIOReturnError;
-    
+#if defined(ITL_AWDL_LEGACY)
+    // Ventura's awdl0 (AirportAWDLLegacy.cpp) answers the AWDL requests itself; anything else falls through.
+    if (auto *awdl = OSDynamicCast(ItlAWDLLegacyInterface, interface)) {
+        if (awdl->handleRequest(request_type, request_number, data, &ret))
+            return ret;
+    }
+#endif
+
     switch (request_number) {
         case APPLE80211_IOC_CARD_CAPABILITIES:
             IOCTL_GET(request_type, CARD_CAPABILITIES, apple80211_capability_data);

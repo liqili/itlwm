@@ -17,6 +17,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(BTLEADV_VENTURA)
+// Ventura 13.7.8 (22H730): its own file, so the sets below (and the tools that read them) stay as they are.
+#include "BTLEAdvPatchesVentura.hpp"
+#else
 namespace BTLEAdv {
 #if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA)
 // je to the "unsupported" path, then "callq *0x918(%rcx)", the advertising sets query.
@@ -435,3 +439,4 @@ static const Patch kPatches[] = {
 };
 #undef BTLEADV_PATCH
 }
+#endif   // BTLEADV_VENTURA

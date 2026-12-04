@@ -25,14 +25,15 @@ Every macOS has its own kext. Build the one for your version (see [Building](#bu
 | Sequoia 15.2 and newer | `sequoia` | none | Yes, on the builds in the allow-list |
 | Sonoma 14.4 and newer | `sonoma` | AirportItlwm-Sonoma14.4 | Test build (one user report on an AX200) |
 | Sonoma 14.0 to 14.3 | `sonoma14.0` | AirportItlwm-Sonoma14.0 | No: normal Wi-Fi |
-| Ventura 13.x, 13.7.8 (22H730) included | `ventura` | AirportItlwm-Ventura | No: normal Wi-Fi ([why](#ventura-137x)) |
+| Ventura 13.7.8 (22H730) | `ventura` | AirportItlwm-Ventura | Test build, not yet run on hardware ([Ventura](#ventura-1378)) |
+| Ventura, other 13.x builds | `ventura` | AirportItlwm-Ventura | No: normal Wi-Fi |
 | Monterey and older | `monterey`, `bigsur`, `catalina`, `mojave`, `highsierra` | as before | No: normal Wi-Fi |
 | Any (HeliPort) | `itlwm` | itlwm | No |
 
 **The allow-list.** AirDrop starts only on a macOS build whose Wi-Fi stack was checked
 ([include/AWDLBuildGuard.hpp](../include/AWDLBuildGuard.hpp)): Tahoe 25G229, 25G241, 25G330, 25G332, 25G342 and
 25G422; Sequoia 24G419, 24G517, 24G824, 24G830, 24H23, 24H32, 24H230, 24H232 and 24H241; Sonoma 23J220, 23J319,
-23J520, 23J620 and 23J631. On any other build the kext runs as normal Wi-Fi and says why in `ItlwmAWDLBuildCheck`
+23J520, 23J620 and 23J631; Ventura 22H730. On any other build the kext runs as normal Wi-Fi and says why in `ItlwmAWDLBuildCheck`
 (I/O Registry). `-itlawdlanybuild` overrides the list, at your own risk.
 
 **Cards.** The AWDL code is in the `iwx` part of the driver: AX210, AX211 and AX411 (AX210 family), and AX200, AX201,
@@ -89,37 +90,49 @@ That row is the fix. All other cases match the AX210. The test fails if the fix 
 
 **Not tested on AX201 hardware by this port.** Please report results with `bash tools/compat/check_compat.sh`.
 
-## Ventura 13.7.x
+## Ventura 13.7.8
 
-The `ventura` kext builds and its imports resolve against Ventura 13.7.8's (22H730) kernel collection. Its
-vtables match `IO80211FamilyLegacy`'s, so it runs as normal Wi-Fi there. **AirDrop isn't there yet.** The AWDL
-code above plugs into the newer IO80211 family that Sonoma 14.4 and later ship. Ventura's AWDL stack is a different
-design:
+**Test build, not yet run on hardware.** On 13.7.8 (22H730) the `ventura` kext creates `awdl0` and runs the same
+AirDrop listener, scheduler and frame code as Sonoma and later. Everything was checked offline against 13.7.8's
+kernel collection: the kext's imports resolve, and the new interface class matches all 320 of
+`IO80211P2PInterface`'s virtual slots. No AirDrop transfer has been tried yet. Boot it from a USB stick, and report
+what the `ItlwmAWDL…` properties in the I/O Registry and
+`/usr/bin/log show --last boot --predicate 'eventMessage CONTAINS "AirportItlwm"'` say.
 
-- `awdl0` is an `IO80211P2PInterface` subclass created by the Wi-Fi driver, in `IO80211FamilyLegacy`. On 13.7.8
-  `IO80211VirtualInterface` derives straight from `IOService` (no Skywalk). Its instances are 544 bytes.
-- Upstream's V1 headers list three virtuals (`postPeerPresence`, `postPeerAbsence`, `postPeerPresenceIPv6`) that
-  13.7.8 no longer has, so every later slot was off by three. That is why `setVIRTUAL_IF_CREATE` was turned off on
-  13.0 and later.
-- The driver receives AWDL's sync and schedule as requests through `apple80211VirtualRequest`
-  (`setAWDL_SYNC_PARAMS`, `setAWDL_SYNC_FRAME_TEMPLATE`, `setAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE`,
-  `setPEER_CACHE_CONTROL` and others).
-- Received action frames go to the legacy peer manager through `bpfTapInput(m, 12, header, 72)` on `awdl0`; data
-  comes in through `inputPacket` as Ethernet frames, and goes out through the interface's `outputPacket`.
-- Ventura's IO80211 family has no `IO80211AWDLProtocol`, so the Sonoma+ interface class can't be reused as is.
+Ventura's AWDL stack is an older design than the one the Sonoma+ code plugs into, so it gets its own interface class,
+`ItlAWDLLegacyInterface` ([AirportAWDLLegacy.cpp](../AirportItlwm/AirportAWDLLegacy.cpp)):
 
-The plan, in order:
+- **`awdl0`.** On 13.7.8 `awdl0` is an `IO80211P2PInterface` (role 6) in `IO80211FamilyLegacy`, with no Skywalk and
+  no `IO80211AWDLProtocol`. macOS asks for it with `setVIRTUAL_IF_CREATE`. The controller answers as Broadcom's
+  driver does: `attachVirtualInterface` calls `createVirtualInterface`, which returns the new class. Its `init`
+  creates Apple's `IO80211AWDLPeerManager`, which runs AWDL above the radio as on a real Mac.
+- **Requests.** macOS's AWDL settings arrive as `apple80211VirtualRequest` calls. They follow the Sonoma class's
+  rules: the sync parameters and frame template, the channel sequence (which the scheduler follows), the master
+  and secondary master channels, the election values, the master indication and unicast MI, and the presence mode.
+  `setPEER_CACHE_CONTROL` and `getPEER_CACHE_MAXIMUM_SIZE` return unsupported, so IO80211's default cache (8 peers)
+  applies.
+- **Frames.** Received AWDL action frames go to the peer manager through `bpfTapInput(m, 12, metadata, 72)`, as
+  Broadcom's driver delivers them. Sync frames are built from the template macOS stored, with the same code as
+  Sonoma's.
+- **Data.** Received AWDL data goes up through `inputPacket` as Ethernet frames. `awdl0`'s `outputPacket` queues
+  macOS's frames for the HAL. The queue's `popTransmit` and `popTransmitFor` are Sonoma's code
+  ([tests/awdl_legacy.py](../tests/awdl_legacy.py) checks they stay the same).
+- **Flags.** The tested set is on by default, as on Sonoma: `-itlawdliface` creates `awdl0`. `-itlawdloff` goes
+  back to plain Wi-Fi. `-itlawstart` adds the availability-window start and end events.
+- **Build check.** Only 22H730 is on the allow-list. At load the kext also checks spread-out slots of
+  `IO80211P2PInterface`'s table, and `ItlwmAWDLBuildCheck` reads "blocked: IO80211P2PInterface table differs" if
+  they moved.
 
-1. V1 headers matched to 13.7.8's `IO80211VirtualInterface` and `IO80211P2PInterface`, slot by slot.
-2. An AWDL interface class on `IO80211P2PInterface` that implements the `setAWDL_*` calls on top of the HAL's
-   existing listener, schedule and frame builders.
-3. `setVIRTUAL_IF_CREATE` for the AWDL role on 13.x.
-4. Received AWDL action frames delivered to the peer manager, and the data path (`inputPacket`/`outputPacket`).
-5. 22H730 added to the allow-list.
-6. BTLEAdvFixup patterns for Ventura's `bluetoothd`.
-7. Bring-up on a real Ventura machine with an Intel card.
+Not known yet, and the first things to look at on hardware:
 
-Steps 1 to 6 can be checked offline on a 13.7.8 Mac. Step 7 needs the hardware.
+- Whether the peer manager accepts the frames: `ItlwmAWDLLegacyCounters` counts what was handed to it and what
+  failed.
+- The availability-window events use Sonoma's payload sizes; Ventura's weren't checked.
+- BTLEAdvFixup's Ventura patterns cover advertising, scanning, the random address, extended connections and the
+  duplicate filter. They match 13.7.8's `bluetoothd` (`tests/btleadv_patterns.py --target ventura`), but
+  BTLEAdvFixup hasn't been built and run with them yet. `-btleadvlocalkeys` and `-btleadvirklist` (Instant
+  Hotspot) have no Ventura patterns.
+- Ventura builds before 13.7.8 weren't checked and run as plain Wi-Fi.
 
 ## Building
 
@@ -142,8 +155,12 @@ FORBIDDEN_SKIP_LOCALKEYS=1 python3 tools/test_awdl.py
 
 This runs the AWDL, BTLEAdvFixup and Wi-Fi host tests under ASan and UBSan, the AX201 simulation and the Xcode/build.py
 source comparison. It needs no Wi-Fi hardware. The `bluetoothd` pattern checks run against this Mac's own
-`bluetoothd` on Tahoe only. Point `FORBIDDEN_SEQUOIA_BLUETOOTHD`, `FORBIDDEN_SONOMA_BLUETOOTHD` or
-`FORBIDDEN_2673_BLUETOOTHD` at a copy to check those.
+`bluetoothd` on Tahoe and on Ventura 13.7.8. Point `FORBIDDEN_SEQUOIA_BLUETOOTHD`, `FORBIDDEN_SONOMA_BLUETOOTHD`,
+`FORBIDDEN_VENTURA_BLUETOOTHD` or `FORBIDDEN_2673_BLUETOOTHD` at a copy to check those. `tests/awdl_legacy.py`
+checks that every AirDrop function and variable the HAL imports is defined for the Ventura kext.
+`tests/awdl_legacy_sim.py` runs Ventura's whole `AirportAWDLLegacy.cpp` against a host model of 13.7.8's IO80211
+(a model, so it can't show the peer manager takes the frames). `tests/ax201_sim.py` checks the listener's commands
+against every 22000-family firmware, and `tests/awdl_rx_fuzz.cpp` fuzzes every parser that reads a peer's bytes.
 
 ## What was ported, and from where
 
@@ -170,6 +187,7 @@ On top of the merge:
   Sonoma 14.4+, Sequoia and Tahoe. On the targets without AWDL, AWDL-only code is compiled out or stubbed, so no
   kext imports a symbol it doesn't define.
 - The AX201 receive fix and the simulation above.
+- AirDrop on Ventura 13.7.8 ([above](#ventura-1378)), new in this port: neither fork has it.
 - The firmware table generator skips hidden files and folders. Before, an editor's folder in `itlwm/firmware`
   produced a second `fwList`.
 - A test fixture's queue array was one entry short of the driver's, which UBSan reported.

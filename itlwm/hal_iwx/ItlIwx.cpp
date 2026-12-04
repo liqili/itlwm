@@ -6549,7 +6549,7 @@ out:
 // frame with BSSID 00:25:00:ff:94:73: category 0x7f, OUI 00:17:f2, type 8,
 // version, subtype (0 PSF, 3 MIF), reserved, then phy_tx_time and
 // target_tx_time, little endian, in microseconds of the sender's clock.
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
 extern bool itlAWDLBuildAllowed();
 extern IOReturn itlAWDLReceiveAction(IOEthernetController*, mbuf_t, size_t, uint32_t, int32_t);
 extern void itlAWDLObserveData(IOEthernetController*, const uint8_t*, size_t);
@@ -6573,10 +6573,10 @@ static inline IOReturn itlAWDLBuildTransmitFor(IOEthernetController*, mbuf_t*, c
     return kIOReturnUnsupported;
 }
 #endif
-#ifndef IO80211FAMILY_V2
-// AirportItlwmV2.cpp defines the AirDrop interface's shared state on IO80211FamilyV2 targets. The V1 targets (up to
-// Ventura) and itlwm have no such interface, but this file still reads the state: define it here, never set, or the
-// kext would import these names and fail to load ("symbol not found").
+#if !defined(IO80211FAMILY_V2) && !defined(ITL_AWDL_LEGACY)
+// AirportItlwmV2.cpp defines the AirDrop interface's shared state on IO80211FamilyV2 targets, and
+// AirportAWDLLegacy.cpp on Ventura. The older V1 targets and itlwm have no such interface, but this file still reads
+// the state: define it here, never set, or the kext would import these names and fail to load ("symbol not found").
 uint8_t itlAWDLPlanChannels[16];
 volatile uint32_t itlAWDLPlanVersion, itlAWDLSyncOn;
 volatile uint32_t itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown, itlAWDLSelfElectionId,
@@ -8716,7 +8716,7 @@ awdlRxObserve(struct iwx_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t ti
                 memcpy(awdlLearnedPeer, data.source, sizeof(awdlLearnedPeer));
                 memcpy(awdlLearnedPeerIP, data.ip.bytes + 8, sizeof(awdlLearnedPeerIP));
             }
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
             itlAWDLObserveData(container_of(sc, ItlIwx, com)->getController(), f, capture);
 #endif
         }
@@ -8744,7 +8744,7 @@ awdlRxObserve(struct iwx_softc *sc, mbuf_t m, int chanidx, int rssi, uint32_t ti
                     f[1], f[22] & 0x0f, len > 33 ? f[29] : 0xff, len > 34 ? f[30] : 0xff);
         return;
     }
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     // The borrowed Intel mbuf stays in the normal RX path. The receiver makes
     // an owned copy into an Apple pool buffer before invoking the peer engine.
     // rxi_rssi is dBm normalized by IWX_MIN_DBM; the native stack expects dBm.
@@ -9782,7 +9782,7 @@ awdlCoexTxTask(void *arg)
 void ItlIwx::
 awdlAirtimeSample(struct iwx_softc *sc)
 {
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     if (!awdlAirtime)
         return;
     if (!getMainWorkLoop() || !getMainWorkLoop()->inGate()) {
@@ -9831,7 +9831,7 @@ void ItlIwx::
 awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
 {
     awdlAirtimeSample(sc);
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     struct ieee80211com *ic = &sc->sc_ic;
     const int gen = sc->sc_generation;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
@@ -10593,7 +10593,7 @@ awdlCoexSendMgmt(struct iwx_softc *sc, const uint8_t *frame, size_t length, uint
 void ItlIwx::
 awdlSchedSecondMgmtStep(struct iwx_softc *sc)
 {
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     if (!awdlSchedSecondSyncOpen() || !awdlSchedSecondPass.active || !awdlSchedSecondPass.count ||
         !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation || awdlCoexBaGen != sc->sc_generation)
         return;
@@ -11434,7 +11434,7 @@ awdlCoexPeerHoldDrain(struct iwx_softc *sc, unsigned &budget)
 void ItlIwx::
 awdlCoexBaHandle(struct iwx_softc *sc)
 {
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     if (awdlSchedSecondTxBlocked() || (awdlSchedSecond && awdlSchedSecondTuned))
         return;   // do not change peer width/filter state during a visit or a PHY command
     const int gen = sc->sc_generation;
@@ -12345,7 +12345,7 @@ awdlRxTask(void *arg)
             that->awdlMonitorPending != nullptr, that->awdlMonitorTxAttempted) :
         ItlAWDL::probeDelayUS(awdlFastProbe,
             that->awdlMonitorSubmitted, that->awdlMonitorPending != nullptr, that->awdlMonitorTxAttempted);
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     if (awdlDataTx)
         // Output arrives without notice, so never sleep for long while it's on.
         nextDelay = MIN(nextDelay, (itlAWDLServiceTransmit(that->getController()) ||
@@ -12427,7 +12427,7 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
             ++(unsigned(chanidx) == awdlCoexChannel ? awdlCoexActionOnChannel : awdlCoexActionOffChannel);
             if (awdlSchedCh6 && chanValid && unsigned(chanidx) == kAwdlSchedCh6Channel)
                 ++awdlSchedCh6Frames;
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
             // The listener's frames come without the FCS; the hand-off expects four bytes after the
             // frame, as from monitor mode, so a copy gets them. Some setups also pad the frame with zeros
             // after its last TLV; that padding is cut, so the frame parses and is handed off as sent.
@@ -12822,7 +12822,7 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                                              group ? ItlAWDL::kSlotRxGroup : ItlAWDL::kSlotRxUcastToUs,
                                              awdlSchedSpActive);
             }
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
             // AWDL data heard by the listener, without the FCS. awdl0's hand-off expects the monitor-mode
             // layout, four bytes after the frame, so it gets a copy with them zeroed.
             const size_t dataLen = mbuf_len(m);
@@ -14079,7 +14079,7 @@ awdlAfterCompletion(struct iwx_softc *sc)
     if (!awdlKickTransmit)
         return;
     awdlKickTransmit = false;
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     // A busy link would otherwise never let the timer hand finished packets back.
     (void)itlAWDLServiceTransmit(getController());
 #endif
@@ -15346,7 +15346,7 @@ void ItlIwx::iwx_awdl_transport_probe(struct iwx_softc *sc)
         (channel->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS | IEEE80211_CHAN_NOADHOC)))
         return;
     const uint64_t syncNowUS = awdlUptimeUS();
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     if (awdlBaResponseLength && !awdlBurst.count && !awdlResend.held) {
         mbuf_t answer = nullptr;
         if (!mbuf_getpacket(MBUF_DONTWAIT, &answer) && answer && mbuf_maxlen(answer) >= awdlBaResponseLength) {
@@ -15603,7 +15603,7 @@ void ItlIwx::iwx_awdl_transport_probe(struct iwx_softc *sc)
 #endif
     if (awdlPeerTrain && !awdlPeerAudible())
         return;
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     // The timer runs every millisecond around a transfer, so sync frames need their own pace.
     if (awdlDataTx && awdlPeerTrain) {
         // Only while no data has moved for a second: these frames take the single-frame path, and
@@ -15623,7 +15623,7 @@ void ItlIwx::iwx_awdl_transport_probe(struct iwx_softc *sc)
     uint64_t uptime, ns;
     clock_get_uptime(&uptime);
     absolutetime_to_nanoseconds(uptime, &ns);
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     if (awdlSyncProbe) {
         mbuf_t syncPacket = nullptr;
         const auto result = itlAWDLBuildSyncProbe(getController(), &syncPacket, ns / 1000);
@@ -20985,7 +20985,7 @@ awdlCh6TxTeardown(struct iwx_softc *sc)
 void ItlIwx::
 awdlCh6TxSend(struct iwx_softc *sc, uint64_t nowUS)
 {
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     struct ieee80211com *ic = &sc->sc_ic;
     const int gen = sc->sc_generation;
     if (!awdlSchedCh6Tx || awdlCh6TxOff || !awdlCh6TxStaAdded || awdlCh6TxGen != gen || awdlCh6TxQueue < 0 ||
@@ -22469,7 +22469,7 @@ awdlCoexTxTeardown(struct iwx_softc *sc)
 void ItlIwx::
 awdlCoexTxSend(struct iwx_softc *sc)
 {
-#if defined(ITL_AWDL_NATIVE)
+#if defined(ITL_AWDL_GLUE)
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     if (!in || !in->in_phyctxt || !in->in_phyctxt->channel)

@@ -2,7 +2,8 @@
 """Build BTLEAdvFixup.kext, the Lilu plugin that lets macOS start Bluetooth LE advertising on Intel controllers.
 
 One build per macOS version, because the bluetoothd patterns are per build:
---target tahoe (macOS 26.7.1, default), --target sequoia (macOS 15.8.3) or --target sonoma (macOS 14.8.9)."""
+--target tahoe (macOS 26.7.1, default), --target sequoia (macOS 15.8.3), --target sonoma (macOS 14.8.9) or
+--target ventura (macOS 13.7.8)."""
 import argparse,hashlib,os,plistlib,re,subprocess
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -11,9 +12,9 @@ def run(c): subprocess.run([str(x) for x in c],check=True)
 def main():
     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)
     p.add_argument('--tree',type=Path,required=True,help='A folder holding MacKernelSDK and a DEBUG Lilu.kext (its Contents/Resources carries the Lilu SDK headers)')
-    p.add_argument('--target',choices=('tahoe','sequoia','sonoma'),default='tahoe');a=p.parse_args()
+    p.add_argument('--target',choices=('tahoe','sequoia','sonoma','ventura'),default='tahoe');a=p.parse_args()
     sdk=a.tree/'MacKernelSDK';lilu=a.tree/'Lilu.kext/Contents/Resources'
-    base=FLAGS(sdk,lilu)+{'tahoe':[],'sequoia':['-DBTLEADV_SEQUOIA'],'sonoma':['-DBTLEADV_SONOMA']}[a.target]
+    base=FLAGS(sdk,lilu)+{'tahoe':[],'sequoia':['-DBTLEADV_SEQUOIA'],'sonoma':['-DBTLEADV_SONOMA'],'ventura':['-DBTLEADV_VENTURA']}[a.target]
     bundle=a.out/(NAME+'.kext')/'Contents';(bundle/'MacOS').mkdir(parents=True,exist_ok=True);objs=[]
     for s in (ROOT/'BTLEAdvFixup/kern_start.cpp',lilu/'Library/plugin_start.cpp'):
         o=a.out/(s.stem+'.o');run(base+['-DPRODUCT_NAME='+NAME,'-DMODULE_VERSION='+VERSION,'-c',s,'-o',o]);objs.append(o)
