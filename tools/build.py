@@ -11,14 +11,19 @@
 Each target is a separate kext; never load one on the other macOS version.
 The Xcode project builds the same targets; this script needs only the Command Line Tools and MacKernelSDK.
 
---firmware PATTERN  embed only the firmware files of itlwm/firmware whose names match (shell-style, repeatable or
-                    comma-separated). The kext then runs only on the cards that use them: on any other card it logs
-                    "<file> resource load fail" and Wi-Fi stays off. Without it every card's firmware is in the kext
-                    (about 15 MB of the 16). The AX201 on Comet Lake (PCI 8086:02F0, e.g. ThinkPad X1 Carbon Gen 8)
-                    needs iwlwifi-QuZ-a0-hr-b0-68.ucode; "Found PCI dev ... fw:" in the kext's log names a card's file.
-                    A matching PNVM (AX210/AX211) is added with its ucode. The kext's Info.plist lists what's in it under
-                    ITLEmbeddedFirmware."""
-import argparse,concurrent.futures,fnmatch,hashlib,os,plistlib,re,subprocess,sys
+Without --firmware the kext carries every card's firmware (about 15 MB of its 16). --firmware keeps only some:
+--firmware AX201    a card, by the name the driver gives it: AX200, AX201, AX210, AX211, 9560, 8265, AX1650i...
+                    (any case; --firmware list shows every card, its files and their size). Every file the driver
+                    may load for that card on any platform is kept.
+--firmware iwn      a driver family: iwx (AX2xx, 9461/9462/9560 on Ice Lake and later), iwm (3160 to 9560), iwn
+                    (the older 802.11n cards, which choose their firmware by hardware register, not by name).
+--firmware iwlwifi-QuZ-a0-hr-b0-68.ucode   a firmware file, or a shell-style pattern of them. This one alone is the
+                    AX201 on Comet Lake (PCI 8086:02F0, e.g. ThinkPad X1 Carbon Gen 8): the smallest kext for it.
+                    "Found PCI dev ... fw:" in the full kext's log names a card's file.
+Repeat --firmware or separate with commas to keep more. An AX210/AX211's PNVM comes with its ucode. The kext then
+runs only on those cards: on any other it logs "<file> resource load fail" and Wi-Fi stays off. Its Info.plist lists
+what it carries under ITLEmbeddedFirmware."""
+import argparse,concurrent.futures,fnmatch,hashlib,os,plistlib,re,subprocess,sys,zlib
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
 NAME='AirportItlwm';ID='com.zxystd.AirportItlwm';VER='2.4.0'
@@ -77,20 +82,71 @@ def sources(v1=False,itlwm=False):
     if missing:sys.exit(f'missing {missing}')
     return [R/n for n in names]
 FW_DIR=R/'itlwm/firmware'
-def select_firmware(patterns):
-    # --firmware: the firmware files whose names match, sorted. A pattern that matches nothing is a typo: stop.
-    names=sorted(p.name for p in FW_DIR.iterdir() if p.is_file() and not p.name.startswith('.'))
-    pats=[x.strip() for p in patterns for x in p.split(',') if x.strip()]
-    if not pats:sys.exit('--firmware: no file name or pattern given')
-    pick=set()
-    for pat in pats:
-        m=fnmatch.filter(names,pat)
-        if not m:sys.exit(f'--firmware {pat}: matches nothing in itlwm/firmware')
-        pick|=set(m)
+FAMILIES={'iwx':'iwlwifi-*','iwm':'iwm-*','iwn':'iwn-*'}   # every card of one driver family
+def card_firmware():
+    # Card name -> every firmware file the driver may load for it, read from the driver's own tables, so a card the
+    # driver gains is here too. iwx (AX2xx, 9560 class): the name each iwl_dev_info_table entry logs (its own, else its
+    # cfg's) and the cfg's file, plus the cfgs the Qu C0/QuZ fix-ups switch to. iwm (7260 to 9560): the card in each
+    # PCI_PRODUCT_INTEL_WL_<card>_n case and the file that case sets. iwn picks its file from a hardware register,
+    # not the card's name: those cards are the iwn family only.
+    iwx=re.sub(r'//[^\n]*','',(R/'itlwm/hal_iwx/ItlIwx.cpp').read_text())
+    cfgs={}
+    for m in re.finditer(r'const struct iwl_cfg (\w+) = \{(.*?)\n\};',iwx,re.S):
+        n=re.search(r'\.name = "([^"]*)"',m.group(2));f=re.search(r'\.fwname = "([^"]*)"',m.group(2))
+        cfgs[m.group(1)]=(n and n.group(1),f and f.group(1))
+    labels=dict(re.findall(r'const char (\w+)\[\] =\s*"([^"]*)";',iwx))
+    switch={}
+    for a,b in re.findall(r'if \(sc->sc_cfg == &(\w+)\)\s*sc->sc_cfg = &(\w+);',iwx):switch.setdefault(a,[]).append(b)
+    t=iwx[iwx.index('iwl_dev_info_table[] = {'):];t=t[:t.index('\n};')]
+    entries=[[x.strip() for x in m.group(1).split(',')] for m in re.finditer(r'\bIWL_DEV_INFO\(([^;]*?)\)\s*,',t)]
+    entries=[(e[2],e[3]) for e in entries]+[(e[-2],e[-1]) for e in (
+        [x.strip() for x in m.group(1).split(',')] for m in re.finditer(r'\b_IWL_DEV_INFO\(([^;]*?)\)\s*,',t,re.S))]
+    cards={}
+    for cfg,label in entries:
+        assert cfg in cfgs and (label=='NULL' or label in labels),f'ItlIwx.cpp: card table entry {cfg}, {label} not understood'
+        name=labels[label] if label!='NULL' else cfgs[cfg][0]
+        for card in re.findall(r'\b(AX\d{3,4}[a-z]?|\d{4}[a-z]?)\b',name or ''):
+            cards.setdefault(card,set()).update(cfgs[c][1] for c in [cfg]+switch.get(cfg,[]) if cfgs[c][1])
+    assert len(entries)>100 and {'AX200','AX201','AX210','AX211','9560'}<=set(cards),'ItlIwx.cpp: card table not found'
+    pending=[]
+    for line in (R/'itlwm/hal_iwm/mac80211.cpp').read_text().splitlines():
+        m=re.match(r'\s*case PCI_PRODUCT_INTEL_WL_(\d{4})_\d+:',line);f=re.search(r'sc->sc_fwname = "([^"]+)"',line)
+        if m:pending.append(m.group(1))
+        elif f:
+            for card in pending:cards.setdefault(card,set()).add(f.group(1))
+        elif re.match(r'\s*break;',line):pending=[]
+    assert {'7260','8265','9260'}<=set(cards),'hal_iwm/mac80211.cpp: card switch not found'
+    return {k:sorted(v) for k,v in cards.items()}
+def with_pnvm(files,names):
     # The driver loads an AX210/AX211's PNVM by the ucode's name without its API version (ItlIwx.cpp cuts it at the
     # last '-'): iwlwifi-so-a0-gf-a0-68.ucode needs iwlwifi-so-a0-gf-a0.pnvm.
-    pick|={n.rsplit('-',1)[0]+'.pnvm' for n in pick if n.endswith('.ucode')}&set(names)
-    return sorted(pick)
+    return sorted(set(files)|{n.rsplit('-',1)[0]+'.pnvm' for n in files if n.endswith('.ucode')}&set(names))
+def list_firmware():
+    names={p.name for p in FW_DIR.iterdir() if p.is_file()}
+    size=lambda fs:sum(len(zlib.compress((FW_DIR/f).read_bytes())) for f in fs)/1e6
+    for card,files in sorted(card_firmware().items(),key=lambda kv:(not kv[0].startswith('AX'),kv[0])):
+        have=with_pnvm([f for f in files if f in names],names)
+        print(f'{card:9} {size(have):4.1f} MB  '+(', '.join(have) if have else 'none of its firmware is in itlwm/firmware'))
+    for fam,pat in FAMILIES.items():
+        print(f'{fam:9} {size(fnmatch.filter(sorted(names),pat)):4.1f} MB  every {fam} card ({pat})')
+def select_firmware(patterns):
+    # --firmware: card names (any case), driver families, or firmware file names and patterns, sorted into the files to
+    # embed. Anything that picks no file stops the build: a typo, or a card whose firmware this tree doesn't have.
+    names=sorted(p.name for p in FW_DIR.iterdir() if p.is_file() and not p.name.startswith('.'))
+    pats=[x.strip() for p in patterns for x in p.split(',') if x.strip()]
+    if not pats:sys.exit('--firmware: no card, file name or pattern given')
+    cards=None;pick=set()
+    for pat in pats:
+        if pat.lower() in FAMILIES:m=fnmatch.filter(names,FAMILIES[pat.lower()])
+        elif any(c in pat for c in '*?[') or pat.startswith(('iwlwifi-','iwm-','iwn-')):m=fnmatch.filter(names,pat)
+        else:
+            cards=cards or {k.lower():(k,v) for k,v in card_firmware().items()}
+            if pat.lower() not in cards:sys.exit(f'--firmware {pat}: no card or firmware file by that name (--firmware list shows them)')
+            card,files=cards[pat.lower()];m=[f for f in files if f in names]
+            if not m:sys.exit(f'--firmware {pat}: none of the {card}\'s firmware ({", ".join(files)}) is in itlwm/firmware')
+        if not m:sys.exit(f'--firmware {pat}: matches nothing in itlwm/firmware')
+        pick|=set(m)
+    return with_pnvm(pick,names)
 def firmware_source(pick,obj):
     # The firmware table of a --firmware build, made by the same script from a folder of links to the chosen files.
     # The folder is named after the choice, so a build with another choice never reuses it; the table is made anew
@@ -104,8 +160,9 @@ def firmware_source(pick,obj):
 def main():
     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
     a.add_argument('--target',choices=sorted(TARGETS),default='tahoe')
-    a.add_argument('--firmware',action='append',default=[],metavar='PATTERN',help='embed only these firmware files (see above)')
+    a.add_argument('--firmware',action='append',default=[],metavar='CARD',help='embed only these cards\' firmware (see above)')
     a=a.parse_args();T=TARGETS[a.target]
+    if [x.strip().lower() for x in a.firmware]==['list']:list_firmware();return
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     name=T.get('name',NAME);ident=T.get('id',ID);itlwm=T.get('kind')=='itlwm'
     fw=R/'include/FwBinary.cpp';pick=select_firmware(a.firmware) if a.firmware else None

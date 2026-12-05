@@ -76,13 +76,30 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
 
    The result is `AirportItlwm.kext` in the output folder (in ForbiddenItlwm's own repository, `ForbiddenItlwm.kext`). The first build also generates `include/FwBinary.cpp` from the firmware in `itlwm/firmware`.
 
-   The kext is about 16 MB because it carries the firmware of every supported Intel card (about 15 MB of it). To build one for a single card, name its firmware file with `--firmware`. For the AX201 on Comet Lake (PCI `8086:02F0`, for example the ThinkPad X1 Carbon Gen 8), the Ventura kext drops to about 2 MB:
+   The kext is about 16 MB because it carries the firmware of every supported Intel card (about 15 MB of it). To build one for your card only, add `--firmware` and the card's name. For an AX201 (the Ventura kext is then 3.6 MB):
 
    ```bash
-   python3 tools/build.py --target ventura --firmware iwlwifi-QuZ-a0-hr-b0-68.ucode --out build-ventura-ax201
+   python3 tools/build.py --target ventura --firmware=AX201 --out build-ventura-ax201
    ```
 
-   Such a kext works only on cards that use the files it carries. On any other card, Wi‑Fi stays off and the log shows `<file> resource load fail`. To find a card's file, read the `Found PCI dev ... fw:` line that the full kext logs. `--firmware` also takes shell-style patterns, more than one of them, and adds an AX210/AX211's `.pnvm` file along with its ucode. The kext's `Info.plist` lists what it carries under `ITLEmbeddedFirmware`.
+   For an AX210 (2.1 MB):
+
+   ```bash
+   python3 tools/build.py --target ventura --firmware=AX210 --out build-ventura-ax210
+   ```
+
+   - **Which names:** to see every card name, its firmware files and their size, run:
+
+     ```bash
+     python3 tools/build.py --firmware=list
+     ```
+
+     The names come from the driver's own tables: AX200, AX201, AX203, AX210, AX211, AX411, 9560, 9260, 8265, 7265, the Killer cards (AX1650i and others), and more. Case doesn't matter. To keep more than one card, separate the names with commas (`--firmware=AX201,AX210`).
+   - **What a card name keeps:** every file the driver may load for that card, on any platform. An AX201 has a different file on Ice Lake, Comet Lake and Tiger Lake, so all of them are kept.
+   - **Older 802.11n cards:** they're chosen by hardware register, not by name, so they have only the family `--firmware=iwn`. The other families are `iwx` and `iwm`.
+   - **Smallest kext:** name the firmware file itself. For example, the AX201 on Comet Lake (PCI `8086:02F0`, as in the ThinkPad X1 Carbon Gen 8) uses `--firmware=iwlwifi-QuZ-a0-hr-b0-68.ucode`, which gives 2.0 MB. Shell-style patterns work too. The `Found PCI dev ... fw:` line in the full kext's log names a card's file.
+
+   Such a kext works only on the cards it carries firmware for. On any other card, Wi‑Fi stays off and the log shows `<file> resource load fail`. An AX210/AX211's `.pnvm` file is always added along with its firmware. The kext's `Info.plist` lists what it carries under `ITLEmbeddedFirmware`. Without `--firmware`, the build carries every card's firmware, as before.
 
 3. Build BTLEAdvFixup. It needs the Lilu SDK, which comes with Lilu's **DEBUG** release. Make a folder holding `MacKernelSDK` and the DEBUG `Lilu.kext`, then:
 
