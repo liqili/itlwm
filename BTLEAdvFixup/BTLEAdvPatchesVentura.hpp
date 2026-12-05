@@ -1,0 +1,71 @@
+// Byte patterns for /usr/sbin/bluetoothd on Ventura (-DBTLEADV_VENTURA), x86_64: macOS 13.7.8 (22H730), x86_64 slice
+// SHA-256 33d5a2ba96c58ff61f658229156a96097a8d9042650b35614a9af91593b9a783. Included by BTLEAdvPatches.hpp, which
+// describes the four sites; the edits are the same as on Sonoma, read from Ventura's own code:
+//
+// - advertising, scanning: each capability is decided once (a dispatch_once block): three chip-family checks
+//   (vtable +248, +256, +304) that a third-party controller fails, then the capability query, "callq *0x618(%rcx)"
+//   for advertising sets and "callq *0x670(%rcx)" for extended scans, whose answer goes to the cached flag through
+//   ebx. The blocks are found by their log strings ("BT chip support for extended advertisingsets" and "... extended
+//   scans"). The je to the "unsupported" end and the query are replaced, as on Sonoma; the DisableExtScans preference
+//   read after the scanning query stays.
+// - randomAddress: the chipset field is at 0x280. The cleared flag is the one LE_SetAdvertisingSetRandomAddress
+//   checks before sending (its log line "OI_HCI_CMD_LE_SetAdvertisingSetRandomAddress returned").
+// - extendedConnection: gEnableExtendedCreateConnectionCommand (the global its own log line prints) is set from a
+//   register here, "movzbl %r15b, %edi", so it becomes "xor %edi, %edi; inc %edi" (four bytes, edi = 1). The call
+//   before it is part of the pattern, to pin the site.
+// - dupFilter (-btleadvnodupfilter): the same decision as Sonoma's, with the scan type at -0x1dc(%rbp) and the
+//   "allows duplicates" flag in r13b.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+namespace BTLEAdv {
+// 13.7.8_22H730 @ 0x2dc5b1.
+static const uint8_t advertisingFind[] = {
+    0x84,0xc0, 0x0f,0x84,0x32,0x01,0x00,0x00, 0xe8,0xec,0x1b,0xfc,0xff,
+    0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xff,0x91,0x18,0x06,0x00,0x00, 0x89,0xc3 };
+static const uint8_t advertisingReplace[] = {
+    0x84,0xc0, 0x90,0x90,0x90,0x90,0x90,0x90, 0xe8,0xec,0x1b,0xfc,0xff,
+    0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xb8,0x01,0x00,0x00,0x00,0x90, 0x89,0xc3 };
+// 13.7.8_22H730 @ 0x2dc321.
+static const uint8_t scanningFind[] = {
+    0x84,0xc0, 0x0f,0x84,0x32,0x01,0x00,0x00, 0xe8,0x7c,0x1e,0xfc,0xff,
+    0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xff,0x91,0x70,0x06,0x00,0x00, 0x89,0xc3 };
+static const uint8_t scanningReplace[] = {
+    0x84,0xc0, 0x90,0x90,0x90,0x90,0x90,0x90, 0xe8,0x7c,0x1e,0xfc,0xff,
+    0x48,0x8b,0x08, 0x48,0x89,0xc7, 0xb8,0x01,0x00,0x00,0x00,0x90, 0x89,0xc3 };
+// 13.7.8_22H730 @ 0x3c46e7.
+static const uint8_t randomAddressFind[] = {
+    0x83,0xb8,0x80,0x02,0x00,0x00,0x03, 0x77,0x23, 0x31,0xff, 0xe8,0x14,0x8f,0xda,0xff };
+static const uint8_t randomAddressReplace[] = {
+    0x83,0xb8,0x80,0x02,0x00,0x00,0x03, 0x77,0x23, 0x90,0x90, 0x90,0x90,0x90,0x90,0x90 };
+// 13.7.8_22H730 @ 0x3c447a: "mov %r12d, %edi; call; movzbl %r15b, %edi; call setter".
+static const uint8_t extendedConnectionFind[] = {
+    0x44,0x89,0xe7, 0xe8,0x44,0x91,0xda,0xff, 0x41,0x0f,0xb6,0xff, 0xe8,0x95,0xa4,0xdb,0xff };
+static const uint8_t extendedConnectionReplace[] = {
+    0x44,0x89,0xe7, 0xe8,0x44,0x91,0xda,0xff, 0x31,0xff,0xff,0xc7, 0xe8,0x95,0xa4,0xdb,0xff };
+// 13.7.8_22H730 @ 0x5871b4. "mov -0x1dc(%rbp),%eax; xor $1,%al; mov %al,(%rbx); movb $0,3(%rbx); jmp +0xf".
+static const uint8_t dupFilterFind[] = {
+    0x80,0xbd,0x24,0xfe,0xff,0xff,0x00, 0x75,0x09, 0x45,0x84,0xed, 0x74,0x04, 0x31,0xc0, 0xeb,0x0a,
+    0x8b,0x85,0x24,0xfe,0xff,0xff, 0x34,0x01, 0x88,0x03, 0x88,0x43,0x03 };
+static const uint8_t dupFilterReplace[] = {
+    0x8b,0x85,0x24,0xfe,0xff,0xff, 0x34,0x01, 0x88,0x03, 0xc6,0x43,0x03,0x00, 0xeb,0x0f, 0xeb,0x0a,
+    0x8b,0x85,0x24,0xfe,0xff,0xff, 0x34,0x01, 0x88,0x03, 0x88,0x43,0x03 };
+static_assert(sizeof(advertisingFind) == sizeof(advertisingReplace), "patch size");
+static_assert(sizeof(scanningFind) == sizeof(scanningReplace), "patch size");
+static_assert(sizeof(randomAddressFind) == sizeof(randomAddressReplace), "patch size");
+static_assert(sizeof(extendedConnectionFind) == sizeof(extendedConnectionReplace), "patch size");
+static_assert(sizeof(dupFilterFind) == sizeof(dupFilterReplace), "patch size");
+
+// No local-keys or resolving-list sets on Ventura: -btleadvlocalkeys and -btleadvirklist find nothing to patch.
+struct Patch { const uint8_t *find; const uint8_t *replace; size_t size; bool scanningOnly; bool dupFilter;
+               bool localKeys; bool irkList = false; };
+#define BTLEADV_PATCH(f, r, scan) Patch{f, r, sizeof(f), scan, false, false}
+static const Patch kPatches[] = {
+    BTLEADV_PATCH(advertisingFind, advertisingReplace, false),
+    BTLEADV_PATCH(randomAddressFind, randomAddressReplace, false),
+    BTLEADV_PATCH(extendedConnectionFind, extendedConnectionReplace, false),
+    BTLEADV_PATCH(scanningFind, scanningReplace, true),
+    Patch{dupFilterFind, dupFilterReplace, sizeof(dupFilterFind), true, true, false},
+};
+#undef BTLEADV_PATCH
+}

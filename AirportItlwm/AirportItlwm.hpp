@@ -266,7 +266,10 @@ public:
     UInt32 currentStatus;
     bool disassocIsVoluntary;
     char geo_location_cc[3];
-    
+    char fReportedCC[3];    // the country macOS last read (getCOUNTRY_CODE)
+    void reportedCountryCode(char cc[3]);
+    void noteReportedCountryChange();
+
     IO80211P2PInterface *fP2PDISCInterface;
     IO80211P2PInterface *fP2PGOInterface;
     IO80211P2PInterface *fAWDLInterface;

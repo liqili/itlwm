@@ -1,0 +1,87 @@
+name: AirDrop branch build
+
+# Test builds of the AirDrop branch: the kexts for each macOS that gets AirDrop, as downloadable artifacts of the run
+# (Actions -> the run -> Artifacts). Nothing is published: releases are main.yml's, on master.
+on:
+  push:
+    branches: [awdl-airdrop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airdrop-branch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # BTLEAdvFixup builds against the Lilu SDK, which only Lilu's DEBUG release carries.
+  LILU_VERSION: '1.7.2'
+
+jobs:
+
+  kexts:
+    name: Kexts (${{ matrix.target }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ventura, sonoma, sequoia, tahoe]
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install MacKernelSDK and the Lilu SDK
+      run: |
+        git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
+        # tools/build_btleadv.py wants one folder holding MacKernelSDK and the DEBUG Lilu.kext. It's under build/,
+        # which tools/build.py doesn't search for headers.
+        mkdir -p build/btleadv-tree
+        ln -s "$PWD/MacKernelSDK" build/btleadv-tree/MacKernelSDK
+        curl -fsSL -o build/Lilu-DEBUG.zip \
+          "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
+        unzip -q build/Lilu-DEBUG.zip -d build/btleadv-tree
+        test -f build/btleadv-tree/Lilu.kext/Contents/Resources/Library/plugin_start.cpp || {
+          echo "Lilu ${LILU_VERSION} DEBUG has no SDK in Contents/Resources"; exit 1; }
+
+    - name: Build AirportItlwm.kext
+      run: python3 tools/build.py --target "${{ matrix.target }}" --out "build/${{ matrix.target }}"
+
+    - name: Build BTLEAdvFixup.kext
+      run: |
+        python3 tools/build_btleadv.py --target "${{ matrix.target }}" --out "build/btleadv-${{ matrix.target }}" \
+          --tree build/btleadv-tree
+
+    - name: Collect the kexts
+      run: |
+        mkdir -p dist
+        cp -R "build/${{ matrix.target }}/AirportItlwm.kext" "build/btleadv-${{ matrix.target }}/BTLEAdvFixup.kext" dist/
+        echo "SHORT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: AirportItlwm-AirDrop-${{ matrix.target }}-${{ env.SHORT_SHA }}
+        path: dist/
+        retention-days: 30
+
+  xcode-ventura:
+    # main.yml builds every Xcode target on master; this checks the Ventura one, which gained AirportAWDLLegacy.cpp.
+    name: Xcode target AirportItlwm-Ventura
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install MacKernelSDK
+      run: git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
+    - name: Build
+      run: |
+        xcodebuild -project itlwm.xcodeproj -target AirportItlwm-Ventura -configuration Debug \
+          SYMROOT="$PWD/build/xcode" | xcpretty && exit ${PIPESTATUS[0]}
+
+  host-tests:
+    name: Host tests (AirDrop, AX201 simulation, Ventura simulation)
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install MacKernelSDK
+      run: git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
+    - name: Run
+      run: FORBIDDEN_SKIP_LOCALKEYS=1 python3 tools/test_awdl.py

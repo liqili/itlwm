@@ -176,7 +176,7 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
 
    k = ieee80211_get_rxkey(ic, m, ni);
    if (k == NULL)
-       return NULL;
+       goto drop;
 
    wh = mtod(m, struct ieee80211_frame *);
    hdrlen = ieee80211_get_hdrlen(wh);
@@ -201,15 +201,15 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
            break;
        }
            if (ieee80211_ccmp_get_pn(&pn, &prsc, m, k) != 0)
-               return NULL;
+               goto drop;
            if (rxi->rxi_flags & IEEE80211_RXI_HWDEC_SAME_PN) {
                if (pn < *prsc) {
                    ic->ic_stats.is_ccmp_replays++;
-                   return NULL;
+                   goto drop;
                }
            } else if (pn <= *prsc) {
                ic->ic_stats.is_ccmp_replays++;
-               return NULL;
+               goto drop;
            }
 
        /* Update last-seen packet number. */
@@ -231,16 +231,16 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
            break;
        }
        if (ieee80211_tkip_get_tsc(&pn, &prsc, m, k) != 0)
-           return NULL;
+           goto drop;
 
        if (rxi->rxi_flags & IEEE80211_RXI_HWDEC_SAME_PN) {
            if (pn < *prsc) {
                ic->ic_stats.is_tkip_replays++;
-               return NULL;
+               goto drop;
                }
            } else if (pn <= *prsc) {
            ic->ic_stats.is_tkip_replays++;
-           return NULL;
+           goto drop;
        }
 
        /* Update last-seen packet number. */
@@ -258,6 +258,13 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
    }
 
    return m;
+drop:
+   /*
+    * Every rejection consumes the frame: the caller only sees NULL, so a
+    * frame that wasn't freed here was leaked.
+    */
+   mbuf_freem(m);
+   return NULL;
 }
 
 /*
@@ -619,6 +626,10 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                 bpf_mtap(ic->ic_rawbpf, m, BPF_DIRECTION_IN);
 #endif
             
+#ifdef AIRPORT_WCL
+            if (ic->ic_opmode == IEEE80211_M_STA)
+                ++ic->ic_wcl_rx_packets[hasqos ? ieee80211_wcl_ac(tid) : EDCA_AC_BE];
+#endif
             if ((ni->ni_flags & IEEE80211_NODE_HT) &&
                 hasqos && (qos & IEEE80211_QOS_AMSDU))
                 ieee80211_amsdu_decap(ic, m, ni, hdrlen, ml);
@@ -647,17 +658,38 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
             }
             
             if (ni->ni_flags & IEEE80211_NODE_RXMGMTPROT) {
-                /* MMPDU protection is on for Rx */
-                if (subtype == IEEE80211_FC0_SUBTYPE_DISASSOC ||
-                    subtype == IEEE80211_FC0_SUBTYPE_DEAUTH ||
-                    subtype == IEEE80211_FC0_SUBTYPE_ACTION) {
+                /*
+                 * MMPDU protection is on for Rx.  Only robust frames are
+                 * protected: an unprotected action frame of a non-robust
+                 * category (public, HT, VHT, vendor ...) is taken as is.
+                 * A protected frame's category is encrypted, so it counts
+                 * as robust.
+                 */
+                int robust = subtype == IEEE80211_FC0_SUBTYPE_DISASSOC ||
+                    subtype == IEEE80211_FC0_SUBTYPE_DEAUTH;
+                if (subtype == IEEE80211_FC0_SUBTYPE_ACTION) {
+                    u_int8_t category;
+                    robust = (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) ||
+                        mbuf_copydata(m, sizeof(*wh), 1, &category) != 0 ||
+                        ieee80211_action_is_robust(category);
+                }
+                if (robust) {
                     if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
                         !(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
                         /* unicast mgmt not encrypted */
                         goto out;
                     }
-                    /* do software decryption */
-                    m = ieee80211_decrypt(ic, m, ni);
+                    /*
+                     * The driver decrypted it with the pairwise key, which
+                     * lives in hardware only: check the replay counter and
+                     * strip the CCMP header as for data frames.  Software
+                     * decryption would drop it (the key has no software
+                     * copy).  Group frames use BIP in software.
+                     */
+                    if (rxi->rxi_flags & IEEE80211_RXI_HWDEC)
+                        m = ieee80211_input_hwdecrypt(ic, ni, m, rxi);
+                    else
+                        m = ieee80211_decrypt(ic, m, ni);
                     if (m == NULL) {
                         /* XXX stats */
                         goto out;
@@ -665,7 +697,8 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
                     wh = mtod(m, struct ieee80211_frame *);
                 }
             } else if ((ic->ic_flags & IEEE80211_F_RSNON) &&
-                       (wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
+                       ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) ||
+                        (rxi->rxi_flags & IEEE80211_RXI_HWDEC))) {
                 /* encrypted but MMPDU Rx protection off for TA */
                 goto out;
             }
@@ -869,6 +902,7 @@ ieee80211_input_ba(struct ieee80211com *ic, mbuf_t m,
                 else
                     ba->ba_winmiss = 0;
                 ba->ba_missedsn = sn;
+                ic->ic_stats.is_ht_rx_ba_winmiss++;
                 ifp->netStat->inputErrors++;
                 mbuf_freem(m);	/* discard the MPDU */
                 return;
@@ -894,6 +928,7 @@ ieee80211_input_ba(struct ieee80211com *ic, mbuf_t m,
     idx = (ba->ba_head + idx) % IEEE80211_BA_MAX_WINSZ;
     /* store the received MPDU in the buffer */
     if (ba->ba_buf[idx].m != NULL) {
+        ic->ic_stats.is_ht_rx_ba_dup++;
         ifp->netStat->inputErrors++;
         ic->ic_stats.is_ht_rx_ba_no_buf++;
         mbuf_freem(m);
@@ -1129,15 +1164,23 @@ ieee80211_enqueue_data(struct ieee80211com *ic, mbuf_t m,
             if (ifp->if_bpf && m1 == NULL)
                 bpf_mtap(ifp->if_bpf, m, BPF_DIRECTION_IN);
 #endif
-#ifdef USE_APPLE_SUPPLICANT
+#if defined(AIRPORT_WCL)
+            if (ic->ic_wcl_enterprise) {
+                mbuf_t eapCopy = NULL;
+                if (mbuf_dup(m, MBUF_DONTWAIT, &eapCopy) == 0 && eapCopy)
+                    ml_enqueue(ml, eapCopy);
+            }
+            ieee80211_eapol_key_input(ic, m, ni);
+#elif defined(USE_APPLE_SUPPLICANT)
             ml_enqueue(ml, m);
 #else
 #ifdef IO80211FAMILY_V2
+            // 802.1X: a copy goes to user space with the other received frames, as in the WCL branch
+            // (audit NX02: the copy was delivered straight to ifp->iface without checking it or mbuf_dup).
             if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
-                XYLog("%s Duplicate EAPOL packet to user space\n", __FUNCTION__);
-                mbuf_dup(m, MBUF_DONTWAIT, &m2);
-                if (m2 != NULL)
-                    ifp->iface->inputPacket(m2, mbuf_len(m2));
+                m2 = NULL;
+                if (mbuf_dup(m, MBUF_DONTWAIT, &m2) == 0 && m2)
+                    ml_enqueue(ml, m2);
             }
 #endif
             ieee80211_eapol_key_input(ic, m, ni);
@@ -1275,9 +1318,12 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
     
     while (mbuf_pkthdr_len(m) >= ETHER_HDR_LEN + LLC_SNAPFRAMELEN) {
         /* process an A-MSDU subframe */
-        mbuf_pullup(&m, ETHER_HDR_LEN + LLC_SNAPFRAMELEN);
-        if (m == NULL)
-            break;
+        if (mbuf_len(m) < ETHER_HDR_LEN + LLC_SNAPFRAMELEN &&
+            mbuf_pullup(&m, ETHER_HDR_LEN + LLC_SNAPFRAMELEN)) {
+            ic->ic_stats.is_rx_decap++;
+            ml_purge(&subframes);
+            return;
+        }
         eh = mtod(m, struct ether_header *);
         /* examine 802.3 header */
         len = ntohs(eh->ether_type);
@@ -1316,8 +1362,8 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
         }
         
         /* "detach" our A-MSDU subframe from the others */
-        mbuf_split(m, len, MBUF_DONTWAIT, &n);
-        if (n == NULL) {
+        n = NULL;
+        if (mbuf_split(m, len, MBUF_DONTWAIT, &n) != 0 || n == NULL) {
             /* stop processing A-MSDU subframes */
             ic->ic_stats.is_rx_decap++;
             ml_purge(&subframes);
@@ -1330,6 +1376,8 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
             ic->ic_stats.is_rx_decap++;
             ml_purge(&subframes);
             mbuf_freem(m);
+            /* The split left the remaining subframes in n; they're ours too. */
+            mbuf_freem(n);
             return;
         }
         
@@ -1463,6 +1511,8 @@ ieee80211_parse_rsn_akm(const u_int8_t selector[4])
                 return IEEE80211_AKM_SHA256_8021X;
             case 6:    /* PSK with SHA256 KDF */
                 return IEEE80211_AKM_SHA256_PSK;
+            case 8:    /* SAE (WPA3-Personal) */
+                return IEEE80211_AKM_SAE;
         }
     }
     return IEEE80211_AKM_NONE;    /* ignore unknown AKMs */
@@ -1638,6 +1688,42 @@ ieee80211_save_ie_tlv(const u_int8_t *frm, u_int8_t **ie, uint32_t *accept_len, 
     return 0;
 }
 
+/* The frame walker has already checked each complete IE's boundary. */
+static void
+ieee80211_update_he_params(struct ieee80211com *ic, struct ieee80211_node *ni,
+    const uint8_t *hecap, const uint8_t *heopmode, const uint8_t *he_mu_edca)
+{
+    uint32_t old_he_op = ni->ni_he_oper_params;
+    bool he_changed = false;
+    /* Beacon omissions must not erase a live association's HE context. */
+    if (ni != ic->ic_bss || ic->ic_state != IEEE80211_S_RUN)
+        ni->ni_flags &= ~(IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP | IEEE80211_NODE_HE_MU_EDCA);
+    if (hecap != NULL && heopmode != NULL) {
+        bool live_he = ni == ic->ic_bss && ic->ic_state == IEEE80211_S_RUN &&
+            (ni->ni_flags & IEEE80211_NODE_HE);
+        if (!live_he)
+            ieee80211_setup_hecaps(ni, hecap + 3, hecap[1] - 1);
+        if (!live_he || (heopmode[1] >= 7 &&
+            ieee80211_he_oper_size(heopmode + 3) <= heopmode[1]))
+            ieee80211_setup_heop(ni, heopmode + 3, heopmode[1] - 1);
+        he_changed = old_he_op != ni->ni_he_oper_params;
+    }
+    if (he_mu_edca != NULL) {
+        bool valid = true;
+        for (unsigned ac = 0; ac < 4; ac++)
+            if (((he_mu_edca[1 + 3 * ac] >> 5) & 3) != ac) valid = false;
+        if (valid) {
+            he_changed |= !(ni->ni_flags & IEEE80211_NODE_HE_MU_EDCA) ||
+                memcmp(ni->ni_he_mu_edca, he_mu_edca, 13) != 0;
+            memcpy(ni->ni_he_mu_edca, he_mu_edca, 13);
+            ni->ni_flags |= IEEE80211_NODE_HE_MU_EDCA;
+        }
+    }
+    if (he_changed && ni == ic->ic_bss && ic->ic_state == IEEE80211_S_RUN &&
+        (ni->ni_flags & IEEE80211_NODE_HE) && ic->ic_updateprot)
+        ic->ic_updateprot(ic);
+}
+
 /*-
  * Beacon/Probe response frame format:
  * [8]   Timestamp
@@ -1662,12 +1748,13 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     const struct ieee80211_frame *wh;
     const u_int8_t *frm, *efrm;
     const u_int8_t *tstamp, *ssid, *rates, *xrates, *edcaie, *wmmie;
-    const u_int8_t *rsnie, *wpaie, *htcaps, *htop;
+    const u_int8_t *rsnie, *rsnxeie, *wpaie, *htcaps, *htop;
     const uint8_t *csa;
     const uint8_t *vhtcap;
     const uint8_t *vhtopmode;
     const uint8_t *hecap;
     const uint8_t *heopmode;
+    const uint8_t *he_mu_edca = NULL;
     u_int16_t capinfo, bintval;
     u_int8_t chan, bchan, erp, dtim_count, dtim_period;
     int is_new;
@@ -1709,6 +1796,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     
     ssid = rates = xrates = edcaie = wmmie = rsnie = wpaie = csa = vhtcap = vhtopmode = hecap = heopmode = NULL;
     htcaps = htop = NULL;
+    rsnxeie = NULL;
     if (rxi->rxi_chan)
          bchan = rxi->rxi_chan;
      else
@@ -1757,6 +1845,9 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
             case IEEE80211_ELEMID_RSN:
                 rsnie = frm;
                 break;
+            case IEEE80211_ELEMID_RSNXE:
+                rsnxeie = frm;
+                break;
             case IEEE80211_ELEMID_EDCAPARMS:
                 edcaie = frm;
                 break;
@@ -1786,8 +1877,11 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                 }
                 break;
             case IEEE80211_ELEMID_EXTENSION:
+                if (frm[1] < 1)
+                    break;
                 switch (frm[2]) {
                     case IEEE80211_ELEMID_EXT_HE_MU_EDCA:
+                        if (frm[1] == 14) he_mu_edca = frm + 3;
                         break;
                     case IEEE80211_ELEMID_EXT_HE_CAPABILITY:
                         hecap = frm;
@@ -1860,6 +1954,44 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         ic->ic_stats.is_rx_chanmismatch++;
         return;
     }
+
+    /*
+     * Beacon hint, as Linux's regulatory code does: an AP beaconing on the
+     * channel it was heard on shows that initiating there is allowed, even
+     * when the NVM marks the channel passive. Only beacons received on their
+     * own channel count. An AP operating at 80 MHz on 149-161 (VHT centre 155)
+     * covers all four 20 MHz channels. Radar (DFS) flags are not affected:
+     * users of the hint still refuse DFS channels.
+     */
+    if (!isprobe && rxi->rxi_chan != 0 && chan == rxi->rxi_chan &&
+        (capinfo & IEEE80211_CAPINFO_ESS) &&
+        !(ic->ic_channels[chan].ic_flags & IEEE80211_CHAN_DFS)) {
+        setbit(ic->ic_beacon_hint, chan);
+        if (vhtopmode != NULL && chan >= 149 && chan <= 161 &&
+            ((const struct ieee80211_ie_vht_operation *)vhtopmode)->chan_width == 1 &&
+            ((const struct ieee80211_ie_vht_operation *)vhtopmode)->center_freq_seg1_idx == 155) {
+            for (unsigned c = 149; c <= 161; c += 4)
+                if (!(ic->ic_channels[c].ic_flags & IEEE80211_CHAN_DFS))
+                    setbit(ic->ic_beacon_hint, c);
+        }
+        /*
+         * The same for 36-48 (VHT centre 42), the block Apple's AWDL uses at
+         * 80 MHz on channel 44 where 149 isn't allowed (Japan, for example).
+         * A 160 MHz AP on 36-64 signals centre 42 with a second segment of 50,
+         * or, in the older form, width 2 with centre 50; either covers 36-48.
+         */
+        if (vhtopmode != NULL && chan >= 36 && chan <= 48) {
+            const struct ieee80211_ie_vht_operation *op =
+                (const struct ieee80211_ie_vht_operation *)vhtopmode;
+            if ((op->chan_width == 1 && (op->center_freq_seg1_idx == 42 ||
+                                         op->center_freq_seg1_idx == 50)) ||
+                (op->chan_width == 2 && op->center_freq_seg1_idx == 50)) {
+                for (unsigned c = 36; c <= 48; c += 4)
+                    if (!(ic->ic_channels[c].ic_flags & IEEE80211_CHAN_DFS))
+                        setbit(ic->ic_beacon_hint, c);
+            }
+        }
+    }
     
 #ifdef IEEE80211_DEBUG
     if (ieee80211_debug > 1 &&
@@ -1895,10 +2027,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         ieee80211_setup_vhtcaps(ic, ni, vhtcap);
         ieee80211_setup_vhtopmode(ni, vhtopmode);
     }
-    if (hecap != NULL && heopmode != NULL) {
-        ieee80211_setup_hecaps(ni, hecap + 3, hecap[1] - 1);
-        ieee80211_setup_heop(ni, heopmode + 3, heopmode[1] - 1);
-    }
+    ieee80211_update_he_params(ic, ni, hecap, heopmode, he_mu_edca);
     
     ni->ni_dtimcount = dtim_count;
     ni->ni_dtimperiod = dtim_period;
@@ -2020,11 +2149,15 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
             ni->ni_flags &= ~IEEE80211_NODE_QOS;
     }
     
+
     if (ic->ic_state == IEEE80211_S_SCAN ||
         (ic->ic_flags & IEEE80211_F_BGSCAN)) {
         struct ieee80211_rsnparams rsn, wpa;
+        int preserve_rsnxe;
         
-        uint32_t tlv_len = (mtod(m, u_int8_t *) + mbuf_len(m)) - (u_int8_t *)&wh[1] + 1 - 8 - 2 - 2;
+        // Elements start after the 8-byte timestamp, 2-byte interval and 2-byte capabilities. The non-WCL
+        // form had a stray + 1 and saved one byte past the frame (audit NX01).
+        uint32_t tlv_len = (mtod(m, u_int8_t *) + mbuf_len(m)) - (u_int8_t *)&wh[1] - 8 - 2 - 2;
         ieee80211_save_ie_tlv(((u_int8_t *)&wh[1]) + 8 + 2 + 2, &ni->ni_rsnie_tlv, &ni->ni_rsnie_tlv_len, tlv_len);
         ni->ni_rsnprotos = IEEE80211_PROTO_NONE;
         ni->ni_supported_rsnprotos = IEEE80211_PROTO_NONE;
@@ -2034,6 +2167,18 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         ni->ni_rsngroupcipher = (enum ieee80211_cipher)0;
         ni->ni_rsngroupmgmtcipher = (enum ieee80211_cipher)0;
         ni->ni_rsncaps = 0;
+        /*
+         * A beacon refresh of the associated node must not lose the RSNXE
+         * snapshot the 4-way handshake checks against, e.g. if this beacon
+         * omitted the element.
+         */
+        preserve_rsnxe = (ni == ic->ic_bss &&
+            ic->ic_state != IEEE80211_S_SCAN);
+        if (!preserve_rsnxe) {
+            ni->ni_rsnxecaps = 0;
+            explicit_bzero(ni->ni_rsnxe, sizeof(ni->ni_rsnxe));
+            ni->ni_rsnxe_len = 0;
+        }
         
         if (rsnie != NULL &&
             ieee80211_parse_rsn(ic, rsnie, &rsn) == 0) {
@@ -2065,6 +2210,18 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                 ni->ni_rsngroupmgmtcipher =
                 rsn.rsn_groupmgmtcipher;
                 ni->ni_rsncaps = rsn.rsn_caps;
+                /*
+                 * Remember the AP's RSNXE verbatim.  The 4-way handshake
+                 * requires message 3 to carry the exact same element, and
+                 * SAE needs the H2E bit to pick the PWE derivation.
+                 */
+                if (!preserve_rsnxe && rsnxeie != NULL &&
+                    ieee80211_rsnxe_valid(rsnxeie,
+                        (size_t)rsnxeie[1] + 2)) {
+                    ni->ni_rsnxecaps = rsnxeie[2];
+                    ni->ni_rsnxe_len = rsnxeie[1] + 2;
+                    memcpy(ni->ni_rsnxe, rsnxeie, ni->ni_rsnxe_len);
+                }
             }
         } else if (wpaie != NULL &&
                    (ni->ni_supported_rsnprotos & IEEE80211_PROTO_WPA) &&
@@ -2120,6 +2277,18 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     ni->ni_erp = erp;
     /* NB: must be after ni_chan is setup */
     ieee80211_setup_rates(ic, ni, rates, xrates, IEEE80211_F_DOSORT);
+#ifdef AIRPORT_WCL
+    if (ic->ic_event_handler) {
+        const uint8_t *ies = (const uint8_t *)&wh[1] + 12;
+        const uint8_t *end = mtod(m, const uint8_t *) + mbuf_len(m);
+        if (end >= ies) {
+            struct ieee80211_beacon_event event = {ni, ies, (size_t)(end - ies),
+                (const uint8_t *)wh, (size_t)(end - (const uint8_t *)wh)};
+            ic->ic_event_handler(ic, IEEE80211_EVT_BEACON, &event);
+        }
+    }
+#endif
+
 #ifndef IEEE80211_STA_ONLY
     if (ic->ic_opmode == IEEE80211_M_IBSS && is_new && isprobe) {
         /*
@@ -2259,6 +2428,18 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     DPRINTF(("auth %d seq %d from %s\n", algo, seq,
              ether_sprintf((u_int8_t *)wh->i_addr2)));
     
+    if (algo == IEEE80211_AUTH_ALG_SAE) {
+        ieee80211_auth_sae(ic, wh, frm, mbuf_len(m) - sizeof(*wh) - 6,
+            ni, rxi, seq, status);
+        return;
+    }
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
+        ieee80211_node_allow_wpa3(ic, ic->ic_bss)) {
+        DPRINTF(("discard non-SAE auth algorithm %d from %s on WPA3 BSS\n",
+                 algo, ether_sprintf((u_int8_t *)wh->i_addr2)));
+        ic->ic_stats.is_rx_auth_unsupported++;
+        return;
+    }
     /* only "open" auth mode is supported */
     if (algo != IEEE80211_AUTH_ALG_OPEN) {
         DPRINTF(("unsupported auth algorithm %d from %s\n",
@@ -2642,6 +2823,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     const uint8_t *vhtopmode;
     const uint8_t *hecap;
     const uint8_t *heopmode;
+    const uint8_t *he_mu_edca = NULL;
     u_int16_t capinfo, status, associd;
     u_int8_t rate;
     
@@ -2664,7 +2846,10 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     status =  LE_READ_2(frm); frm += 2;
 
     ic->ic_assoc_status = status;
-    if (status == IEEE80211_STATUS_SUCCESS) {
+#ifndef AIRPORT_WCL
+    if (status == IEEE80211_STATUS_SUCCESS)
+#endif
+    { // WCL must also receive failed association responses.
         if (ic->ic_event_handler) {
             (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_ASSOC_DONE, NULL);
         }
@@ -2722,8 +2907,11 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
                 }
                 break;
             case IEEE80211_ELEMID_EXTENSION:
+                if (frm[1] < 1)
+                    break;
                 switch (frm[2]) {
                     case IEEE80211_ELEMID_EXT_HE_MU_EDCA:
+                        if (frm[1] == 14) he_mu_edca = frm + 3;
                         break;
                     case IEEE80211_ELEMID_EXT_HE_CAPABILITY:
                         hecap = frm;
@@ -2778,20 +2966,23 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         ieee80211_setup_htcaps(ni, htcaps + 2, htcaps[1]);
     if (htop)
         ieee80211_setup_htop(ni, htop + 2, htop[1], 0);
+    /* As the beacon parser does: a short VHT element is ignored, and the pair is applied only when both
+     * are whole. The association response passed them on unchecked (audit P-V01). */
+    if (vhtcap != NULL && vhtcap[1] < sizeof(struct ieee80211_ie_vhtcap) - 2)
+        vhtcap = NULL;
+    if (vhtopmode != NULL && vhtopmode[1] < sizeof(struct ieee80211_ie_vht_operation) - 2)
+        vhtopmode = NULL;
     if (vhtcap != NULL && vhtopmode != NULL) {
         ieee80211_setup_vhtcaps(ic, ni, vhtcap);
         ieee80211_setup_vhtopmode(ni, vhtopmode);
     }
-    if (hecap != NULL && heopmode != NULL) {
-        ieee80211_setup_hecaps(ni, hecap + 3, hecap[1] - 1);
-        ieee80211_setup_heop(ni, heopmode + 3, heopmode[1] - 1);
-    }
+    ieee80211_update_he_params(ic, ni, hecap, heopmode, he_mu_edca);
 
+    if (hecap == NULL || heopmode == NULL)
+        ni->ni_flags &= ~(IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP);
     ieee80211_ht_negotiate(ic, ni);
     ieee80211_vht_negotiate(ic, ni);
-    if (hecap != NULL && heopmode != NULL) {
-        ieee80211_he_negotiate(ic, ni);
-    }
+    ieee80211_he_negotiate(ic, ni);
     
     /* Hop into 11n/11ac/11ax mode after associating to an HT AP in a legacy mode. */
     if (ni->ni_flags & IEEE80211_NODE_HE)
@@ -2987,10 +3178,17 @@ ieee80211_recv_addba_req(struct ieee80211com *ic, mbuf_t m,
     u_int8_t token, tid;
     int err = 0;
     
-    /* Ignore if we are not ready to receive data frames. */
-    if (ic->ic_state != IEEE80211_S_RUN ||
-        ((ic->ic_flags & IEEE80211_F_RSNON) && !ni->ni_port_valid))
+    /*
+     * Ignore if we are not associated.  A request that comes before the RSN
+     * port is valid is answered too, as Linux mac80211 does: with 802.1X the
+     * EAP exchange takes seconds, and an AP whose early ADDBA went unanswered
+     * may never aggregate to us (#69).  Data frames other than EAPOL stay
+     * dropped until the port is valid, whatever the agreement.
+     */
+    if (ic->ic_state != IEEE80211_S_RUN)
         return;
+    if ((ic->ic_flags & IEEE80211_F_RSNON) && !ni->ni_port_valid)
+        ic->ic_stats.is_ht_rx_ba_unauth++;
     
     if (!(ni->ni_flags & IEEE80211_NODE_HT)) {
         DPRINTF(("received ADDBA req from non-HT STA %s\n",

@@ -4,7 +4,11 @@
 #include "IO80211Interface.h"
 #include "apple_private_spi.h"
 
-typedef UInt64 IO80211FlowQueueHash;
+#ifdef IO80211FAMILY_V2
+struct IO80211FlowQueueHash;   // Sonoma 14.8.9 (23J631): a struct
+#else
+typedef UInt64 IO80211FlowQueueHash;   // the V1 family (up to Ventura), as IO80211Interface.h declares it
+#endif
 typedef UInt kIO80211InterfaceType;
 class IO80211PeerManager;
 class RSNSupplicant;
@@ -63,10 +67,12 @@ public:
     virtual IOReturn controllerWillChangePowerState(IO80211Controller *,unsigned long,UInt,IOService *);
     virtual IOReturn controllerDidChangePowerState(IO80211Controller *,unsigned long,UInt,IOService *);
     virtual bool handleDebugCmd(apple80211_debug_command *);
+#if __IO80211_TARGET < __MAC_13_0   // gone from IO80211FamilyLegacy on 13.7.8 (22H730): signalOutputThread follows handleDebugCmd
     virtual IOReturn postPeerPresence(ether_addr *,int,int,int,char *);
     virtual IOReturn postPeerAbsence(ether_addr *);
 #if __IO80211_TARGET >= __MAC_10_15
     virtual IOReturn postPeerPresenceIPv6(ether_addr *,int,int,int,char *,unsigned char *);
+#endif
 #endif
     virtual void signalOutputThread();
     virtual bool isOutputFlowControlled();

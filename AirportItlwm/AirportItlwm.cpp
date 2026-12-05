@@ -12,6 +12,7 @@
 * GNU General Public License for more details.
 */
 #include "AirportItlwm.hpp"
+#include "AirportAWDLLegacy.hpp"
 
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_priv.h>
@@ -30,6 +31,7 @@ bool AirportItlwm::init(OSDictionary *properties)
     awdlSyncEnable = true;
     power_state = 0;
     memset(geo_location_cc, 0, sizeof(geo_location_cc));
+    memset(fReportedCC, 0, sizeof(fReportedCC));
     return ret;
 }
 
@@ -407,6 +409,9 @@ bool AirportItlwm::start(IOService *provider)
         releaseAll();
         return false;
     }
+#if defined(ITL_AWDL_LEGACY)
+    itlAWDLLegacyStart(this);   // before the watchdog exists: the AW timer's state is read again on its first tick
+#endif
     fWatchdogWorkLoop = IOWorkLoop::workLoop();
     if (fWatchdogWorkLoop == NULL) {
         XYLog("init watchdog workloop fail\n");
@@ -439,6 +444,9 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
 {
     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
     (*ifp->if_watchdog)(ifp);
+#if defined(ITL_AWDL_LEGACY)
+    itlAWDLLegacyWatchdog(this);
+#endif
     watchdogTimer->setTimeoutMS(kWatchDogTimerPeriod);
 }
 
@@ -504,6 +512,9 @@ void AirportItlwm::stop(IOService *provider)
 {
     XYLog("%s\n", __FUNCTION__);
     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
+#if defined(ITL_AWDL_LEGACY)
+    itlAWDLLegacyStop(this);   // the AW timer reads the HAL: stop it before the HAL goes
+#endif
     super::stop(provider);
     disableAdapter(fNetIf);
     setLinkStatus(kIONetworkLinkValid);
@@ -554,11 +565,16 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
 #endif
         that->fAWDLInterface->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
     }
+    // The joined network's country applies only while joined (AirportSTAIOCTL.cpp, reportedCountryCode).
+    that->noteReportedCountryChange();
     return ret;
 }
 
 void AirportItlwm::releaseAll()
 {
+#if defined(ITL_AWDL_LEGACY)
+    itlAWDLLegacyStop(this);
+#endif
     if (fHalService) {
         fHalService->release();
         fHalService = NULL;
@@ -1005,6 +1021,14 @@ disableVirtualInterface(IO80211VirtualInterface *interface)
 IO80211VirtualInterface *AirportItlwm::
 createVirtualInterface(ether_addr *ether, UInt role)
 {
+#if defined(ITL_AWDL_LEGACY)
+    // Ventura: awdl0 is ours with -itlawdliface on a build the guard allows (AirportAWDLLegacy.cpp).
+    if (role == APPLE80211_VIF_AWDL && itlAWDLLegacyEnabled()) {
+        IO80211VirtualInterface *inf = itlAWDLLegacyCreate(this, ether, role);
+        XYLog("%s role=%d AWDL %s\n", __FUNCTION__, role, inf ? "created" : "failed");
+        return inf;
+    }
+#endif
     if (role - 1 > 3)
         return super::createVirtualInterface(ether, role);
     IO80211VirtualInterface *inf = new IO80211VirtualInterface;

@@ -7,6 +7,7 @@
 //
 
 #include "AirportItlwm.hpp"
+#include "AirportAWDLLegacy.hpp"
 
 
 SInt32 AirportItlwm::
@@ -15,7 +16,14 @@ apple80211VirtualRequest(UInt request_type, int request_number, IO80211VirtualIn
     if (request_type != SIOCGA80211 && request_type != SIOCSA80211)
         return kIOReturnError;
     IOReturn ret = kIOReturnError;
-    
+#if defined(ITL_AWDL_LEGACY)
+    // Ventura's awdl0 (AirportAWDLLegacy.cpp) answers the AWDL requests itself; anything else falls through.
+    if (auto *awdl = OSDynamicCast(ItlAWDLLegacyInterface, interface)) {
+        if (awdl->handleRequest(request_type, request_number, data, &ret))
+            return ret;
+    }
+#endif
+
     switch (request_number) {
         case APPLE80211_IOC_CARD_CAPABILITIES:
             IOCTL_GET(request_type, CARD_CAPABILITIES, apple80211_capability_data);
@@ -277,11 +285,71 @@ setAWDL_BSSID(OSObject *object, struct apple80211_awdl_bssid *data)
     return kIOReturnSuccess;
 }
 
+#if __IO80211_TARGET >= __MAC_13_0
+// 13.x's IO80211FamilyLegacy sizes this answer for 400 channels, not apple80211_ioctl.h's 128. On 13.7.8 (22H730)
+// both callers pass a 0x1a9c-byte buffer (IO80211AWDLPeerManager::configureValidAWDLChannels, and getChannelInfo
+// for user space), and IO80211AWDLPeerManager::isValidChannel reads the count at 8, the chanspecs at 10, the channel
+// numbers at 0x32a, then the indoor, radar, passive, 40 MHz and 80 MHz bytes 400 apart, per_chan at 0xc8c and
+// chan_bitmap at 0x12cc. With the 128-channel layout the numbers sat at 0x10a, so macOS found none of its
+// channels: it logged "6 not a valid channel", disallowed 44 and 149, and AirDrop stayed on channel 6 while iPhones
+// used 44 (seen on an X1C8, country NZ). Tahoe's native WCL layout has the same 400-entry arrays (WCL.hpp).
+struct ItlChannelsInfo13 {
+    uint32_t version;
+    uint32_t unk1;
+    uint16_t num_chan_specs;
+    uint16_t chan_spec[400];
+    uint8_t chan_num[400];
+    uint8_t indoor_restric[400];
+    uint8_t radar_dfs[400];
+    uint8_t passive[400];
+    uint8_t support_40Mhz[400];
+    uint8_t support_80Mhz[400];
+    uint8_t pad[2];
+    uint32_t per_chan[400];
+    uint32_t chan_bitmap[400];
+} __attribute__((packed));
+static_assert(__offsetof(ItlChannelsInfo13, num_chan_specs) == 8, "13.x CHANNELS_INFO count");
+static_assert(__offsetof(ItlChannelsInfo13, chan_spec) == 10, "13.x CHANNELS_INFO chanspec");
+static_assert(__offsetof(ItlChannelsInfo13, chan_num) == 0x32a, "13.x CHANNELS_INFO channel");
+static_assert(__offsetof(ItlChannelsInfo13, indoor_restric) == 0x4ba, "13.x CHANNELS_INFO indoor");
+static_assert(__offsetof(ItlChannelsInfo13, radar_dfs) == 0x64a, "13.x CHANNELS_INFO radar");
+static_assert(__offsetof(ItlChannelsInfo13, passive) == 0x7da, "13.x CHANNELS_INFO passive");
+static_assert(__offsetof(ItlChannelsInfo13, support_40Mhz) == 0x96a, "13.x CHANNELS_INFO 40 MHz");
+static_assert(__offsetof(ItlChannelsInfo13, support_80Mhz) == 0xafa, "13.x CHANNELS_INFO 80 MHz");
+static_assert(__offsetof(ItlChannelsInfo13, per_chan) == 0xc8c, "13.x CHANNELS_INFO per_chan");
+static_assert(__offsetof(ItlChannelsInfo13, chan_bitmap) == 0x12cc, "13.x CHANNELS_INFO chan_bitmap");
+static_assert(sizeof(ItlChannelsInfo13) <= 0x1a9c, "13.x callers' CHANNELS_INFO buffer");
+#endif
+
 IOReturn AirportItlwm::
 getCHANNELS_INFO(OSObject *object, struct apple80211_channels_info *data)
 {
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = fHalService->get80211Controller();
+#if __IO80211_TARGET >= __MAC_13_0
+    // Every 13.x caller's buffer holds the 400-channel layout (see ItlChannelsInfo13).
+    auto *info = reinterpret_cast<ItlChannelsInfo13 *>(data);
+    memset(info, 0, sizeof(*info));
+    info->version = APPLE80211_VERSION;
+    for (int i = 0; i < IEEE80211_CHAN_MAX; i++) {
+        struct ieee80211_channel *channel = &ic->ic_channels[i];
+        if (channel->ic_freq == 0)
+            continue;
+        const unsigned n = info->num_chan_specs;
+        const int chanNum = ieee80211_chan2ieee(ic, channel);
+        info->chan_num[n] = uint8_t(chanNum);
+        // A Broadcom 20 MHz chanspec, as the native driver gives: band (5 GHz 0xc000, 2.4 GHz 0), 20 MHz (0x1000).
+        info->chan_spec[n] = uint16_t((IEEE80211_IS_CHAN_5GHZ(channel) ? 0xc000 : 0) | 0x1000 | (chanNum & 0xff));
+        // isValidChannel refuses a radar channel when DFS use isn't allowed, and configureValidAWDLChannels asks
+        // whether the Wi-Fi's channel is one. Passive stays 0, as before: that check doesn't read it, and the
+        // listener decides passive channels itself (beacon hints, IR concurrency).
+        info->radar_dfs[n] = (channel->ic_flags & IEEE80211_CHAN_DFS) ? 1 : 0;
+        info->support_80Mhz[n] = IEEE80211_IS_CHAN_VHT80(channel);
+        info->support_40Mhz[n] = IEEE80211_IS_CHAN_HT40(channel) || IEEE80211_IS_CHAN_VHT40(channel);
+        if (++info->num_chan_specs >= 400)
+            break;
+    }
+#else
     memset(data, 0, sizeof(*data));
     data->version = APPLE80211_VERSION;
     for (int i = 0; i < IEEE80211_CHAN_MAX; i++) {
@@ -296,6 +364,19 @@ getCHANNELS_INFO(OSObject *object, struct apple80211_channels_info *data)
                 break;
         }
     }
+#endif
+    // Diagnostic (#21): when macOS asks on this path, and what 6, 36, 44 and 149 looked like then:
+    // '-' not listed, 'a' active, 'p' passive, 'd' radar.
+    static uint32_t queries;
+    char last[48];
+    auto state = [ic](unsigned ch) {
+        const ieee80211_channel &c = ic->ic_channels[ch];
+        if (!c.ic_freq) return '-';
+        return (c.ic_flags & IEEE80211_CHAN_DFS) ? 'd' : (c.ic_flags & IEEE80211_CHAN_PASSIVE) ? 'p' : 'a';
+    };
+    snprintf(last, sizeof(last), "#%u 6=%c 36=%c 44=%c 149=%c", ++queries, state(6), state(36), state(44),
+             state(149));
+    setProperty("ItlwmChannelsInfoVirtualLast", last);
     return kIOReturnSuccess;
 }
 

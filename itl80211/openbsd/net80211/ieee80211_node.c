@@ -1055,6 +1055,10 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
     u_int8_t rate;
     int fail;
     
+#ifdef AIRPORT_WCL
+    if (!ic->ic_wcl_join_requested)
+        return IEEE80211_NODE_ASSOCFAIL_ESSID;
+#endif
     fail = 0;
     if ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
         isclr(ic->ic_chan_active, ieee80211_chan2ieee(ic, ni->ni_chan)))
@@ -1105,11 +1109,21 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
         if ((ni->ni_rsnakms & ic->ic_rsnakms) == 0)
             fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         if ((ni->ni_rsnakms & ic->ic_rsnakms &
-             ~(IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK)) == 0) {
-            /* AP only supports PSK AKMPs */
-            if (!(ic->ic_flags & IEEE80211_F_PSK))
+             ~(IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK |
+               IEEE80211_AKM_SAE)) == 0) {
+            /* AP only supports PSK/SAE AKMPs */
+            if (!(ic->ic_flags & IEEE80211_F_PSK) &&
+                (ni->ni_rsnakms & ic->ic_rsnakms &
+                 IEEE80211_AKM_SAE) == 0)
                 fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         }
+        /*
+         * A network reachable only through SAE is unusable unless the
+         * -itlwmwpa3 flag, MFP and SAE key material are all in place.
+         */
+        if ((ni->ni_rsnakms & ic->ic_rsnakms) == IEEE80211_AKM_SAE &&
+            !ieee80211_node_allow_wpa3(ic, ni))
+            fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         if (ni->ni_rsngroupcipher != IEEE80211_CIPHER_WEP40 &&
             ni->ni_rsngroupcipher != IEEE80211_CIPHER_TKIP &&
             ni->ni_rsngroupcipher != IEEE80211_CIPHER_CCMP &&
@@ -1226,13 +1240,17 @@ ieee80211_node_switch_bss(struct ieee80211com *ic, struct ieee80211_node *ni)
               ieee80211_chan2ieee(ic, selbs->ni_chan));
     }
     ieee80211_node_newstate(curbs, IEEE80211_STA_CACHE);
+    IEEE80211_ADDR_COPY(ic->ic_roam_target, selbs->ni_macaddr);
+    ic->ic_roam_starts++;
     ieee80211_node_join_bss(ic, selbs); /* frees arg and ic->ic_bss */
 }
 
 void
 ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, int force_reauth)
 {
-    XYLog("%s selbs=%s mac=%s chan=%d rssi=%d protos=%d akms=%d ciphers=%d\n", __FUNCTION__, selbs->ni_essid, ether_sprintf(selbs->ni_bssid), ieee80211_chan2ieee(ic, selbs->ni_chan), selbs->ni_rssi, selbs->ni_rsnprotos, selbs->ni_rsnakms, selbs->ni_rsnciphers);
+    /* ni_essid has no terminator (a 32-byte SSID made %s read past it), and -itllog publishes this log:
+     * the SSID's length and the BSSID's last two bytes only (audit HL02, P-S01 class). */
+    XYLog("%s ssid_len=%d mac=..:%02x:%02x chan=%d rssi=%d protos=%d akms=%d ciphers=%d\n", __FUNCTION__, selbs->ni_esslen, selbs->ni_bssid[4], selbs->ni_bssid[5], ieee80211_chan2ieee(ic, selbs->ni_chan), selbs->ni_rssi, selbs->ni_rsnprotos, selbs->ni_rsnakms, selbs->ni_rsnciphers);
     enum ieee80211_phymode mode;
     struct ieee80211_node *ni;
     uint32_t assoc_fail = 0;
@@ -1251,6 +1269,17 @@ ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, i
     (*ic->ic_node_copy)(ic, ic->ic_bss, selbs);
     ni = ic->ic_bss;
     ni->ni_assoc_fail |= assoc_fail;
+
+    /*
+     * The SAE exchange always starts from scratch for a new join.  Keep
+     * MFP/PBKID flags from the beacon copy but drop stale SAE material.
+     */
+    ni->ni_flags &= ~(IEEE80211_NODE_MFP | IEEE80211_NODE_RXMGMTPROT |
+        IEEE80211_NODE_TXMGMTPROT);
+    ni->ni_flags &= ~IEEE80211_NODE_PMKID;
+    explicit_bzero(ni->ni_pmkid, sizeof(ni->ni_pmkid));
+    explicit_bzero(&ni->ni_sae, sizeof(ni->ni_sae));
+    ni->ni_sae.sae_state = SAE_STATE_NOTHING;
     
     ic->ic_curmode = ieee80211_chan2mode(ic, ni->ni_chan);
     
@@ -1264,6 +1293,41 @@ ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, i
         ieee80211_choose_rsnparams(ic);
     else if (ic->ic_flags & IEEE80211_F_WEPON)
         ni->ni_rsncipher = IEEE80211_CIPHER_USEGROUP;
+
+    /*
+     * SAE derives the password element (PWE) from the password token and
+     * both MAC addresses before the first commit can be built.  Do it here,
+     * synchronously, so authentication can start immediately; a failure
+     * just means we fall back to scanning for another BSS.
+     */
+    if (ieee80211_node_allow_wpa3(ic, ni)) {
+        int error;
+
+        ni->ni_sae.sae_h2e =
+            (ni->ni_rsnxecaps & IEEE80211_RSNXECAP_H2E) ? 1 : 0;
+        if (ieee80211_sae_select_auth(ic, ni, &ic->ic_sae_auth) != 0)
+            error = -1;
+        else if (ni->ni_sae.sae_h2e)
+            error = ieee80211_sae_derive_password_elem(ic->ic_sae_pwe,
+                ic->ic_sae_pt, ic->ic_sae_auth.ownaddr,
+                ic->ic_sae_auth.peeraddr);
+        else
+            error = -1;    /* hunting-and-pecking is not built in */
+        if (error != 0) {
+            explicit_bzero(ic->ic_sae_pwe, sizeof(ic->ic_sae_pwe));
+            ic->ic_sae_pwe_valid = 0;
+            ic->ic_xflags &= ~IEEE80211_F_SAE_PWE;
+            ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+            return;
+        }
+        ni->ni_sae.sae_auth = ic->ic_sae_auth;
+        ic->ic_sae_pwe_valid = 1;
+        ic->ic_xflags |= IEEE80211_F_SAE_PWE;
+    } else {
+        explicit_bzero(ic->ic_sae_pwe, sizeof(ic->ic_sae_pwe));
+        ic->ic_sae_pwe_valid = 0;
+        ic->ic_xflags &= ~IEEE80211_F_SAE_PWE;
+    }
     
     ieee80211_node_newstate(selbs, IEEE80211_STA_BSS);
 #ifndef IEEE80211_STA_ONLY
@@ -1372,10 +1436,10 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
      * is usually less saturated.
      */
     if (selbs5 != NULL) {
-        XYLog("%s 5ghz ssid=%s mac=%s rssi=%d\n", __FUNCTION__, selbs5->ni_essid, ether_sprintf(selbs5->ni_bssid), selbs5->ni_rssi);
+        XYLog("%s 5ghz ssid_len=%d mac=..:%02x:%02x rssi=%d\n", __FUNCTION__, selbs5->ni_esslen, selbs5->ni_bssid[4], selbs5->ni_bssid[5], selbs5->ni_rssi);
     }
     if (selbs2 != NULL) {
-        XYLog("%s 2ghz ssid=%s mac=%s rssi=%d\n", __FUNCTION__, selbs2->ni_essid, ether_sprintf(selbs2->ni_bssid), selbs2->ni_rssi);
+        XYLog("%s 2ghz ssid_len=%d mac=..:%02x:%02x rssi=%d\n", __FUNCTION__, selbs2->ni_esslen, selbs2->ni_bssid[4], selbs2->ni_bssid[5], selbs2->ni_rssi);
     }
     if (selbs5 && (*ic->ic_node_checkrssi)(ic, selbs5))
         selbs = selbs5;
@@ -1590,14 +1654,26 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
     
     /* filter out unsupported AKMPs */
     ni->ni_rsnakms &= ic->ic_rsnakms;
-    /* prefer SHA-256 based AKMPs */
-    if ((ic->ic_flags & IEEE80211_F_PSK) && (ni->ni_rsnakms &
+    /*
+     * Prefer SAE when both ends support it: WPA3-Personal requires MFP and,
+     * for the H2E method we implement, a precomputed password token.
+     * Otherwise fall back to SHA-256/plain PSK as before.
+     */
+    if (ic->ic_wpa3 && (ni->ni_rsnakms & IEEE80211_AKM_SAE) &&
+        (ni->ni_rsnxecaps & IEEE80211_RSNXECAP_H2E) &&
+        ic->ic_sae_pt_valid &&
+        (ic->ic_caps & IEEE80211_C_MFP) &&
+        (ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC)) {
+        ni->ni_rsnakms = IEEE80211_AKM_SAE;
+    } else if ((ic->ic_flags & IEEE80211_F_PSK) && (ni->ni_rsnakms &
                                              (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK))) {
         /* AP supports PSK AKMP and a PSK is configured */
-        if (ni->ni_rsnakms & IEEE80211_AKM_SHA256_PSK)
+        if ((ni->ni_rsnakms & IEEE80211_AKM_SHA256_PSK) && (ic->ic_caps & IEEE80211_C_MFP))
             ni->ni_rsnakms = IEEE80211_AKM_SHA256_PSK;
-        else
+        else if (ni->ni_rsnakms & IEEE80211_AKM_PSK)
             ni->ni_rsnakms = IEEE80211_AKM_PSK;
+        else
+            ni->ni_rsnakms = IEEE80211_AKM_SHA256_PSK;
     } else {
         if (ni->ni_rsnakms & IEEE80211_AKM_SHA256_8021X)
             ni->ni_rsnakms = IEEE80211_AKM_SHA256_8021X;
@@ -1625,6 +1701,31 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
     if ((ic->ic_caps & IEEE80211_C_MFP) &&
         (ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC))
         ni->ni_flags |= IEEE80211_NODE_MFP;
+
+}
+
+/*
+ * WPA3-Personal is only used when the caller opted in with the -itlwmwpa3
+ * boot argument, the AP advertises SAE with mandatory PMF, and we have the
+ * material needed to derive the PWE (password token for H2E, password for
+ * the legacy method).
+ */
+int
+ieee80211_node_allow_wpa3(struct ieee80211com *ic,
+    const struct ieee80211_node *ni)
+{
+    if (!ic->ic_wpa3)
+        return 0;
+    if ((ic->ic_flags & IEEE80211_F_RSNON) == 0 ||
+        (ni->ni_rsnprotos & IEEE80211_PROTO_RSN) == 0 ||
+        (ni->ni_rsnxecaps & IEEE80211_RSNXECAP_H2E) == 0 ||
+        !ic->ic_sae_pt_valid ||
+        (ic->ic_caps & IEEE80211_C_MFP) == 0 ||
+        (ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC) == 0 ||
+        (ni->ni_rsnakms & IEEE80211_AKM_SAE) == 0)
+        return 0;
+
+    return 1;
 }
 
 int
@@ -2239,6 +2340,16 @@ ieee80211_clean_nodes(struct ieee80211com *ic, int cache_timeout)
         ni->ni_scangen = gen;
         if (ni->ni_refcnt > 0)
             continue;
+        /*
+         * Room for a new scan result must not cost the BSS a join is waiting
+         * to find: where more BSSs are heard than the cache holds, the lowest
+         * addresses were evicted before the scan ended, and the join never
+         * reached AUTH (#69, runmain). Only this make-room sweep is affected.
+         */
+        if (!cache_timeout && ic->ic_opmode == IEEE80211_M_STA &&
+            (ic->ic_flags & IEEE80211_F_DESBSSID) &&
+            IEEE80211_ADDR_EQ(ni->ni_bssid, ic->ic_des_bssid))
+            continue;
 #ifndef IEEE80211_STA_ONLY
         if ((ic->ic_opmode == IEEE80211_M_HOSTAP ||
              ic->ic_opmode == IEEE80211_M_IBSS) &&
@@ -2472,6 +2583,9 @@ void
 ieee80211_setup_vhtopmode(struct ieee80211_node *ni, const uint8_t *ie)
 {
     /* vht operation */
+    /* Short elements are refused here, so no caller can forget the check (audit P-V01). */
+    if (ie == NULL || ie[1] < sizeof(struct ieee80211_ie_vht_operation) - 2)
+        return;
     struct ieee80211_ie_vht_operation *op = (struct ieee80211_ie_vht_operation *)ie;
     ni->ni_vht_chanwidth = op->chan_width;
     ni->ni_vht_chan1 = op->center_freq_seg1_idx;
@@ -2501,6 +2615,9 @@ ieee80211_setup_vhtcaps(struct ieee80211com *ic, struct ieee80211_node *ni, cons
     
     uint32_t own_vhtcap = ic->ic_vhtcaps;
     uint32_t new_vhtcap = 0, peer_vhtcap;
+    /* Short elements are refused here, so no caller can forget the check (audit P-V01). */
+    if (ie == NULL || ie[1] < sizeof(struct ieee80211_ie_vhtcap) - 2)
+        return;
     /* vht capability */
     peer_vhtcap = le32dec(ie + 2);
     /* suppmcs */
@@ -2786,50 +2903,64 @@ ieee80211_clear_vhtcaps(struct ieee80211_node *ni)
 }
 #endif
 
-void
+int
 ieee80211_setup_hecaps(struct ieee80211_node *ni, const uint8_t *data,
-                       uint8_t len)
+    uint8_t len)
 {
-    struct ieee80211_he_cap_elem *he_cap_ie_elem = (struct ieee80211_he_cap_elem *)data;
-    uint8_t mcs_nss_size, he_ppe_size, he_total_size;
-    
-    mcs_nss_size = ieee80211_he_mcs_nss_size(he_cap_ie_elem);
-    he_ppe_size =
-        ieee80211_he_ppe_size(data[sizeof(ni->ni_he_cap_elem) +
-                        mcs_nss_size],
-                      he_cap_ie_elem->phy_cap_info);
-    he_total_size = sizeof(ni->ni_he_cap_elem) + mcs_nss_size +
-            he_ppe_size;
-    
-    if (len < he_total_size)
-        return;
-    
-    memcpy(&ni->ni_he_cap_elem, data, sizeof(ni->ni_he_cap_elem));
-    
-    /* HE Tx/Rx HE MCS NSS Support Field */
-    memcpy(&ni->ni_he_mcs_nss_supp,
-           &data[sizeof(ni->ni_he_cap_elem)], mcs_nss_size);
-    
-    /* Check if there are (optional) PPE Thresholds */
-    if (ni->ni_he_cap_elem.phy_cap_info[6] &
-        IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT)
-        memcpy(ni->ni_ppe_thres,
-               &data[sizeof(ni->ni_he_cap_elem) + mcs_nss_size],
-               he_ppe_size);
+    ni->ni_flags &= ~IEEE80211_NODE_HECAP;
+    memset(&ni->ni_he_cap_elem, 0, sizeof(ni->ni_he_cap_elem));
+    memset(&ni->ni_he_mcs_nss_supp, 0xff, sizeof(ni->ni_he_mcs_nss_supp));
+    memset(ni->ni_ppe_thres, 0, sizeof(ni->ni_ppe_thres));
+    if (len < sizeof(ni->ni_he_cap_elem))
+        return 0;
+    const struct ieee80211_he_cap_elem *cap =
+        (const struct ieee80211_he_cap_elem *)data;
+    unsigned mcs_size = ieee80211_he_mcs_nss_size(cap);
+    unsigned fixed = sizeof(*cap) + mcs_size;
+    if (len < fixed)
+        return 0;
+    unsigned ppe_size = 0;
+    if (cap->phy_cap_info[6] & IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT) {
+        if (len == fixed)
+            return 0;
+        ppe_size = ieee80211_he_ppe_size(data[fixed], cap->phy_cap_info);
+        if (ppe_size > sizeof(ni->ni_ppe_thres) || len < fixed + ppe_size)
+            return 0;
+    }
+    memcpy(&ni->ni_he_cap_elem, cap, sizeof(*cap));
+    const uint8_t *mcs = data + sizeof(*cap);
+    memcpy(&ni->ni_he_mcs_nss_supp.rx_mcs_80, mcs, 4);
+    mcs += 4;
+    if (cap->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) {
+        memcpy(&ni->ni_he_mcs_nss_supp.rx_mcs_160, mcs, 4);
+        mcs += 4;
+    }
+    if (cap->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G)
+        memcpy(&ni->ni_he_mcs_nss_supp.rx_mcs_80p80, mcs, 4);
+    memcpy(ni->ni_ppe_thres, data + fixed, ppe_size);
+    ni->ni_flags |= IEEE80211_NODE_HECAP;
+    return 1;
 }
 
 int
-ieee80211_setup_heop(struct ieee80211_node *ni, const uint8_t *data,
-                     uint8_t len)
+ieee80211_setup_heop(struct ieee80211_node *ni, const uint8_t *data, uint8_t len)
 {
-    struct ieee80211_he_operation *he_op_ie = (struct ieee80211_he_operation *)data;
-    
-    ni->ni_he_oper_params = le32toh(he_op_ie->he_oper_params);
-    ni->ni_he_oper_nss_set = le16toh(he_op_ie->he_mcs_nss_set);
-    bzero(&ni->ni_he_optional, sizeof(ni->ni_he_optional));
-    if (len > __offsetof(struct ieee80211_he_operation, optional)) {
-        memcpy(ni->ni_he_optional, he_op_ie->optional, min(sizeof(ni->ni_he_optional), len - __offsetof(struct ieee80211_he_operation, optional)));
-    }
+    ni->ni_flags &= ~IEEE80211_NODE_HEOP;
+    ni->ni_he_oper_params = 0;
+    ni->ni_he_oper_nss_set = 0xffff;
+    memset(ni->ni_he_optional, 0, sizeof(ni->ni_he_optional));
+    if (len < sizeof(struct ieee80211_he_operation))
+        return 0;
+    /* The size helper includes the extension ID; len excludes it. */
+    unsigned size = ieee80211_he_oper_size(data) - 1;
+    if (len < size)
+        return 0;
+    const struct ieee80211_he_operation *op =
+        (const struct ieee80211_he_operation *)data;
+    ni->ni_he_oper_params = le32toh(op->he_oper_params);
+    ni->ni_he_oper_nss_set = le16toh(op->he_mcs_nss_set);
+    memcpy(ni->ni_he_optional, op->optional, size - sizeof(*op));
+    ni->ni_flags |= IEEE80211_NODE_HEOP;
     return 1;
 }
 
