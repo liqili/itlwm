@@ -528,6 +528,18 @@ static void requests()
     CHECK(r.set(APPLE80211_IOC_AWDL_PRESENCE_MODE, &presence) == kIOReturnSuccess);
     CHECK(r.get(APPLE80211_IOC_AWDL_PRESENCE_MODE, &presenceBack) == kIOReturnSuccess && presenceBack.mode == 4);
 
+    // HT and VHT capabilities: 13.7.8 builds TLV 7 from the HT answer, and wifip2pd refuses a TLV 7 with no MCS map
+    // (AWDLCapabilities.hpp). Answered by awdl0 itself, not the controller's stub.
+    apple80211_ht_capability ht;
+    memset(&ht, 0xee, sizeof(ht));
+    CHECK(r.get(APPLE80211_IOC_HT_CAPABILITY, &ht) == kIOReturnSuccess && ht.version == APPLE80211_VERSION &&
+          ht.hc_id == 45 && ht.hc_len == 26 && ht.hc_cap == 0x006f && ht.hc_param == 0x1b &&
+          ht.hc_mcsset[0] == 0xff && ht.hc_mcsset[1] == 0xff && ht.hc_mcsset[2] == 0 && ht.hc_antenna == 0);
+    apple80211_vht_capability vht;
+    memset(&vht, 0xee, sizeof(vht));
+    CHECK(r.get(APPLE80211_IOC_VHT_CAPABILITY, &vht) == kIOReturnSuccess && vht.version == APPLE80211_VERSION &&
+          reinterpret_cast<const uint8_t *>(&vht)[4] == 191 && reinterpret_cast<const uint8_t *>(&vht)[5] == 12 &&
+          reinterpret_cast<const uint8_t *>(&vht)[10] == 0xfa && reinterpret_cast<const uint8_t *>(&vht)[19] == 0);
 
     // macOS's own election choice (ELECTION_PARAMS 155, ADVERTISERS 229), published to the HAL as a versioned copy.
     uint8_t electionParams[0x38] = {}, advertisers[0x2c] = {};
@@ -1468,6 +1480,208 @@ static void fuzz()
     printf("  fuzz: %u mutated requests, action frames, data frames, outputs, pops and sync frames (3 seeds)\n", cases);
 }
 
+// ---- The peer's view: 13.7.8's peer manager builds TLVs 7 and 17 of the template from awdl0's HT and VHT answers,
+// and an Apple peer's wifip2pd parses every TLV of each of our action frames its kernel forwards (event 48). A frame
+// it can't parse is dropped, and the sender never becomes a peer: wifip2pd posts no presence for it, and that
+// peer's kernel drops all the sender's data (IO80211AWDLPeer::inputPacket, "could not be stashed").
+
+// 13.7.8's IO80211AWDLPeerManager::configure, run at each AWDL enable, as far as TLVs 7 and 17 go.
+// IO80211PeerManager::getHtCapabilityIE keeps the 28 bytes from hc_id at +380 and sets +408 to the index of the last
+// nonzero one, plus one. IO80211AWDLPeerManager::buildEnhDataRateTlv writes two zero bytes, then +408 bytes from +382
+// (hc_cap on). getVHtCapabilityIE keeps the 14 bytes after the version, which TLV 17 carries.
+struct LegacyRateTLVs {
+    uint8_t ht[2 + 28];
+    size_t htLength;
+    uint8_t vht[14];
+};
+static LegacyRateTLVs legacyConfigure(Rig &r)
+{
+    LegacyRateTLVs out = {};
+    apple80211_ht_capability ht;
+    memset(&ht, 0xee, sizeof(ht));
+    CHECK(r.get(APPLE80211_IOC_HT_CAPABILITY, &ht) == kIOReturnSuccess);
+    uint8_t kept[30] = {};   // +380 on: the 28 bytes, then +408 itself, which a full count copies too
+    memcpy(kept, reinterpret_cast<const uint8_t *>(&ht) + 4, 28);
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < 28; ++i)
+        if (kept[i])
+            count = i + 1;
+    kept[28] = uint8_t(count);
+    memcpy(out.ht + 2, kept + 2, count);
+    out.htLength = 2 + count;
+    apple80211_vht_capability vht;
+    memset(&vht, 0xee, sizeof(vht));
+    CHECK(r.get(APPLE80211_IOC_VHT_CAPABILITY, &vht) == kIOReturnSuccess);
+    memcpy(out.vht, reinterpret_cast<const uint8_t *>(&vht) + 4, 14);
+    return out;
+}
+
+// macOS's template in the order the iMac received it (2026-12-06): data path state (12), HT (7), sync tree (20), VHT
+// (17), version (21), service parameters (6). With `election`, the master indication: the same and an election (24).
+static size_t legacyTemplate(uint8_t *out, const LegacyRateTLVs &rates, bool election = false)
+{
+    size_t n = 0;
+    auto tlv = [&](uint8_t type, const uint8_t *value, size_t length) {
+        out[n++] = type; out[n++] = uint8_t(length); out[n++] = uint8_t(length >> 8);
+        memcpy(out + n, value, length);
+        n += length;
+    };
+    uint8_t fill[48];
+    memset(fill, 0x0c, sizeof(fill));
+    tlv(12, fill, 47);
+    tlv(7, rates.ht, rates.htLength);
+    tlv(20, kMac, 6);
+    tlv(17, rates.vht, sizeof(rates.vht));
+    const uint8_t version[2] = {0x3e, 8};
+    tlv(21, version, 2);
+    memset(fill, 0, sizeof(fill));
+    tlv(6, fill, 9);
+    if (election) {
+        memset(fill, 0x18, sizeof(fill));
+        tlv(24, fill, 40);
+    }
+    return n;
+}
+
+// An Apple peer's wifip2pd on the TLVs of one of our action frames (CoreP2P/IO80211Driver.swift, event 48), for the
+// fields our capability answers decide. Its types, from wifip2pd's Swift field metadata (22H730): TLV 7 is {junk:
+// UInt16, info: UInt16, ampduParameters: UInt8, mcs: Data}; TLV 17 is a VHT Capabilities element, {info: UInt32,
+// rxMCSMap, rxHighLGIRate, txMCSMap, txHighLGIRate: UInt16}. That the MCS map can't be empty is what hardware showed,
+// not read from wifip2pd's code: an iMac logged "Failed to parse event[48]" for every frame whose TLV 7 ended at the
+// A-MPDU byte (kCapturedRefused below, 2026-12-06), and AirDrop worked once TLV 7 carried the map.
+enum class PeerParse { Accepted, BrokenTLV, HtNoMcs, VhtShort };
+static PeerParse wifip2pdParse(const uint8_t *p, size_t length)
+{
+    for (size_t offset = 0; offset < length;) {
+        if (length - offset < 3)
+            return PeerParse::BrokenTLV;
+        const size_t count = ItlAWDL::read16(p + offset + 1);
+        if (count > length - offset - 3)
+            return PeerParse::BrokenTLV;
+        const uint8_t *value = p + offset + 3;
+        if (p[offset] == 7 && count < 2 + 2 + 1 + 1)
+            return PeerParse::HtNoMcs;
+        if (p[offset] == 17 && (count < 2 + 12 || value[0] != 191 || value[1] < 12))
+            return PeerParse::VhtShort;
+        offset += 3 + count;
+    }
+    return PeerParse::Accepted;
+}
+// A TLV's value in a TLV stream; nullptr if it isn't there.
+static const uint8_t *findTLV(const uint8_t *p, size_t length, uint8_t type, size_t *count)
+{
+    for (size_t offset = 0; offset + 3 <= length;) {
+        const size_t n = ItlAWDL::read16(p + offset + 1);
+        if (offset + 3 + n > length)
+            return nullptr;
+        if (p[offset] == type) {
+            *count = n;
+            return p + offset + 3;
+        }
+        offset += 3 + n;
+    }
+    return nullptr;
+}
+
+// One of the X1C8's action frames that the iMac refused on 2026-12-06 (body from the category byte, as event 48
+// carried it after its 72-byte header), with the X1C8's AWDL address replaced by kMac. Its TLV 7 is 00 00 62 00 00.
+static const uint8_t kCapturedRefused[] =
+    "\x7f\x00\x17\xf2\x08\x10\x00\x00\x53\x18\x50\x6c\x2f\x18\x50\x6c\x04\x49\x00\x2c\x3a\x00\x2c\x00\x10\x00\x6e\x00\x00\x18\x10\x00\x10\x00\x0a\x00\x03\x03\x03\x03\x0a\x11\x22\x33\x44\x55\x04\x00"
+    "\x40\xb1\x00\x00\x0f\x01\x00\x03\xff\xff\x1b\x2c\x00\x00\x1b\x2c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1b\x2c\x1b\x2c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x15\x00\x00"
+    "\x00\x00\x00\x00\x0a\x11\x22\x33\x44\x55\x18\x02\x00\x00\x18\x02\x00\x00\x00\x00\x12\x29\x00\x0f\x03\x00\x03\xff\xff\x2c\x80\x00\x00\x2c\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x2c"
+    "\x80\x2c\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06\x09\x00\x00\x00\x00\x38\x00\x00\x00\x00\x00\x18\x28\x00\x0a\x11\x22\x33\x44\x55\x0a\x11\x22\x33\x44\x55\xe6\x01\x00\x00\x00"
+    "\x00\x00\x00\x18\x02\x00\x00\x18\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe6\x01\x00\x00\x0c\x2f\x00\x23\x9f\x44\x45\x00\x03\x00\x00\x00\x00\x00\x00\x00\x28\x00\x0a\x11\x22\x33\x44\x55\x04"
+    "\x00\x00\x00\x00\x00\x2d\x00\x00\x00\xe6\x01\x00\x00\x79\xb2\x16\x00\x00\xb1\x00\x00\x7f\x03\x00\x00\x07\x05\x00\x00\x00\x62\x00\x00\x11\x0e\x00\xbf\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    "\x00\x00\x15\x02\x00\x71\x01\x14\x06\x00\x0a\x11\x22\x33\x44\x55";
+
+static void hexLine(char *out, size_t size, const uint8_t *p, size_t n)
+{
+    out[0] = 0;
+    for (size_t i = 0, used = 0; i < n && used + 4 <= size; ++i)
+        used += size_t(snprintf(out + used, size - used, i ? " %02x" : "%02x", p[i]));
+}
+
+static void peerParse(bool oneStream)
+{
+    // The model against the real refusal: the captured frame is refused for its TLV 7 alone. With that TLV
+    // replaced by the one the fixed answer gives, the same frame is accepted.
+    {
+        const uint8_t *tlvs = kCapturedRefused + 16;
+        const size_t length = sizeof(kCapturedRefused) - 1 - 16;
+        size_t count = 0;
+        const uint8_t *ht = findTLV(tlvs, length, 7, &count);
+        const uint8_t refusedHt[] = {0, 0, 0x62, 0, 0};
+        CHECK(ht && count == sizeof(refusedHt) && !memcmp(ht, refusedHt, count));
+        CHECK(wifip2pdParse(tlvs, length) == PeerParse::HtNoMcs);
+        uint8_t patched[512];
+        const size_t before = size_t(ht - 3 - tlvs), after = length - before - 3 - count;
+        const uint8_t fixedHt[] = {7, 9, 0, 0, 0, 0x6f, 0, 0x1b, 0xff, 0xff, 0, 0};
+        memcpy(patched, tlvs, before);
+        memcpy(patched + before, fixedHt, sizeof(fixedHt));
+        memcpy(patched + before + sizeof(fixedHt), ht + count, after);
+        CHECK(wifip2pdParse(patched, before + sizeof(fixedHt) + after) == PeerParse::Accepted);
+    }
+
+    Rig r;
+    if (oneStream)
+        r.controller->fHalService->ic.ic_sup_mcs[1] = 0;
+    CHECK(r.create() == kIOReturnSuccess);
+    apple80211_awdl_sync_params params = {1, 16, 16, 3, 110, 0};
+    CHECK(r.set(APPLE80211_IOC_AWDL_SYNC_PARAMS, &params) == kIOReturnSuccess);
+    const LegacyRateTLVs rates = legacyConfigure(r);
+    uint8_t tlvs[256], mi[256];
+    const size_t tlvLength = legacyTemplate(tlvs, rates), miLength = legacyTemplate(mi, rates, true);
+    apple80211_awdl_sync_frame_template t = {1, uint32_t(tlvLength), kernelCopy(tlvs, tlvLength)};
+    CHECK(r.set(APPLE80211_IOC_AWDL_SYNC_FRAME_TEMPLATE, &t) == kIOReturnSuccess);
+    apple80211_awdl_oob_request oob;
+    oobRequest(&oob, nullptr, kernelCopy(mi, miLength), uint16_t(miLength));
+    CHECK(r.set(APPLE80211_IOC_AWDL_OOB_AUTO_REQUEST, &oob) == kIOReturnSuccess);
+
+#if defined(ITL_MODEL_OLD_HT_ANSWER)
+    // awdl0 before it answered HT and VHT itself: the controller's answers, as the X1C8 sent them.
+    const uint8_t wantHt[] = {0, 0, 0x62, 0, 0};
+    const uint8_t wantVht[14] = {191, 12};
+    const PeerParse want = PeerParse::HtNoMcs;
+#else
+    const uint8_t wantHt2[] = {0, 0, 0x6f, 0, 0x1b, 0xff, 0xff, 0, 0}, wantHt1[] = {0, 0, 0x6f, 0, 0x1b, 0xff, 0, 0};
+    const uint8_t *wantHt = oneStream ? wantHt1 : wantHt2;
+    const uint8_t s = oneStream ? 0xfe : 0xfa;
+    const uint8_t wantVht[14] = {191, 12, 0x30, 0x00, 0x80, 0x03, s, 0xff, 0, 0, s, 0xff, 0, 0};
+    const PeerParse want = PeerParse::Accepted;
+#endif
+    const size_t wantHtLength = oneStream && want == PeerParse::Accepted ? 8 : want == PeerParse::Accepted ? 9 : 5;
+    const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    unsigned frames = 0, mifs = 0, matching = 0;
+    char htText[64] = "", vhtText[64] = "";
+    for (unsigned i = 0; i < 6; ++i) {
+        mbuf_t m = syncFrame(r, 2000 + i);
+        uint32_t types[8] = {};
+        const auto decoded = parseSync(m, broadcast, types);
+        const auto *f = static_cast<const uint8_t *>(mbuf_data(m));
+        const size_t length = mbuf_len(m);
+        size_t htCount = 0, vhtCount = 0;
+        const uint8_t *ht = findTLV(f + 40, length - 40, 7, &htCount);
+        const uint8_t *vht = findTLV(f + 40, length - 40, 17, &vhtCount);
+        // macOS's TLVs go out as the peer manager built them: one TLV 7 (ours isn't added next to it) and TLV 17.
+        CHECK(ht && htCount == wantHtLength && !memcmp(ht, wantHt, htCount));
+        CHECK(findTLV(ht + htCount, size_t(f + length - (ht + htCount)), 7, &htCount) == nullptr);
+        CHECK(vht && vhtCount == 14 && !memcmp(vht, wantVht, 14));
+        hexLine(htText, sizeof(htText), ht, wantHtLength);
+        hexLine(vhtText, sizeof(vhtText), vht, 14);
+        if (wifip2pdParse(f + 40, length - 40) == want)
+            ++matching;
+        mifs += decoded.subtype == 3 && itlAWDLLastBuildMI;
+        ++frames;
+        mbuf_freem(m);
+    }
+    CHECK(matching == frames && mifs > 0 && mifs < frames);
+    r.finish();
+    printf("  peer, %s: TLV 7 %s, TLV 17 %s: wifip2pd %s %u of %u frames (MIFs and PSFs)\n",
+           oneStream ? "one stream" : "two streams", htText, vhtText,
+           want == PeerParse::Accepted ? "accepts" : "refuses (the iMac's \"Failed to parse event[48]\")",
+           matching, frames);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -1499,6 +1713,10 @@ int main(int argc, char **argv)
     } else if (scenario == "awstart") {
         Model::bootArgs = {"-itlawstart"};
         availabilityWindows();
+    } else if (scenario == "peer") {
+        peerParse(false);
+    } else if (scenario == "peer1") {
+        peerParse(true);
     } else if (scenario == "fuzz") {
         Model::bootArgs = {"-itlawdlumi"};
         fuzz();

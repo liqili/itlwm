@@ -18,6 +18,10 @@
 #include <AWDLDataPayload.hpp>
 #include <AWDLDataFrame.hpp>
 #include <AWDLObservation.hpp>
+#include <AWDLCapabilities.hpp>
+
+static_assert(sizeof(apple80211_ht_capability) == ItlAWDL::kHtCapabilitySize, "13.7.8's HT capability layout");
+static_assert(sizeof(apple80211_vht_capability) == ItlAWDL::kVhtCapabilitySize, "13.7.8's VHT capability layout");
 
 #ifndef ITL_FORBIDDEN_BUILD
 #define ITL_FORBIDDEN_BUILD "unmarked"
@@ -112,9 +116,9 @@ static uint32_t itlLegacyMiContentHashOf(const uint8_t *tlvs, size_t length)
     return h;
 }
 
-// Two HT streams in our TLV 7 only with -itlawdlcaps and a card known to have two (as itlAWDLTwoStreams).
+// -itlawdlcaps without -itlawdlcapshtonly: two HT streams and VHT, on a card not known to have one stream.
 static volatile int gLegacyCardStreams;
-static bool itlLegacyTwoStreams()
+static bool itlLegacyCaps()
 {
     static int cached = -1;
     if (cached < 0) {
@@ -122,7 +126,13 @@ static bool itlLegacyTwoStreams()
         cached = itlAWDLBuildAllowed() && itlAWDLFlag("-itlawdlcaps") &&
             !PE_parse_boot_argn("-itlawdlcapshtonly", &dummy, sizeof(dummy)) ? 1 : 0;
     }
-    return cached == 1 && gLegacyCardStreams != 1;
+    return cached == 1;
+}
+
+// Two HT streams in TLV 7, ours and macOS's alike (as itlAWDLTwoStreams).
+static bool itlLegacyTwoStreams()
+{
+    return itlLegacyCaps() && gLegacyCardStreams != 1;
 }
 
 // A pointer the peer manager hands us inside a request: only ever a kernel buffer.
@@ -433,6 +443,16 @@ IOReturn ItlAWDLLegacyInterface::handleGet(int request, void *data)
         }
         case APPLE80211_IOC_PEER_CACHE_MAXIMUM_SIZE:
             return unsupported("getPEER_CACHE_MAXIMUM_SIZE");   // IO80211's default (8) then applies
+        case APPLE80211_IOC_HT_CAPABILITY:
+            // IO80211AWDLPeerManager::configure asks at each AWDL enable and builds TLV 7 from the answer
+            // (AWDLCapabilities.hpp): always answered, since the controller's answer made peers refuse our frames.
+            ItlAWDL::fillHtCapability(static_cast<uint8_t *>(data), APPLE80211_VERSION, itlLegacyTwoStreams());
+            return kIOReturnSuccess;
+        case APPLE80211_IOC_VHT_CAPABILITY:
+            if (!itlLegacyCaps())
+                return (IOReturn)-1;   // the controller's answer
+            ItlAWDL::fillVhtCapability(static_cast<uint8_t *>(data), APPLE80211_VERSION, gLegacyCardStreams != 1);
+            return kIOReturnSuccess;
         default:
             return (IOReturn)-1;
     }

@@ -25,7 +25,7 @@ Every macOS has its own kext. Build the one for your version (see [Building](#bu
 | Sequoia 15.2 and newer | `sequoia` | none | Yes, on the builds in the allow-list |
 | Sonoma 14.4 and newer | `sonoma` | AirportItlwm-Sonoma14.4 | Test build (one user report on an AX200) |
 | Sonoma 14.0 to 14.3 | `sonoma14.0` | AirportItlwm-Sonoma14.0 | No: normal Wi-Fi |
-| Ventura 13.7.8 (22H730) | `ventura` | AirportItlwm-Ventura | Test build, not yet run on hardware ([Ventura](#ventura-1378)) |
+| Ventura 13.7.8 (22H730) | `ventura` | AirportItlwm-Ventura | Test build, AirDrop to an iMac works on one AX201 ([Ventura](#ventura-1378)) |
 | Ventura, other 13.x builds | `ventura` | AirportItlwm-Ventura | No: normal Wi-Fi |
 | Monterey and older | `monterey`, `bigsur`, `catalina`, `mojave`, `highsierra` | as before | No: normal Wi-Fi |
 | Any (HeliPort) | `itlwm` | itlwm | No |
@@ -92,10 +92,10 @@ That row is the fix. All other cases match the AX210. The test fails if the fix 
 
 ## Ventura 13.7.8
 
-**Test build, not yet run on hardware.** On 13.7.8 (22H730) the `ventura` kext creates `awdl0` and runs the same
-AirDrop listener, scheduler and frame code as Sonoma and later. Everything was checked offline against 13.7.8's
-kernel collection: the kext's imports resolve, and the new interface class matches all 320 of
-`IO80211P2PInterface`'s virtual slots. No AirDrop transfer has been tried yet. Boot it from a USB stick, and report
+**Test build.** On 13.7.8 (22H730) the `ventura` kext creates `awdl0` and runs the same AirDrop listener,
+scheduler and frame code as Sonoma and later. On an X1 Carbon Gen 8 (AX201) booted from a USB stick, AirDrop to an
+iMac on 13.7.8 works. It was also checked offline against 13.7.8's kernel collection: the kext's imports resolve,
+and the new interface class matches all 320 of `IO80211P2PInterface`'s virtual slots. On other machines, report
 what the `ItlwmAWDL…` properties in the I/O Registry and
 `/usr/bin/log show --last boot --predicate 'eventMessage CONTAINS "AirportItlwm"'` say.
 
@@ -111,6 +111,10 @@ Ventura's AWDL stack is an older design than the one the Sonoma+ code plugs into
   and secondary master channels, the election values, the master indication and unicast MI, and the presence mode.
   `setPEER_CACHE_CONTROL` and `getPEER_CACHE_MAXIMUM_SIZE` return unsupported, so IO80211's default cache (8 peers)
   applies.
+- **HT and VHT capabilities.** `awdl0` answers them with Sonoma's values (two HT streams and VHT MCS 0–9 on two
+  streams; one stream on a one-stream card). 13.7.8's peer manager builds TLV 7 of every AWDL frame from the HT
+  answer. The controller's older answer had no MCS set, so TLV 7 ended without the MCS map. Peers' `wifip2pd` logged
+  "Failed to parse event[48]" for each of our frames, never posted us as a peer, and their kernel dropped our data.
 - **Frames.** Received AWDL action frames go to the peer manager through `bpfTapInput(m, 12, metadata, 72)`, as
   Broadcom's driver delivers them. Sync frames are built from the template macOS stored, with the same code as
   Sonoma's.
@@ -131,8 +135,8 @@ Ventura's AWDL stack is an older design than the one the Sonoma+ code plugs into
 
 Not known yet, and the first things to look at on hardware:
 
-- Whether the peer manager accepts the frames: `ItlwmAWDLLegacyCounters` counts what was handed to it and what
-  failed.
+- Other cards and peers: only an AX201 sending to an iMac has been tried. `ItlwmAWDLLegacyCounters` counts what
+  was handed to the peer manager and what failed.
 - The availability-window events use Sonoma's payload sizes; Ventura's weren't checked.
 - BTLEAdvFixup's Ventura patterns cover advertising, scanning, the random address, extended connections and the
   duplicate filter. They match 13.7.8's `bluetoothd` (`tests/btleadv_patterns.py --target ventura`), but
