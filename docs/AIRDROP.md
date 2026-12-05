@@ -147,6 +147,11 @@ python3 tools/build.py --target tahoe --out build/tahoe
 `itlwm/firmware`. The Xcode project builds the same sources for its targets (`tests/xcode_sources.py` checks that).
 It has no Sequoia or Tahoe target, so use `tools/build.py` for those.
 
+Each push to the `awdl-airdrop` branch is built in GitHub Actions
+([airdrop-branch.yml](../.github/workflows/airdrop-branch.yml)), and the workflow can also be run by hand on any
+branch. Each run has one artifact per macOS (Ventura, Sonoma, Sequoia, Tahoe) holding `AirportItlwm.kext` and
+`BTLEAdvFixup.kext`, kept 30 days. Nothing is published: the releases are `main.yml`'s, on `master`.
+
 ## Tests
 
 ```bash
