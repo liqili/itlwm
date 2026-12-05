@@ -75,6 +75,7 @@ void itlAWDLFrameDumpTx(const uint8_t *frame, size_t length, uint64_t)
     CHECK(frame && length >= 24);
     ++Hal::frameDumps;
 }
+volatile uint32_t itlAWDLAwStartFollowing;   // set by the HAL's itlAWDLAwStart: 1 when it synced to a peer
 bool itlAWDLAwStart(uint8_t *out36, uint64_t *nextInUS)
 {
     ++Hal::awStartCalls;
@@ -248,6 +249,18 @@ static size_t ethernet(uint8_t *out, const uint8_t *to, const uint8_t *from, siz
         ip[40 + i] = uint8_t(i * 7 + id);
     ip[40] = id;
     return 14 + 40 + payload;
+}
+// The same packet as 13.7.8's IO80211 hands it to awdl0 (IO80211AWDLPeerManager::addAwdlSnapHeader): an 802.3 frame
+// with the AWDL LLC header on, 16 bytes longer.
+static size_t withAwdlHeader(uint8_t *out, const uint8_t *eth, size_t length, uint16_t sequence)
+{
+    memcpy(out, eth, 12);
+    put16be(out + 12, uint16_t(length - 14 + 16));
+    const uint8_t llc[14] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00, 3, 4, 0, 0,
+                             uint8_t(sequence), uint8_t(sequence >> 8)};
+    memcpy(out + 14, llc, sizeof(llc));
+    memcpy(out + 28, eth + 12, length - 12);   // the ethertype, then the packet
+    return length + 16;
 }
 // The AWDL data frame a peer sends for `eth`, byte by byte from the wire layout (seemoo-lab/owl), not from the
 // driver's builder; four FCS bytes after it. qos: a QoS data header (26 bytes). outer: the extra LLC header peers
@@ -514,6 +527,7 @@ static void requests()
     apple80211_awdl_presence_mode presence = {1, 4}, presenceBack = {};
     CHECK(r.set(APPLE80211_IOC_AWDL_PRESENCE_MODE, &presence) == kIOReturnSuccess);
     CHECK(r.get(APPLE80211_IOC_AWDL_PRESENCE_MODE, &presenceBack) == kIOReturnSuccess && presenceBack.mode == 4);
+
 
     // macOS's own election choice (ELECTION_PARAMS 155, ADVERTISERS 229), published to the HAL as a versioned copy.
     uint8_t electionParams[0x38] = {}, advertisers[0x2c] = {};
@@ -813,6 +827,26 @@ static void transmit()
         ipv4[12] = 0x08; ipv4[13] = 0x00;
         send(a, ipv4, sizeof(ipv4), 1, 0);
         CHECK(itlAWDLBuildTransmit(r.controller, &out) == kIOReturnNotFound && !itlAWDLTransmitQueued(r.controller));
+        // 13.7.8 hands packets over with its AWDL header on: it comes off, and the frame on the air carries the packet
+        // as from an Ethernet frame. The largest (awdl0's MTU, 1484) is 1514 bytes that way.
+        uint8_t framed[1600], largest[1600];
+        size_t framedLength = withAwdlHeader(framed, eth[4], ethLength[4], 77);
+        send(a, framed, framedLength, 2, 0);
+        CHECK(itlAWDLBuildTransmit(r.controller, &out) == kIOReturnSuccess &&
+              unwrap(out) == std::vector<uint8_t>(eth[4], eth[4] + ethLength[4]));
+        mbuf_freem(out); out = nullptr;
+        const size_t largestLength = ethernet(largest, kPeer, kMac, 1444, 8);
+        framedLength = withAwdlHeader(framed, largest, largestLength, 78);
+        CHECK(framedLength == 1514);
+        send(a, framed, framedLength, 3, 0);
+        CHECK(itlAWDLBuildTransmit(r.controller, &out) == kIOReturnSuccess &&
+              unwrap(out) == std::vector<uint8_t>(largest, largest + largestLength));
+        mbuf_freem(out); out = nullptr;
+        // A length that doesn't match isn't taken for that header: refused when popped, as any other non-IPv6 frame.
+        framedLength = withAwdlHeader(framed, eth[4], ethLength[4], 79);
+        framed[13] ^= 1;
+        send(a, framed, framedLength, 1, 0);
+        CHECK(itlAWDLBuildTransmit(r.controller, &out) == kIOReturnNotFound && !itlAWDLTransmitQueued(r.controller));
         // No mbuf for the frame: the packet stays queued.
         send(a, eth[5], ethLength[5], 1, 0);
         Model::failMbufAfter = 0;
@@ -831,11 +865,45 @@ static void transmit()
         }
         CHECK(!itlAWDLServiceTransmit(r.controller));
         const std::string counters = a->property("ItlwmAWDLLegacyCounters");
-        // 4107 offered (the null packet isn't one): 4104 queued, 2 too short or long and 1 past the full queue
-        // dropped on arrival, the IPv4 one dropped when popped; one frame parked and one went past it.
-        CHECK(counters.find("tx offered 4107 accepted 4104 popped 4104 dropped 4 parked 1 (peak 1, table full 0) "
+        // 4110 offered (the null packet isn't one): 4107 queued, 2 too short or long and 1 past the full queue
+        // dropped on arrival, the IPv4 one and the bad 802.3 one dropped when popped; one frame parked and one went
+        // past it.
+        CHECK(counters.find("tx offered 4110 accepted 4107 popped 4107 dropped 5 parked 1 (peak 1, table full 0) "
                             "passed 1;") == 0);
         CHECK(counters.find("outside gate 1;") != std::string::npos);
+        // Of the queued frames, the IPv4 one and the 802.3 one with the wrong length were refused when popped.
+        CHECK(a->property("ItlwmAWDLTxCheck") ==
+              "AWDL header taken off 2; will refuse: short 0, not IPv6 2 (last type 0x009d), no destination 0, "
+              "bad IPv6 length 0; address from macOS's frames no (taken 0 times)");
+        // macOS's frames come from an address IO80211's copy doesn't have (on 13.7.8 getInterfaceAddress reads
+        // IOMACAddress, the frames carry the ifnet's): the driver takes theirs, so they go out rather than all being
+        // refused, and keeps it while IO80211's address stays the same.
+        const uint8_t lladdr[6] = {0x0a, 0x50, 0x11, 0x70, 0x9b, 0xe3};
+        uint8_t moved[1600];
+        const size_t movedLength = ethernet(moved, kPeer, lladdr, 100, 9);
+        send(a, moved, movedLength, 1, 0);
+        CHECK(itlAWDLServiceTransmit(r.controller));   // the HAL's tick reads IO80211's address: unchanged
+        CHECK(itlAWDLBuildTransmit(r.controller, &out) == kIOReturnSuccess);
+        CHECK(!memcmp(static_cast<uint8_t *>(mbuf_data(out)) + 10, lladdr, 6) && unwrap(out) ==
+              std::vector<uint8_t>(moved, moved + movedLength));
+        mbuf_freem(out); out = nullptr;
+        CHECK(!itlAWDLServiceTransmit(r.controller));
+        CHECK(a->property("ItlwmAWDLTxCheck").find("address from macOS's frames yes (taken 1 times)") !=
+              std::string::npos);
+        // IO80211's address changes (wifip2pd gave awdl0 a new one): from the next tick that is awdl0's address
+        // again, and macOS's frames from it aren't taken as a change.
+        const uint8_t next[6] = {0x0a, 0x99, 0x88, 0x77, 0x66, 0x55};
+        memcpy(a->address, next, 6);
+        CHECK(!itlAWDLServiceTransmit(r.controller));
+        uint8_t fresh[1600];
+        const size_t freshLength = ethernet(fresh, kPeer, next, 100, 10);
+        send(a, fresh, freshLength, 1, 0);
+        CHECK(itlAWDLBuildTransmit(r.controller, &out) == kIOReturnSuccess);
+        CHECK(!memcmp(static_cast<uint8_t *>(mbuf_data(out)) + 10, next, 6));
+        mbuf_freem(out); out = nullptr;
+        CHECK(!itlAWDLServiceTransmit(r.controller));
+        CHECK(a->property("ItlwmAWDLTxCheck").find("address from macOS's frames no (taken 1 times)") !=
+              std::string::npos);
     }
     r.finish();
     puts("  transmit: chains copied and freed in and out of the gate, 802.3 to AWDL data, order, holds, full queue");
@@ -1178,15 +1246,26 @@ static void availabilityWindows()
     CHECK(a->messages.size() == 2 && a->messages[0].type == APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END &&
           a->messages[0].data.size() == 40 && a->messages[1].type == APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START &&
           a->messages[1].data.size() == 36);
+    // The start's +4 is the sync role, which 13.7.8's peer manager takes as its sync state (0 drops every received
+    // action frame): 1 while the driver is its own master, 2 once it follows a peer. The HAL's other bytes stay.
+    uint32_t role = 0;
+    memcpy(&role, a->messages[1].data.data() + 4, sizeof(role));
+    CHECK(role == 1 && a->messages[1].data[3] == 0x41 && a->messages[1].data[8] == 0x41);
     CHECK(timer->armed && timer->timeoutUS == 2000);
     Hal::awNextUS = 1000000000;
+    itlAWDLAwStartFollowing = 1;
     CHECK(timer->fire() && timer->timeoutUS == 200000);
+    CHECK(a->messages.size() == 4 && a->messages[3].type == APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START);
+    memcpy(&role, a->messages[3].data.data() + 4, sizeof(role));
+    CHECK(role == 2);
     Hal::awStart = false;
     CHECK(timer->fire() && a->messages.size() == 5 && timer->armed);
     Hal::awStart = true;
     for (unsigned tick = 0; tick < 5; ++tick)
         itlAWDLLegacyWatchdog(r.controller);
-    CHECK(Model::liveTimers.size() == 1 && r.controller->property("ITLAWDLAwStartPosts") == "posted 2 idle 1");
+    CHECK(Model::liveTimers.size() == 1 &&
+          r.controller->property("ITLAWDLAwStartPosts") == "posted 2 idle 1; sync role 2 (1 master, 2 slave)");
+    itlAWDLAwStartFollowing = 0;
     // awdl0 deleted: the timer keeps running, posting nothing.
     CHECK(r.destroy() == kIOReturnSuccess);
     CHECK(timer->fire() && timer->armed);

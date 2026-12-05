@@ -117,6 +117,12 @@ Ventura's AWDL stack is an older design than the one the Sonoma+ code plugs into
 - **Data.** Received AWDL data goes up through `inputPacket` as Ethernet frames. `awdl0`'s `outputPacket` queues
   macOS's frames for the HAL. The queue's `popTransmit` and `popTransmitFor` are Sonoma's code
   ([tests/awdl_legacy.py](../tests/awdl_legacy.py) checks they stay the same).
+- **Country.** macOS picks AirDrop's 5 GHz channel from the country the driver reports. The `ventura` kext reports
+  `itlwm_cc` if it's set. Otherwise it reports the Country element of the router it's joined to, as Apple's Macs do,
+  and the firmware's country when it isn't joined. Joined to a router that advertises DE, an iPhone and an iMac use
+  channel 44 (Germany has no 149), and so does this Mac. A Mac that reported NZ or US there planned 149 while its
+  peers stayed on 44. So on Ventura, `itlwm_cc` puts the Mac out of step with Apple devices joined to a router that
+  advertises another country; setting the router's region fixes that for all of them.
 - **Flags.** The tested set is on by default, as on Sonoma: `-itlawdliface` creates `awdl0`. `-itlawdloff` goes
   back to plain Wi-Fi. `-itlawstart` adds the availability-window start and end events.
 - **Build check.** Only 22H730 is on the allow-list. At load the kext also checks spread-out slots of

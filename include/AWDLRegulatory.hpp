@@ -51,6 +51,29 @@ inline bool beaconCountry(const uint8_t *frame, size_t captured, uint8_t country
     }
     return true;
 }
+// The Country element (802.11d) in a network's element list, the beacon body after its fixed fields,
+// as two upper-case letters (lower case is folded). False with no element, the world domain or XX,
+// anything but letters, or a list cut short before the element.
+inline bool elementsCountry(const uint8_t *elements, size_t length, char country[2]) {
+    if (!elements || !country) return false;
+    for (size_t i = 0; i + 2 <= length;) {
+        const size_t size = elements[i + 1];
+        if (i + 2 + size > length) return false;
+        if (elements[i] == 7) {
+            if (size < 2) return false;
+            unsigned a = elements[i + 2], b = elements[i + 3];
+            if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
+            if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
+            if (a < 'A' || a > 'Z' || b < 'A' || b > 'Z' || (a == 'Z' && b == 'Z') || (a == 'X' && b == 'X'))
+                return false;
+            country[0] = char(a);
+            country[1] = char(b);
+            return true;
+        }
+        i += 2 + size;
+    }
+    return false;
+}
 inline void noteBeaconCountry(BeaconCountry *table, unsigned capacity, unsigned &count, uint32_t &overflow,
                               const uint8_t country[2], uint8_t channel) {
     for (unsigned i = 0; i < count; ++i) {

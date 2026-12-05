@@ -74,6 +74,7 @@ extern unsigned itlAWDLChannelClass();
 extern void itlAWDLFrameDumpTx(const uint8_t *frame, size_t length, uint64_t nowUS);
 extern bool itlAWDLAwStart(uint8_t *out36, uint64_t *nextInUS);
 extern bool itlAWDLAwEnd(uint8_t *out, size_t length);
+extern volatile uint32_t itlAWDLAwStartFollowing;
 
 static uint64_t itlLegacyUptimeUS()
 {
@@ -193,17 +194,73 @@ void ItlAWDLLegacyInterface::free()
     IO80211P2PInterface::free();
 }
 
+static bool itlLegacyUnicastAddress(const uint8_t *a)
+{
+    return (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) && !(a[0] & 1);
+}
+
 // The address awdl0 has now. wifip2pd gives awdl0 a new random address; frames, filtering and the MI follow it.
+// On 13.7.8 getInterfaceAddress reads awdl0's IOMACAddress property (IO80211VirtualInterface::getInterfaceAddress,
+// 22H730), while macOS's frames come from the ifnet's link-layer address. When those differ, checkOutput takes the
+// frames' address, and it holds until IO80211's own changes.
 void ItlAWDLLegacyInterface::currentAddress(uint8_t out[6])
 {
     uint8_t now[6] = {};
-    if (getInterfaceAddress(now) && (now[0] | now[1] | now[2] | now[3] | now[4] | now[5]) && !(now[0] & 1) &&
-        configurationLock) {
+    if (getInterfaceAddress(now) && itlLegacyUnicastAddress(now) && configurationLock) {
         IOLockLock(configurationLock);
-        memcpy(localFrameAddress, now, sizeof(localFrameAddress));
+        if (memcmp(now, interfaceAddressSeen, sizeof(now))) {
+            memcpy(interfaceAddressSeen, now, sizeof(now));
+            addressFromOutput = false;
+        }
+        if (!addressFromOutput)
+            memcpy(localFrameAddress, now, sizeof(localFrameAddress));
         IOLockUnlock(configurationLock);
     }
     memcpy(out, localFrameAddress, 6);
+}
+
+// On 13.7.8 IO80211 hands awdl0's packets over with its AWDL LLC header already on, as an 802.3 frame
+// (IO80211AWDLPeerManager::addAwdlSnapHeader, 22H730): the addresses, a big-endian length of the rest, then
+// aa aa 03 00 17 f2 08 00, the window extension and presence bytes, four more, and the ethertype, 16 bytes before
+// the packet. popTransmit wants the Ethernet frame, as on Sonoma, and puts its own AWDL header on, so this one comes
+// off. Every packet was refused before (an AX201, 2026-12-05: "not IPv6", type 0x01b9, a length). True if it did.
+static bool itlLegacyStripAwdlHeader(uint8_t *eth, size_t *length)
+{
+    static const uint8_t llc[8] = {0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00};
+    if (*length < 14 + 16 + 40 || ((size_t(eth[12]) << 8) | eth[13]) != *length - 14 || memcmp(eth + 14, llc, 8) ||
+        eth[28] != 0x86 || eth[29] != 0xdd)
+        return false;
+    memmove(eth + 14, eth + 30, *length - 30);
+    eth[12] = 0x86;
+    eth[13] = 0xdd;
+    *length -= 16;
+    return true;
+}
+
+// A frame macOS just queued on awdl0. Its source is awdl0's link-layer address, which popTransmit requires as the
+// frame's sender: if it isn't the address the driver has, every frame is refused, so the driver takes it. The rest
+// counts what popTransmit will refuse, with buildDataFrameFromEthernet's checks in its order, for ItlwmAWDLTxCheck.
+// (An AX201 on 13.7.8 showed tx dropped = popped on 2026-12-05; ItlwmAWDLTxCheck says which check it was.)
+void ItlAWDLLegacyInterface::checkOutput(const uint8_t *eth, size_t length)
+{
+    if (length >= 14 && itlLegacyUnicastAddress(eth + 6) && memcmp(eth + 6, localFrameAddress, 6) &&
+        configurationLock) {
+        IOLockLock(configurationLock);
+        memcpy(localFrameAddress, eth + 6, sizeof(localFrameAddress));
+        addressFromOutput = true;
+        IOLockUnlock(configurationLock);
+        ++outputAddressChanges;
+    }
+    if (length < 14 + 40) {
+        ++refusedShort;
+    } else if (eth[12] != 0x86 || eth[13] != 0xdd) {
+        ++refusedNotIPv6;
+        refusedLastType = uint16_t(eth[12] << 8 | eth[13]);
+    } else if (!(eth[0] | eth[1] | eth[2] | eth[3] | eth[4] | eth[5])) {
+        ++refusedNoDestination;
+    } else if (!ItlAWDL::validIPv6Payload(eth + 14, length - 14)) {
+        ++refusedPayload;
+    }
 }
 
 // ---- Requests (apple80211VirtualRequest). The layouts are the shared apple80211 ones; the few Sonoma reads at
@@ -694,6 +751,9 @@ void ItlAWDLLegacyInterface::observeDataFrame(const uint8_t *frame, size_t lengt
         ++itlAWDLRxDisabled;
         return;
     }
+    ++rxHanded;
+    if ((++rxSincePublish & 15) == 1)
+        publishCounters();   // the first frame and every 16th after it, as transmit pops publish too
     ItlAWDL::DataFrameView view;
     if (ItlAWDL::parseDataFrame(frame, length, true, &view) != ItlAWDL::ParseResult::Valid) {
         ++itlAWDLRxParseBad;
@@ -701,6 +761,7 @@ void ItlAWDLLegacyInterface::observeDataFrame(const uint8_t *frame, size_t lengt
     }
     if (!(*view.destination & 1) && memcmp(view.destination, localFrameAddress, 6)) {
         ++itlAWDLRxNotOurs;
+        memcpy(rxNotOursLast, view.destination, sizeof(rxNotOursLast));
         return;
     }
     if (!memcmp(view.source, localFrameAddress, 6)) {
@@ -767,10 +828,14 @@ UInt32 ItlAWDLLegacyInterface::queueOutput(mbuf_t m)
     if (transmitFrames && length >= 14 && length <= sizeof(transmitFrames->bytes) && transmitQueued < transmitFrameCount) {
         auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
         if (mbuf_copydata(m, 0, length, frame.bytes) == 0) {
-            frame.length = uint16_t(length);
+            size_t kept = length;
+            if (itlLegacyStripAwdlHeader(frame.bytes, &kept))
+                ++outputHeadersStripped;
+            frame.length = uint16_t(kept);
             ++transmitQueued;
             ++transmitAccepted;
             queued = true;
+            checkOutput(frame.bytes, kept);
         }
     }
     if (!queued)
@@ -973,6 +1038,22 @@ void ItlAWDLLegacyInterface::publishCounters()
              dataDelivered, syncBuilt, syncMIBuilt, syncPSFBuilt, syncFailed, masterIndicationUpdates,
              masterIndicationRejected, umiRequests, umiSent, umiStale, umiRejected);
     setProperty("ItlwmAWDLLegacyCounters", text);
+    snprintf(text, sizeof(text),
+             "AWDL header taken off %u; will refuse: short %u, not IPv6 %u (last type 0x%04x), no destination %u, "
+             "bad IPv6 length %u; address from macOS's frames %s (taken %u times)",
+             outputHeadersStripped, refusedShort, refusedNotIPv6, refusedLastType, refusedNoDestination,
+             refusedPayload, addressFromOutput ? "yes" : "no", outputAddressChanges);
+    setProperty("ItlwmAWDLTxCheck", text);
+    // Received data the HAL handed to awdl0: passed up, or why not. "not ours" frames went to another unicast
+    // address than this interface's (shown as their last three bytes, beside ours).
+    snprintf(text, sizeof(text),
+             "handed %u: delivered %u; not ours %u (last to ..:%02x:%02x:%02x, ours ..:%02x:%02x:%02x); self %u; "
+             "unparsed %u; buffer failures %u; disabled %u; other ext/presence %u (last %u/%u)",
+             rxHanded, dataDelivered, itlAWDLRxNotOurs, rxNotOursLast[3], rxNotOursLast[4], rxNotOursLast[5],
+             localFrameAddress[3], localFrameAddress[4], localFrameAddress[5], itlAWDLRxSelf, itlAWDLRxParseBad,
+             itlAWDLRxAllocFail + itlAWDLRxPrepFail + itlAWDLRxCopyFail, itlAWDLRxDisabled, itlAWDLRxMetaOther,
+             itlAWDLRxMetaLast >> 8, itlAWDLRxMetaLast & 255);
+    setProperty("ItlwmAWDLRxCheck", text);
 }
 
 // The sync frame (PSF or MIF) the HAL sends, built as AirportItlwm::buildAWDLSyncProbe (AirportItlwmV2.cpp) builds
@@ -1274,8 +1355,18 @@ IO80211VirtualInterface *itlAWDLLegacyCreate(AirportItlwm *controller, ether_add
 // -itlawstart: APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END (43, 40 bytes) then _START (41, 36 bytes) on awdl0 at
 // each extended AW of the HAL's clock, as the chip's events. 13.7.8's AppleBCMWLAN posts both on awdl0 with
 // Sonoma's layouts. The timer runs on the shared work loop, so the interface can't go away under it.
+//
+// The start's +4 is the sync role, 1 master or 2 slave (event 46's numbering, ItlInfraReport.hpp). Sonoma's
+// layout leaves it 0, but 13.7.8's peer manager takes it as its sync state: IO80211AWDLPeerManager::
+// reportDataPathEvents (event 41) stores it at +0xcd4, and actionFrameInput's handler returns before parsing, with
+// no log, while that is 0. With 0 there, no received action frame added a peer, and awdl0 logged "Peer not found"
+// for every peer's data (seen on an AX201, 2026-12-05). Read from 22H730's kernel collection.
 static IOTimerEventSource *gLegacyAwTimer;
-static uint32_t gLegacyAwPosted, gLegacyAwIdle, gLegacyWatchTicks;
+static uint32_t gLegacyAwPosted, gLegacyAwIdle, gLegacyWatchTicks, gLegacyAwRole;
+static uint32_t itlAWDLLegacyAwRole()
+{
+    return itlAWDLAwStartFollowing ? 2 : 1;
+}
 
 static void itlLegacyAwFire(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -1291,6 +1382,8 @@ static void itlLegacyAwFire(OSObject *owner, IOTimerEventSource *sender)
     if (interface && itlAWDLAwEnd(end, sizeof(end)))
         interface->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end, sizeof(end));
     if (interface && itlAWDLAwStart(start, &next)) {
+        gLegacyAwRole = itlAWDLLegacyAwRole();   // the role of this start: itlAWDLAwStart just set it
+        memcpy(start + 4, &gLegacyAwRole, sizeof(gLegacyAwRole));
         interface->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, start, sizeof(start));
         ++gLegacyAwPosted;
     } else {
@@ -1328,8 +1421,9 @@ static IOReturn itlLegacyWatchdogGated(OSObject *owner, void *, void *, void *, 
     if (++gLegacyWatchTicks % 5)
         return kIOReturnSuccess;
     if (gLegacyAwTimer) {
-        char text[64];
-        snprintf(text, sizeof(text), "posted %u idle %u", gLegacyAwPosted, gLegacyAwIdle);
+        char text[96];
+        snprintf(text, sizeof(text), "posted %u idle %u; sync role %u (1 master, 2 slave)", gLegacyAwPosted,
+                 gLegacyAwIdle, gLegacyAwRole);
         controller->setProperty("ITLAWDLAwStartPosts", text);
     }
     return kIOReturnSuccess;

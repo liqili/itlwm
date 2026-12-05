@@ -88,18 +88,33 @@ private:
         return result;
     }
 
+    void checkOutput(const uint8_t *eth, size_t length);
+
     IOWorkLoop *workLoop = nullptr;
     bool isSetUp = false;
     IOLock *configurationLock = nullptr;
     ItlAWDLNativeState nativeState;
     ItlAWDLFrameTemplate frameTemplate;
     uint8_t localFrameAddress[6] = {};
+    // The address IO80211 reported last (getInterfaceAddress), and whether localFrameAddress is instead the one
+    // macOS's own frames on awdl0 come from (checkOutput), which holds until IO80211's address changes.
+    uint8_t interfaceAddressSeen[6] = {};
+    bool addressFromOutput = false;
+    unsigned outputAddressChanges = 0;
+    // Queued frames popTransmit will refuse (buildDataFrameFromEthernet's checks), counted as they arrive.
+    unsigned outputHeadersStripped = 0;   // packets IO80211 handed over with its AWDL header on (13.7.8)
+    unsigned refusedShort = 0, refusedNotIPv6 = 0, refusedNoDestination = 0, refusedPayload = 0;
+    uint16_t refusedLastType = 0;
     bool dataDeliverEnabled = false, dataTransmitEnabled = false, masterIndicationEnabled = false;
     bool unicastMIEnabled = false, extendFrames = false, rawSamples = false;
     uint16_t probeSequence = 0;
     uint32_t afTxModeValue = 0;
     unsigned requestedSequenceSets = 0, oobRequests = 0;
     unsigned managementSubmissions = 0, managementFailures = 0, dataDelivered = 0;
+    // ItlwmAWDLRxCheck: what became of the data the HAL handed over, and where the last frame for another
+    // address was going.
+    unsigned rxHanded = 0, rxSincePublish = 0;
+    uint8_t rxNotOursLast[6] = {};
     unsigned outputOffered = 0, outputOutsideGate = 0;
     unsigned syncBuilt = 0, syncMIBuilt = 0, syncPSFBuilt = 0, syncFailed = 0;
     // Master indication (setAWDL_OOB_AUTO_REQUEST) and unicast MI (setAWDL_OOB_REQUEST, -itlawdlumi): the peer

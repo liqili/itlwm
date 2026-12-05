@@ -9,6 +9,7 @@
 #include "AirportItlwm.hpp"
 #include "AirportAWDLLegacy.hpp"
 #include <sys/_netstat.h>
+#include <AWDLRegulatory.hpp>
 
 extern IOCommandGate *_fCommandGate;
 
@@ -1269,17 +1270,55 @@ IOReturn AirportItlwm::
 getCOUNTRY_CODE(OSObject *object,
                                 struct apple80211_country_code_data *cd)
 {
-    char user_override_cc[3];
-    const char *cc_fw = fHalService->getDriverInfo()->getFirmwareCountryCode();
-    
     if (!cd)
         return kIOReturnError;
     cd->version = APPLE80211_VERSION;
-    memset(user_override_cc, 0, sizeof(user_override_cc));
-    PE_parse_boot_argn("itlwm_cc", user_override_cc, 3);
-    /* user_override_cc > firmware_cc > geo_location_cc */
-    strncpy((char*)cd->cc, user_override_cc[0] ? user_override_cc : ((cc_fw[0] == 'Z' && cc_fw[1] == 'Z' && geo_location_cc[0]) ? geo_location_cc : cc_fw), sizeof(cd->cc));
+    char cc[3];
+    reportedCountryCode(cc);
+    strncpy((char*)cd->cc, cc, sizeof(cd->cc));
+    memcpy(fReportedCC, cc, sizeof(fReportedCC));
     return kIOReturnSuccess;
+}
+
+// The country macOS is told, in this order:
+// 1. itlwm_cc, the user's own setting.
+// 2. The Country element (802.11d) of the network this Mac is joined to. Apple's Macs and iPhones take
+//    their country from the router they are joined to: on a router that advertises DE, an iMac and an
+//    iPhone plan AirDrop (AWDL) on channel 44, Germany's rules having no 149, and the same iMac uses 149
+//    once it leaves. macOS picks the AWDL channel from this country, so reporting the router's country
+//    keeps this Mac on the channel its peers use (an X1C8 that said US or NZ planned 149 while the
+//    iPhone and iMac stayed on 44, and most unicast went unanswered). Only what macOS is told changes:
+//    the firmware keeps the regulatory domain it chose itself.
+// 3. The firmware's own country, then macOS's (geo_location_cc) while the firmware has none (ZZ).
+void AirportItlwm::
+reportedCountryCode(char cc[3])
+{
+    memset(cc, 0, 3);
+    char user_override_cc[3] = {};
+    if (PE_parse_boot_argn("itlwm_cc", user_override_cc, 3) && user_override_cc[0]) {
+        for (int i = 0; i < 2; ++i)
+            cc[i] = (user_override_cc[i] >= 'a' && user_override_cc[i] <= 'z') ?
+                char(user_override_cc[i] - ('a' - 'A')) : user_override_cc[i];
+        return;
+    }
+    struct ieee80211com *ic = fHalService->get80211Controller();
+    struct ieee80211_node *bss = ic ? ic->ic_bss : nullptr;
+    if ((currentStatus & kIONetworkLinkActive) && bss && bss->ni_rsnie_tlv && bss->ni_rsnie_tlv_len <= 4096 &&
+        ItlAWDL::elementsCountry(bss->ni_rsnie_tlv, bss->ni_rsnie_tlv_len, cc))
+        return;
+    const char *cc_fw = fHalService->getDriverInfo()->getFirmwareCountryCode();
+    memcpy(cc, (cc_fw[0] == 'Z' && cc_fw[1] == 'Z' && geo_location_cc[0]) ? geo_location_cc : cc_fw, 2);
+}
+
+// Joining or leaving a network can change the country above without the firmware's saying so. macOS
+// only reads it again when told, so it is told when the answer differs from what it last read.
+void AirportItlwm::
+noteReportedCountryChange()
+{
+    char cc[3];
+    reportedCountryCode(cc);
+    if (memcmp(cc, fReportedCC, 2) != 0 && fNetIf)
+        fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED);
 }
 
 IOReturn AirportItlwm::

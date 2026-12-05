@@ -42,6 +42,20 @@ int main() {
         assert(beaconCountry(beacon, 49, cc) && cc[0] == 'F');
         assert(!beaconCountry(beacon, 39, cc) && !beaconCountry(nullptr, 49, cc));
         beacon[37] = 200; assert(beaconCountry(beacon, 49, cc) && cc[0] == '-');
+        // The same element in a joined network's element list (what AirportItlwm reports to macOS).
+        char joined[2] = {};
+        beacon[37] = 2; // the SSID's length again
+        assert(elementsCountry(beacon + 36, 9, joined) && joined[0] == 'F' && joined[1] == 'R');
+        beacon[42] = 'd'; beacon[43] = 'e';
+        assert(elementsCountry(beacon + 36, 9, joined) && joined[0] == 'D' && joined[1] == 'E');
+        beacon[42] = 'Z'; beacon[43] = 'Z'; assert(!elementsCountry(beacon + 36, 9, joined));
+        beacon[42] = 'X'; beacon[43] = 'X'; assert(!elementsCountry(beacon + 36, 9, joined));
+        beacon[42] = '1'; assert(!elementsCountry(beacon + 36, 9, joined));
+        beacon[42] = 'F'; beacon[43] = 'R';
+        assert(!elementsCountry(beacon + 36, 4, joined));   // the SSID alone: no element
+        assert(!elementsCountry(beacon + 36, 7, joined));   // the element cut short
+        assert(!elementsCountry(nullptr, 9, joined) && !elementsCountry(beacon + 36, 9, nullptr));
+        beacon[41] = 1; assert(!elementsCountry(beacon + 36, 9, joined)); beacon[41] = 3;
         BeaconCountry seen[2] = {}; unsigned n = 0; uint32_t over = 0;
         const uint8_t in[2] = {'F', 'R'}, none[2] = {'-', '-'};
         noteBeaconCountry(seen, 2, n, over, in, 36); noteBeaconCountry(seen, 2, n, over, in, 36);

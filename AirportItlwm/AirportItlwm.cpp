@@ -31,6 +31,7 @@ bool AirportItlwm::init(OSDictionary *properties)
     awdlSyncEnable = true;
     power_state = 0;
     memset(geo_location_cc, 0, sizeof(geo_location_cc));
+    memset(fReportedCC, 0, sizeof(fReportedCC));
     return ret;
 }
 
@@ -564,6 +565,8 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
 #endif
         that->fAWDLInterface->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
     }
+    // The joined network's country applies only while joined (AirportSTAIOCTL.cpp, reportedCountryCode).
+    that->noteReportedCountryChange();
     return ret;
 }
 
