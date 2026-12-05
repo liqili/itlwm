@@ -1,6 +1,7 @@
 // Host-only dependencies for extracted, unmodified driver methods.
 #include <cassert>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -42,7 +43,10 @@ enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FW_CTXT_ACTION_ADD = 1,
 #define XYLog(...) ((void)0)
 #define DEVNAME(sc) "host"
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
-#define container_of(p, type, member) (reinterpret_cast<type *>(p))
+// As the driver's (itl80211/linux/kernel.h): ItlIwx's native-scan fields come before com, so the member's offset
+// matters. Treating com as the start wrote that->nativeDeferredState into com on x86_64 and past the object on arm64.
+#define container_of(p, type, member) \
+    (reinterpret_cast<type *>(reinterpret_cast<char *>(p) - offsetof(type, member)))
 using IOReturn = int;
 using OSObject = void;
 using AbsoluteTime = uint64_t;
@@ -275,6 +279,7 @@ static void before(const char *first, const char *second) {
 int main(int argc, char **argv) {
     assert(argc == 2); scenario = argv[1];
     ItlIwx instance; driver = &instance;
+    assert(container_of(&instance.com, ItlIwx, com) == &instance);   // the tasks find the driver from its softc
     auto &sc = driver->com;
     iwx_node node; node.in_phyctxt = &sc.sc_phyctxt[0]; sc.sc_ic.ic_bss = &node;
     sc.sc_newstate = [](ieee80211com *ic, ieee80211_state state, int) {
