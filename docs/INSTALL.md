@@ -76,6 +76,14 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
 
    The result is `AirportItlwm.kext` in the output folder (in ForbiddenItlwm's own repository, `ForbiddenItlwm.kext`). The first build also generates `include/FwBinary.cpp` from the firmware in `itlwm/firmware`.
 
+   The kext is about 16 MB because it carries the firmware of every supported Intel card (about 15 MB of it). To build one for a single card, name its firmware file with `--firmware`. For the AX201 on Comet Lake (PCI `8086:02F0`, for example the ThinkPad X1 Carbon Gen 8), the Ventura kext drops to about 2 MB:
+
+   ```bash
+   python3 tools/build.py --target ventura --firmware iwlwifi-QuZ-a0-hr-b0-68.ucode --out build-ventura-ax201
+   ```
+
+   Such a kext works only on cards that use the files it carries. On any other card, Wi‑Fi stays off and the log shows `<file> resource load fail`. To find a card's file, read the `Found PCI dev ... fw:` line that the full kext logs. `--firmware` also takes shell-style patterns, more than one of them, and adds an AX210/AX211's `.pnvm` file along with its ucode. The kext's `Info.plist` lists what it carries under `ITLEmbeddedFirmware`.
+
 3. Build BTLEAdvFixup. It needs the Lilu SDK, which comes with Lilu's **DEBUG** release. Make a folder holding `MacKernelSDK` and the DEBUG `Lilu.kext`, then:
 
    ```bash

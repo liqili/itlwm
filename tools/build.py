@@ -9,8 +9,16 @@
 --target sonoma14.0, monterey, bigsur, catalina, mojave, highsierra: upstream's other AirportItlwm targets (no AirDrop)
 
 Each target is a separate kext; never load one on the other macOS version.
-The Xcode project builds the same targets; this script needs only the Command Line Tools and MacKernelSDK."""
-import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
+The Xcode project builds the same targets; this script needs only the Command Line Tools and MacKernelSDK.
+
+--firmware PATTERN  embed only the firmware files of itlwm/firmware whose names match (shell-style, repeatable or
+                    comma-separated). The kext then runs only on the cards that use them: on any other card it logs
+                    "<file> resource load fail" and Wi-Fi stays off. Without it every card's firmware is in the kext
+                    (about 15 MB of the 16). The AX201 on Comet Lake (PCI 8086:02F0, e.g. ThinkPad X1 Carbon Gen 8)
+                    needs iwlwifi-QuZ-a0-hr-b0-68.ucode; "Found PCI dev ... fw:" in the kext's log names a card's file.
+                    A matching PNVM (AX210/AX211) is added with its ucode. The kext's Info.plist lists what's in it under
+                    ITLEmbeddedFirmware."""
+import argparse,concurrent.futures,fnmatch,hashlib,os,plistlib,re,subprocess,sys
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
 NAME='AirportItlwm';ID='com.zxystd.AirportItlwm';VER='2.4.0'
@@ -68,13 +76,41 @@ def sources(v1=False,itlwm=False):
     missing=[n for n in names if not (R/n).exists() and n!='include/FwBinary.cpp']
     if missing:sys.exit(f'missing {missing}')
     return [R/n for n in names]
+FW_DIR=R/'itlwm/firmware'
+def select_firmware(patterns):
+    # --firmware: the firmware files whose names match, sorted. A pattern that matches nothing is a typo: stop.
+    names=sorted(p.name for p in FW_DIR.iterdir() if p.is_file() and not p.name.startswith('.'))
+    pats=[x.strip() for p in patterns for x in p.split(',') if x.strip()]
+    if not pats:sys.exit('--firmware: no file name or pattern given')
+    pick=set()
+    for pat in pats:
+        m=fnmatch.filter(names,pat)
+        if not m:sys.exit(f'--firmware {pat}: matches nothing in itlwm/firmware')
+        pick|=set(m)
+    # The driver loads an AX210/AX211's PNVM by the ucode's name without its API version (ItlIwx.cpp cuts it at the
+    # last '-'): iwlwifi-so-a0-gf-a0-68.ucode needs iwlwifi-so-a0-gf-a0.pnvm.
+    pick|={n.rsplit('-',1)[0]+'.pnvm' for n in pick if n.endswith('.ucode')}&set(names)
+    return sorted(pick)
+def firmware_source(pick,obj):
+    # The firmware table of a --firmware build, made by the same script from a folder of links to the chosen files.
+    # The folder is named after the choice, so a build with another choice never reuses it; the table is made anew
+    # each time, in case a firmware file changed.
+    d=obj/('fw-'+hashlib.sha1('\n'.join(pick).encode()).hexdigest()[:10]);files=d/'files';files.mkdir(parents=True,exist_ok=True)
+    for n in pick:
+        if not (files/n).is_symlink():os.symlink(FW_DIR/n,files/n)
+    cpp=d/'FwBinary.cpp'
+    subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',cpp,str(files)+'/'],check=True)
+    return cpp
 def main():
     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
-    a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
+    a.add_argument('--target',choices=sorted(TARGETS),default='tahoe')
+    a.add_argument('--firmware',action='append',default=[],metavar='PATTERN',help='embed only these firmware files (see above)')
+    a=a.parse_args();T=TARGETS[a.target]
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     name=T.get('name',NAME);ident=T.get('id',ID);itlwm=T.get('kind')=='itlwm'
-    fw=R/'include/FwBinary.cpp'
-    if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
+    fw=R/'include/FwBinary.cpp';pick=select_firmware(a.firmware) if a.firmware else None
+    if pick:fw_src=firmware_source(pick,obj)
+    elif not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(FW_DIR)+'/'],check=True)
     sdk=R/'MacKernelSDK'
     dirs=sorted({p.parent for p in R.rglob('*.h') if 'MacKernelSDK' not in p.parts and 'build' not in p.parts and not set(T['skip'])&set(p.parts)})
     info=obj/'_info.cpp'
@@ -112,6 +148,9 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
         if r.returncode:print(f'--- {src}\n{r.stderr[-3000:]}');raise SystemExit(1)
         return o
     src=[s for s in sources(T.get('v1',False),itlwm) if T.get('wcl',True) or s.parent.name!='WCL']+[info]
+    if pick:
+        assert src.count(fw)==1,'sources.txt lost include/FwBinary.cpp'
+        src[src.index(fw)]=fw_src
     with concurrent.futures.ThreadPoolExecutor(a.j) as e:objs=list(e.map(compile,src))
     kext=out/(name+'.kext')/'Contents';(kext/'MacOS').mkdir(parents=True,exist_ok=True)
     exe=kext/'MacOS'/name
@@ -130,6 +169,9 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
         if isinstance(v,str):
             return v.replace('$(PRODUCT_NAME)',name).replace('$(PRODUCT_BUNDLE_IDENTIFIER)',ident).replace('$(MODULE_VERSION)',VER).replace('$(EXECUTABLE_NAME)',name).replace('$(PRODUCT_BUNDLE_PACKAGE_TYPE)','KEXT').replace('$(DEVELOPMENT_LANGUAGE)','en')
         return v
-    (kext/'Info.plist').write_bytes(plistlib.dumps(sub(p)))
+    p=sub(p)
+    if pick:p['ITLEmbeddedFirmware']=pick
+    (kext/'Info.plist').write_bytes(plistlib.dumps(p))
     print('built',a.target,exe,exe.stat().st_size,hashlib.sha256(exe.read_bytes()).hexdigest()[:16])
+    if pick:print('firmware:',', '.join(pick),'(only these cards)')
 if __name__=='__main__':main()
