@@ -68,7 +68,7 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    python3 tools/build.py --target sonoma --out build-sonoma
    ```
 
-   For Ventura 13.7.8 (AirportItlwm port only; test build, not yet run on hardware, see [AIRDROP.md](AIRDROP.md#ventura-1378)):
+   For Ventura 13.7.8 (AirportItlwm port only; tested on an AX201, see [AIRDROP.md](AIRDROP.md#ventura-1378)):
 
    ```bash
    python3 tools/build.py --target ventura --out build-ventura
