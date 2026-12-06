@@ -4,6 +4,11 @@ on:
   push:
     branches: master
 
+# Deleting the old prerelease and publishing the new one write tags and releases. A fork's GITHUB_TOKEN is read-only
+# unless the workflow asks for more.
+permissions:
+  contents: write
+
 env:
   BUILD_OUTPUT: 'build/Build/Products/Debug'
 
@@ -78,6 +83,8 @@ jobs:
         git log -"5" --format="- %H %s" | sed '/^$/d' >> ReleaseNotes.md
 
     - name: Delete Old Prerelease
+      # NULL: the repository has no alpha or beta tag yet (a fresh fork), so there is nothing to delete.
+      if: env.OLD_PRE_TAG != 'NULL'
       uses: dev-drprasad/delete-tag-and-release@v0.2.1
       with:
         tag_name: ${{ env.OLD_PRE_TAG }}
