@@ -21,6 +21,8 @@
 #include <assert.h>
 #include <libkern/OSTypes.h>
 #include <IOKit/IOReturn.h>
+#include <array>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -396,6 +398,46 @@ struct ItlModelPeerManager {
     std::vector<Action> actions;
     std::vector<std::vector<uint8_t>> packets;
     unsigned badOUI = 0;
+
+    // The peer cache (IO80211P2PDataPathManager), as far as awdl0's answers reach it. sendIoctlToCachePeer counts an
+    // add awdl0 accepted (_currentPeerCacheSize) and marks the peer "being cached" (+1251); the harness's
+    // cacheRequest does that part. The chip's event 51 reaches handleCacheControlMessages only while AWDL is on
+    // (IO80211AWDLPeerManager::reportDataPathEvents, +34088 bit 1), else "Ignoring cache operation": opcode 1 ends
+    // "being cached", 3 lowers the count. An indication with nothing to match counts as stray.
+    typedef std::array<uint8_t, 6> Address;
+    bool awdlOn = true;
+    unsigned inRequest = 0;   // IO80211 requests in progress: the chip's events never arrive inside one
+    unsigned cachedCount = 0, addIndications = 0, deleteIndications = 0, ignored = 0, stray = 0;
+    std::vector<Address> beingCached;
+    std::vector<unsigned> events;   // every data-path event awdl0 reported, in order
+    std::function<void()> onDeleteIndication;   // what handlePeerDeleteIndication then does (it may cache a peer)
+    void cacheIndication(const uint8_t *control, unsigned long length)
+    {
+        ITL_CHECK(control && length == 0x1d0);
+        if (!awdlOn) {
+            ++ignored;
+            return;
+        }
+        uint32_t opcode;
+        memcpy(&opcode, control + 4, 4);
+        Address peer;
+        memcpy(peer.data(), control + 8, 6);
+        if (opcode == 1) {
+            ++addIndications;
+            for (auto it = beingCached.begin(); it != beingCached.end(); ++it)
+                if (*it == peer) {
+                    beingCached.erase(it);
+                    break;
+                }
+        } else if (opcode == 3 && cachedCount) {
+            --cachedCount;
+            ++deleteIndications;
+            if (onDeleteIndication)
+                onDeleteIndication();
+        } else {
+            ++stray;
+        }
+    }
 };
 
 class IO80211VirtualInterface : public IOService {
@@ -436,6 +478,18 @@ public:
         if (data)
             m.data.assign(static_cast<uint8_t *>(data), static_cast<uint8_t *>(data) + length);
         messages.push_back(m);
+    }
+    // 13.7.8's reportDataPathEvents runs reportDataPathEventsGated under the controller's gate, which hands the
+    // event to the peer manager (event 51: the cache, above) and then to userland.
+    IOReturn reportDataPathEvents(UInt type, void *data, unsigned long length)
+    {
+        ITL_CHECK(!freed && peerManager);
+        ITL_CHECK(!Model::timerLoop || Model::timerLoop->inGate());
+        ITL_CHECK(!peerManager->inRequest);   // never from inside IO80211's own request
+        peerManager->events.push_back(type);
+        if (type == 51)
+            peerManager->cacheIndication(static_cast<const uint8_t *>(data), length);
+        return kIOReturnSuccess;
     }
     const char *getBSDName() { return initialised ? bsdName : nullptr; }
     ItlModelPeerManager *peerManager = nullptr;

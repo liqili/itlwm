@@ -44,6 +44,8 @@ subprocess.run(["python3", str(root / "tests/monitor_channel.py")], check=True)
 subprocess.run(["python3", str(root / "tests/monitor_probe.py")], check=True)
 # AWDL recovery across Wi-Fi reassociation: extracted production methods under ASan/UBSan (PR #12).
 subprocess.run(["python3", str(root / "tests/awdl_reconnect_recovery.py")], check=True)
+# -itlawdlnostation on Ventura: the real AW start/end and sync clock with no scheduler, through a leave and a join.
+subprocess.run(["python3", str(root / "tests/awdl_nostation_awstart.py")], check=True)
 # Joins in crowded places and on 802.1X networks: extracted net80211 bodies (#69, runmain).
 subprocess.run(["python3", str(root / "tests/node_cache_join.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_enterprise_link.py")], check=True)

@@ -79,6 +79,7 @@ extern void itlAWDLFrameDumpTx(const uint8_t *frame, size_t length, uint64_t now
 extern bool itlAWDLAwStart(uint8_t *out36, uint64_t *nextInUS);
 extern bool itlAWDLAwEnd(uint8_t *out, size_t length);
 extern volatile uint32_t itlAWDLAwStartFollowing;
+extern void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac);
 
 static uint64_t itlLegacyUptimeUS()
 {
@@ -159,6 +160,10 @@ bool ItlAWDLLegacyInterface::setup(IOWorkLoop *loop, const ether_addr &address)
     const bool coexData = itlAWDLFlag("-itlawdlcoexdata");
     dataDeliverEnabled = coexData || PE_parse_boot_argn("-itlawdldatarx", &arg, sizeof(arg));
     unicastMIEnabled = PE_parse_boot_argn("-itlawdlumi", &arg, sizeof(arg));
+    // -itlpeercache (setPeerCacheControl): only the boot argument here, not the scheduler's default set it is in on
+    // Sonoma, until it has run on hardware on Ventura.
+    peerCacheAccept = PE_parse_boot_argn("-itlpeercache", &arg, sizeof(arg));
+    setProperty("ITLAWDLPeerCache", peerCacheAccept ? "on, no requests yet" : "off");
     // The master indication's layout was read from 13.7.8 (see the header): verified there, or with
     // -itlawdlanybuild on another 13.x build, as on Sonoma.
     const bool wanted = itlAWDLFlag("-itlawdlmitx");
@@ -380,10 +385,8 @@ IOReturn ItlAWDLLegacyInterface::handleSet(int request, void *data)
             return setOobAutoRequest(static_cast<apple80211_awdl_oob_request *>(data));
         case APPLE80211_IOC_AWDL_OOB_REQUEST:
             return setOobRequest(static_cast<apple80211_awdl_oob_request *>(data));
-        // Intel firmware has no peer cache. Refused as before (Sonoma's -itlpeercache answers need event 51,
-        // which 13.7.8's Broadcom driver doesn't post on awdl0), so IO80211 doesn't count peers it can't uncache.
         case APPLE80211_IOC_PEER_CACHE_CONTROL:
-            return unsupported("setPEER_CACHE_CONTROL");
+            return setPeerCacheControl(data);
         case APPLE80211_IOC_AWDL_MIN_RATE:
         case APPLE80211_IOC_AWDL_ENCRYPTION_KEYS:
         case APPLE80211_IOC_AWDL_ENCRYPTION_TYPE:
@@ -441,8 +444,10 @@ IOReturn ItlAWDLLegacyInterface::handleGet(int request, void *data)
             memcpy(bytes + 4, &afTxModeValue, sizeof(afTxModeValue));
             return kIOReturnSuccess;
         }
+        // Refused, with -itlpeercache too: IO80211's default (8) then applies. An answer of 4 would make 13.7.8 drop
+        // every packet to a peer it hasn't cached (IO80211AWDLPeerManager::configure, preQueuePacket).
         case APPLE80211_IOC_PEER_CACHE_MAXIMUM_SIZE:
-            return unsupported("getPEER_CACHE_MAXIMUM_SIZE");   // IO80211's default (8) then applies
+            return unsupported("getPEER_CACHE_MAXIMUM_SIZE");
         case APPLE80211_IOC_HT_CAPABILITY:
             // IO80211AWDLPeerManager::configure asks at each AWDL enable and builds TLV 7 from the answer
             // (AWDLCapabilities.hpp): always answered, since the controller's answer made peers refuse our frames.
@@ -456,6 +461,110 @@ IOReturn ItlAWDLLegacyInterface::handleGet(int request, void *data)
         default:
             return (IOReturn)-1;
     }
+}
+
+// ---- The peer cache (-itlpeercache): Sonoma's answers (AirportItlwmV2.cpp, AWDLPeerCache.hpp), with what 13.7.8 does.
+//
+// 13.7.8 (22H730) asks the chip to cache an AWDL peer on every unicast packet to or from one it hasn't cached:
+// IO80211PeerManager::inputPacket and preQueuePacket call IO80211P2PDataPathManager::addPeerToFWCache, as do the
+// action-frame, UMI and traffic-registration paths. Its sendIoctlToCachePeer sends APPLE80211_IOC_PEER_CACHE_CONTROL,
+// a 464-byte buffer with the version at +0, the opcode at +4 (0 add, 6 update, 2 delete) and the peer at +8. When the
+// driver accepts an add, IO80211 counts the peer as cached (_currentPeerCacheSize) and "being cached" (+1251) until the
+// chip's indication. When the driver refuses, addPeerToFWCache logs "Cache Peer … ioctl failed!" and gives up until
+// the next packet. That is what an X1C8 logged for every packet from an iPhone, about 40 a millisecond (2026-12-06).
+// IO80211AWDLPeerManager::handleUmiTimer also sends no unicast MI to a peer that isn't cached ("Not sending UMI because
+// peer … is not cached"). Packets still flowed: preQueuePacket drops them for an uncached peer only when the card's
+// cache holds 4 peers (IO80211AWDLPeerManager::configure), and awdl0 leaves IO80211's default of 8.
+//
+// The chip answers each request with event 51 (APPLE80211_M_PEER_CACHE_CONTROL) on awdl0: opcode 1 after an add or
+// update, 3 after a delete. 13.7.8's IO80211AWDLPeerManager::reportDataPathEvents passes event 51 on to
+// IO80211PeerManager's, and so to handleCacheControlMessages, while AWDL is on (+34088 bit 1); otherwise it logs
+// "Ignoring cache operation". handlePeerAddIndication ends "being cached", and handlePeerDeleteIndication lowers the
+// count. (An earlier note here said 13.7.8 wouldn't take event 51 on awdl0. 22H730's jump table says it does.)
+// Intel firmware has no peer cache, so the driver acknowledges each request and queues its indication, and
+// runPeerCache posts it later from the driver's timers. IO80211's own data path asks on 13.7.8, so unlike Sonoma's the
+// driver asks for nothing itself and gives IO80211 no activity times.
+IOReturn ItlAWDLLegacyInterface::setPeerCacheControl(const void *data)
+{
+    if (!nativeState.accept || !peerCacheAccept || !configurationLock)
+        return unsupported("setPEER_CACHE_CONTROL");
+    const uint8_t *raw = static_cast<const uint8_t *>(data);
+    uint32_t version, opcode;
+    memcpy(&version, raw, sizeof(version));
+    memcpy(&opcode, raw + 4, sizeof(opcode));
+    IOReturn result = kIOReturnSuccess;
+    if (opcode != ItlAWDL::PeerCacheRequests::kOpAdd && opcode != ItlAWDL::PeerCacheRequests::kOpUpdate &&
+        opcode != ItlAWDL::PeerCacheRequests::kOpDelete) {
+        ++peerCacheOther;   // 1 and 3 are the chip's indications, which go the other way
+        result = kIOReturnUnsupported;
+    } else {
+        IOLockLock(configurationLock);
+        const bool queued = peerCache.requested(opcode, version, raw + 8);
+        IOLockUnlock(configurationLock);
+        if (!queued) {
+            // No room for the indication: refused, so IO80211 doesn't count an add that would never be confirmed.
+            ++peerCacheRefused;
+            result = kIOReturnNoResources;
+        } else if (opcode == ItlAWDL::PeerCacheRequests::kOpAdd) {
+            ++peerCacheAdds;
+        } else if (opcode == ItlAWDL::PeerCacheRequests::kOpUpdate) {
+            ++peerCacheUpdates;
+        } else {
+            ++peerCacheDeletes;
+        }
+    }
+    // The stations follow macOS's cache (AWDLCacheStations.hpp), for each request accepted, as on Sonoma.
+    if (result == kIOReturnSuccess)
+        itlAWDLPeerCacheChanged(opcode, raw + 8);
+    peerCacheLastOp = opcode;
+    peerCacheLastVersion = version;
+    peerCacheLastPeer[0] = raw[12];
+    peerCacheLastPeer[1] = raw[13];
+    publishPeerCache();
+    return result;
+}
+
+void ItlAWDLLegacyInterface::runPeerCache()
+{
+    if (!isSetUp || !nativeState.accept || !peerCacheAccept || !configurationLock)
+        return;
+    constexpr unsigned kPeerCacheControlEvent = 51;   // APPLE80211_M_PEER_CACHE_CONTROL, not named in our headers
+    bool posted = false;
+    // At most a queue's worth per tick: IO80211 may send a request from inside an indication's handler
+    // (handlePeerDeleteIndication caches a peer that was waiting), and that one's indication can wait for the next.
+    for (unsigned i = 0; i < ItlAWDL::PeerCacheRequests::kIndications; ++i) {
+        ItlAWDL::PeerCacheRequests::Indication in;
+        IOLockLock(configurationLock);
+        const bool more = peerCache.next(&in);
+        IOLockUnlock(configurationLock);
+        if (!more)
+            break;
+        uint8_t control[ItlAWDL::PeerCacheRequests::kControlBytes];
+        ItlAWDL::PeerCacheRequests::control(in, control);
+        // Without the lock, for that request.
+        reportDataPathEvents(kPeerCacheControlEvent, control, sizeof(control));
+        posted = true;
+    }
+    if (posted)
+        publishPeerCache();
+}
+
+// ITLAWDLPeerCache: IO80211's requests and the indications posted.
+void ItlAWDLLegacyInterface::publishPeerCache()
+{
+    uint32_t posted = 0, lost = 0;
+    if (configurationLock) {
+        IOLockLock(configurationLock);
+        posted = peerCache.posted;
+        lost = peerCache.dropped;
+        IOLockUnlock(configurationLock);
+    }
+    char text[192];
+    snprintf(text, sizeof(text), "adds %u updates %u deletes %u other %u refused %u; last op %u ver %u peer ..:%02x:%02x; "
+             "indications posted %u lost %u", peerCacheAdds, peerCacheUpdates, peerCacheDeletes, peerCacheOther,
+             peerCacheRefused, peerCacheLastOp, peerCacheLastVersion, peerCacheLastPeer[0], peerCacheLastPeer[1], posted,
+             lost);
+    setProperty("ITLAWDLPeerCache", text);
 }
 
 IOReturn ItlAWDLLegacyInterface::setSyncEnabled(const apple80211_awdl_sync_enabled *data)
@@ -1398,6 +1507,8 @@ static void itlLegacyAwFire(OSObject *owner, IOTimerEventSource *sender)
                                                  : nullptr;
     if (interface && !interface->ready())
         interface = nullptr;
+    if (interface)
+        interface->runPeerCache();   // the cache indications first, as Sonoma's timer posts them
     uint8_t end[40], start[36];
     if (interface && itlAWDLAwEnd(end, sizeof(end)))
         interface->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end, sizeof(end));
@@ -1438,6 +1549,12 @@ static IOReturn itlLegacyWatchdogGated(OSObject *owner, void *, void *, void *, 
                 OSSafeReleaseNULL(gLegacyAwTimer);
         }
     }
+    // The cache indications, each second, for when the AW-start timer is off (it posts them sooner when it runs). Not
+    // once the controller has stopped.
+    auto *interface = gLegacyAwState != 3 && controller->fAWDLInterface
+                          ? OSDynamicCast(ItlAWDLLegacyInterface, controller->fAWDLInterface) : nullptr;
+    if (interface && interface->ready())
+        interface->runPeerCache();
     if (++gLegacyWatchTicks % 5)
         return kIOReturnSuccess;
     if (gLegacyAwTimer) {

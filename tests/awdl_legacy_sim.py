@@ -15,6 +15,11 @@ into the template) to our sent frames, and parse those as an Apple peer's wifip2
 with awdl0's HT and VHT answers taken out so the controller's old ones apply, must reproduce what an iMac did with the
 X1C8's frames on 2026-12-06: TLV 7 00 00 62 00 00, and every frame refused.
 
+The peer-cache scenarios (-itlpeercache) send the cache requests as 13.7.8's sendIoctlToCachePeer does and keep its
+count of cached peers. They check that each accepted request gets one chip indication (event 51), posted from the
+AW-start timer or the watchdog and never inside IO80211's request, including when IO80211 sends a request from inside
+the indication's handler.
+
 One expression is changed in the copy: the driver accepts the peer manager's buffers only at kernel addresses
 (>= 0xffffff8000000000), which no host pointer is, so the bound is moved to the model's "kernel" arena.
 
@@ -105,7 +110,7 @@ legacy_old = legacy[:legacy.index(ht_answer)] + legacy[legacy.index('        def
 assert 'APPLE80211_IOC_VHT_CAPABILITY' not in legacy_old
 
 scenarios = ['defaults', 'umi', 'noaccept', 'nodata', 'noiface', 'unverified', 'failures', 'awstart', 'peer', 'peer1',
-             'fuzz']
+             'peercache', 'peercachewd', 'fuzz']
 with tempfile.TemporaryDirectory(prefix='awdl-legacy-sim-') as directory:
     d = Path(directory)
     (d / 'AirportAWDLLegacy.cpp').write_text(legacy)

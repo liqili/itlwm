@@ -78,6 +78,27 @@ static unsigned awdlMcastHeld;
 static int awdlCoexStationTransitionGen = -1, awdlCoexStationReadyGen = 7;
 static uint32_t awdlCoexStationTransitionOwner, awdlCoexStationTransitionNext;
 static bool awdlCoexProbe = true, awdlCoexWant = true;
+// -itlawdlnostation: the same rules as ItlIwx.cpp's (awdlCoexStandaloneOn, awdlCoexStateOk).
+static int awdlCoexStandaloneGen = -1;
+static bool awdlCoexStandaloneLive;
+static uint32_t awdlCoexStandaloneAdds, awdlCoexStandaloneRemoves;
+static bool awdlCoexStandaloneOn(const iwx_softc *sc) { return awdlCoexStandaloneGen == sc->sc_generation; }
+static bool awdlCoexStateOk(iwx_softc *sc) {
+    return awdlCoexStandaloneOn(sc) ? sc->sc_ic.ic_state <= IEEE80211_S_SCAN : sc->sc_ic.ic_state == IEEE80211_S_RUN;
+}
+static bool standaloneCase();
+// The coex task's standalone block (awdlCoexTxTask, cut by the test) and what it reads.
+static bool awdlCoexNoStation = true, awdlCoexMultiActiveSeen;
+static volatile uint32_t itlAWDLSyncOn = 1;
+static uint32_t awdlCoexStandaloneTries, awdlCoexStandaloneFails;
+static uint64_t awdlCoexStandaloneRetryUS;
+static int awdlCoexStandaloneLastErr;
+static const char *awdlCoexStandaloneState = "on: no listener yet";
+static constexpr uint64_t kAwdlCoexStandaloneRetryUS = 5000000ULL;
+static unsigned standalonePublishes;
+static void awdlCoexStandalonePublish() { ++standalonePublishes; }
+static bool ownChannelNone, failNextMacAdd;
+enum { IWX_FLAG_BGSCAN = 64 };
 static uint64_t awdlCoexLastCompletionUS, awdlCoexTxPauseUntilUS;
 static const char *awdlCoexQueueStage;
 static bool awdlCoexAdded, awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexAddrApplied,
@@ -118,6 +139,7 @@ static thread_local std::unique_lock<std::mutex> *held;
 static bool firmwareWaiting, releaseFirmware;
 static std::string scenario;
 static bool setupCase() { return scenario.find("setup-") == 0; }
+static bool standaloneCase() { return scenario.find("standalone-") == 0; }
 static bool transitionCase() { return scenario.find("transition-") == 0; }
 static bool transitionPauseUsed;
 static bool suffix(const char *s) { return scenario.find(s) != std::string::npos; }
@@ -135,7 +157,8 @@ static int splnet() { return 0; }
 static void splx(int) {}
 static bool isset(int *a, int n) { return a[n]; }
 static int ieee80211_chan2ieee(ieee80211com *, ieee80211_channel *) { return 6; }
-static uint64_t awdlUptimeUS() { return 1; }
+static uint64_t simNowUS = 1;   // the standalone timeline moves it
+static uint64_t awdlUptimeUS() { return simNowUS; }
 static int iwx_cmd_id(int, int, int) { return 0; }
 static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 1; }
 struct Loop { bool inGate() { return true; } };
@@ -175,8 +198,12 @@ public:
     int awdlCoexTxTeardown(iwx_softc *);
     int awdlCoexTxSetup(iwx_softc *);
     static void iwx_newstate_task(void *);
+    void standaloneTick(iwx_softc *, bool up);   // the cut block of awdlCoexTxTask
     static void awdlCoexPublish() {}
-    int awdlCoexPickOwn(iwx_softc *, uint8_t *) { return 0; }
+    // A standalone case's listener gets its own channel (149), except where none is usable.
+    int awdlCoexPickOwn(iwx_softc *, uint8_t *) {
+        return standaloneCase() && scenario != "standalone-no-own-channel" && !ownChannelNone ? 149 : 0;
+    }
     int iwx_phy_ctxt_cmd(iwx_softc *, iwx_phy_ctxt *, int, int, int, int) { return 0; }
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 1; }
     int awdlSchedHandleMac(iwx_softc *, uint32_t) { return 0; }   // unreachable here
@@ -186,9 +213,13 @@ public:
         events.push_back(action == IWX_FW_CTXT_ACTION_ADD ? "mac-add" : "mac-remove");
         if (action == IWX_FW_CTXT_ACTION_ADD &&
             (scenario == "add-wait" || scenario == "add-rollback-failure" ||
-             scenario == "add-timeout" || scenario == "add-restart")) {
+             scenario == "add-timeout" || scenario == "add-restart" || scenario == "standalone-add-join")) {
             firmwareWaiting = true; cv.notify_all();
             cv.wait(*held, [] { return releaseFirmware; });
+        }
+        if (action == IWX_FW_CTXT_ACTION_ADD && failNextMacAdd) {
+            failNextMacAdd = false;
+            return EIO;
         }
         return action == IWX_FW_CTXT_ACTION_REMOVE &&
             (scenario == "rollback-failure" || scenario == "add-rollback-failure") ? EIO : 0;
@@ -323,6 +354,163 @@ int main(int argc, char **argv) {
             assert(driver->awdlCoexListener(&sc, true) == EIO);
         }
         return 0;
+    }
+    if (standaloneCase()) {
+        // -itlawdlnostation: no association (net80211 scanning, the station's eligibility withdrawn), and no BSS node's
+        // PHY context to lean on: the listener must use only its own.
+        sc.sc_ic.ic_state = IEEE80211_S_SCAN;
+        awdlCoexStationReadyGen = -1;
+        node.in_phyctxt = nullptr;
+        sc.sc_enabled_capa[IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA] = 1;
+        awdlCoexMulti = true;   // -itlawdlnostation needs own-channel mode
+        awdlCoexAdded = awdlCoexTxStaAdded = false;
+        awdlCoexQueue = -1;
+        awdlCoexStandaloneGen = sc.sc_generation;
+        if (scenario == "standalone-no-own-channel") {
+            assert(driver->awdlCoexListener(&sc, true) == EAGAIN);
+            assert(!saw("mac-add") && !saw("binding") && !awdlCoexAdded && !awdlCoexStandaloneLive);
+            return 0;
+        }
+        if (scenario == "standalone-associated") {
+            // Once the station runs, the standalone rules refuse: that listener is the station's.
+            sc.sc_ic.ic_state = IEEE80211_S_RUN;
+            awdlCoexStationReadyGen = sc.sc_generation;
+            assert(driver->awdlCoexListener(&sc, true) == ECANCELED && !saw("mac-add"));
+            return 0;
+        }
+        if (scenario == "standalone-timeline") {
+            auto count = [](const char *e) { return std::count(events.begin(), events.end(), e); };
+            auto tick = [&](uint64_t atUS) { simNowUS = atUS; driver->standaloneTick(&sc, true); };
+            // Booted, not joined, macOS has AWDL off: nothing.
+            itlAWDLSyncOn = 0;
+            tick(1000000);
+            assert(!saw("mac-add") && !std::strcmp(awdlCoexStandaloneState, "waiting: macOS has AWDL off"));
+            // AWDL on while a scan runs: still nothing.
+            itlAWDLSyncOn = 1;
+            sc.sc_flags |= IWX_FLAG_SCANNING;
+            tick(1100000);
+            assert(!saw("mac-add") && !std::strcmp(awdlCoexStandaloneState, "waiting: a scan is running"));
+            // The scan ends: the listener comes up at the next tick, and stays up across ticks.
+            sc.sc_flags &= ~IWX_FLAG_SCANNING;
+            tick(1200000);
+            assert(count("mac-add") == 1 && awdlCoexAdded && awdlCoexStandaloneLive && awdlCoexStandaloneOn(&sc));
+            assert(!std::strcmp(awdlCoexStandaloneState, "on: listener up without a network"));
+            assert(driver->awdlCoexTxSetup(&sc) == 0);
+            tick(1300000); tick(1400000);
+            assert(count("mac-add") == 1 && awdlCoexStandaloneTries == 1);
+            // A scan while it is up keeps it.
+            sc.ns_nstate = IEEE80211_S_SCAN;
+            ItlIwx::iwx_newstate_task(&sc);
+            assert(awdlCoexAdded && !saw("mac-remove"));
+            // The Mac joins a network: the listener goes before authentication; no tick adds it during the join.
+            sc.ns_nstate = IEEE80211_S_AUTH;
+            ItlIwx::iwx_newstate_task(&sc);
+            before("mac-remove", "auth");
+            assert(!awdlCoexAdded && !awdlCoexStandaloneLive && awdlCoexStandaloneGen == -1);
+            tick(1500000);   // in AUTH: the block doesn't run
+            assert(count("mac-add") == 1);
+            // Associated: the station's own listener, not a standalone one. (iwx_auth gave the node its PHY context.)
+            node.in_phyctxt = &sc.sc_phyctxt[0];
+            sc.ns_nstate = IEEE80211_S_RUN;
+            ItlIwx::iwx_newstate_task(&sc);
+            assert(sc.sc_ic.ic_state == IEEE80211_S_RUN && awdlCoexAdded && count("mac-add") == 2);
+            assert(!awdlCoexStandaloneOn(&sc) && !awdlCoexStandaloneLive);
+            // The Mac leaves the network: the station's listener goes with the association, then (net80211 back in
+            // SCAN, the BSS node's PHY context still the old network's) a standalone one comes up.
+            sc.ns_nstate = IEEE80211_S_SCAN;
+            ItlIwx::iwx_newstate_task(&sc);
+            assert(!awdlCoexAdded && saw("run-stop"));
+            sc.sc_ic.ic_state = IEEE80211_S_SCAN;
+            node.in_phyctxt = &sc.sc_phyctxt[0];
+            tick(2000000);
+            assert(count("mac-add") == 3 && awdlCoexAdded && awdlCoexStandaloneLive);
+            // A firmware restart: everything is gone; the next tick adds it again in the new generation.
+            ++sc.sc_generation;
+            tick(2100000);
+            assert(count("mac-add") == 4 && awdlCoexAdded && awdlCoexGeneration == sc.sc_generation &&
+                   awdlCoexStandaloneOn(&sc) && awdlCoexStandaloneLive);
+            // Another restart, and now no own channel is usable: refused, retried only after 5 s.
+            ++sc.sc_generation;
+            ownChannelNone = true;
+            tick(3000000);
+            assert(count("mac-add") == 4 && !awdlCoexAdded && awdlCoexStandaloneFails == 1);
+            assert(awdlCoexStandaloneLastErr == EAGAIN && awdlCoexStandaloneGen == -1 && !awdlCoexStandaloneLive);
+            const unsigned triesBefore = awdlCoexStandaloneTries;
+            tick(4000000); tick(7900000);
+            assert(awdlCoexStandaloneTries == triesBefore &&
+                   !std::strcmp(awdlCoexStandaloneState, "waiting: retrying after a failed add"));
+            ownChannelNone = false;
+            tick(8100000);
+            assert(count("mac-add") == 5 && awdlCoexAdded && awdlCoexStandaloneTries == triesBefore + 1);
+            // A restart, then the firmware fails the MAC command: quarantined until the next restart.
+            ++sc.sc_generation;
+            failNextMacAdd = true;
+            tick(9000000);
+            assert(!awdlCoexAdded && awdlCoexBrokenGeneration == sc.sc_generation);
+            tick(20000000);
+            assert(count("mac-add") == 6 &&
+                   !std::strcmp(awdlCoexStandaloneState, "off until the firmware restarts: a listener command failed"));
+            ++sc.sc_generation;
+            tick(21000000);
+            assert(count("mac-add") == 7 && awdlCoexAdded && awdlCoexStandaloneLive);
+            // Wi-Fi goes down: the listener goes first.
+            sc.ns_nstate = IEEE80211_S_INIT;
+            ItlIwx::iwx_newstate_task(&sc);
+            assert(!awdlCoexAdded && !awdlCoexStandaloneLive && awdlCoexStandaloneGen == -1 && restarts == 0);
+            for (const auto &event : events) std::printf("%s ", event.c_str());
+            std::puts("");
+            return 0;
+        }
+        if (scenario == "standalone-add-join") {
+            // A join starts while the add waits on the firmware: the add rolls back, the join removes nothing more,
+            // and authentication comes after the listener is gone.
+            std::thread adder([&] {
+                std::unique_lock<std::mutex> addLock(mutex); held = &addLock;
+                assert(driver->awdlCoexListener(&sc, true) == ECANCELED);
+                events.push_back("add-finished");
+            });
+            cv.wait(lock, [] { return firmwareWaiting; });
+            sc.ns_nstate = IEEE80211_S_AUTH;
+            ItlIwx::iwx_newstate_task(&sc);
+            releaseFirmware = true; cv.notify_all(); lock.unlock(); adder.join(); lock.lock();
+            for (const auto &event : events) std::printf("%s ", event.c_str());
+            std::puts(""); std::fflush(stdout);
+            before("mac-add", "mac-remove"); before("mac-remove", "auth"); before("add-finished", "auth");
+            assert(!awdlCoexAdded && !awdlCoexStandaloneLive && awdlCoexStandaloneGen == -1);
+            assert(sc.sc_ic.ic_state == IEEE80211_S_AUTH && restarts == 0);
+            return 0;
+        }
+        assert(driver->awdlCoexListener(&sc, true) == 0);
+        before("mac-add", "binding");
+        assert(awdlCoexAdded && awdlCoexMultiActive && awdlCoexStandaloneLive && awdlCoexStandaloneAdds == 1);
+        assert(driver->awdlCoexTxSetup(&sc) == 0 && awdlCoexTxStaAdded);
+        before("binding", "sta-add");
+        if (scenario == "standalone-add")
+            return 0;
+        if (scenario == "standalone-scan") {
+            // Another scan keeps it.
+            sc.ns_nstate = IEEE80211_S_SCAN;
+            ItlIwx::iwx_newstate_task(&sc);
+            assert(saw("scan") && !saw("mac-remove") && awdlCoexAdded && awdlCoexStandaloneOn(&sc));
+            return 0;
+        }
+        if (scenario == "standalone-join" || scenario == "standalone-down") {
+            // A join (AUTH) or Wi-Fi going down (INIT): the listener, its station and binding go first.
+            sc.ns_nstate = scenario == "standalone-join" ? IEEE80211_S_AUTH : IEEE80211_S_INIT;
+            ItlIwx::iwx_newstate_task(&sc);
+            for (const auto &event : events) std::printf("%s ", event.c_str());
+            std::puts(""); std::fflush(stdout);
+            assert(!awdlCoexAdded && !awdlCoexTxStaAdded && !awdlCoexStandaloneLive);
+            assert(awdlCoexStandaloneGen == -1 && awdlCoexStandaloneRemoves == 1 && restarts == 0);
+            if (scenario == "standalone-join") {
+                before("sta-remove", "mac-remove"); before("mac-remove", "auth");
+                assert(sc.sc_ic.ic_state == IEEE80211_S_AUTH);
+                // Not standalone any more: the station's listener comes once it runs, not before.
+                assert(driver->awdlCoexListener(&sc, true) == ECANCELED);
+            }
+            return 0;
+        }
+        assert(false && "unknown standalone case");
     }
     std::thread add;
     if (transitionCase()) {

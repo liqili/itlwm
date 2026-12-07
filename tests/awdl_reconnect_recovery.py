@@ -24,6 +24,11 @@ class AWDLReconnectRecoveryTests(unittest.TestCase):
             start = source.index(signature)
             end = source.index("\n}\n", start) + 3
             bodies.append(source[start:end])
+        # -itlawdlnostation: the coex task's standalone block, run on its own by the timeline case.
+        block_start = source.index("    // -itlawdlnostation: while the station isn't associated and macOS has AWDL on")
+        block_end = source.index("    // The per-tick work below runs", block_start)
+        bodies.append("void ItlIwx::standaloneTick(iwx_softc *sc, bool up)\n{\n    ItlIwx *that = this;\n"
+                      "    struct ieee80211com *ic = &sc->sc_ic;\n" + source[block_start:block_end] + "}\n")
         harness = (root / "tests/awdl_reconnect_recovery_host.cpp").read_text()
         harness = harness.replace("// PEER_SLOT", SLOT)
         program = rename(harness.replace("// DRIVER_IMPLEMENTATIONS", "\n".join(bodies)))
@@ -46,7 +51,10 @@ class AWDLReconnectRecoveryTests(unittest.TestCase):
                          "transition-run", "transition-run-stop-failure", "transition-deauth-failure",
                          "transition-run-stop-restart", "transition-deauth-restart",
                          "transition-run-stop-owner",
-                         "transition-run-stop-shutdown", "transition-deauth-shutdown"):
+                         "transition-run-stop-shutdown", "transition-deauth-shutdown",
+                         "standalone-add", "standalone-no-own-channel", "standalone-associated",
+                         "standalone-scan", "standalone-join", "standalone-down", "standalone-add-join",
+                         "standalone-timeline"):
                 with self.subTest(case=case):
                     result = subprocess.run([str(output), case], capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

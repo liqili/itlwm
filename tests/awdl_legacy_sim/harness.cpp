@@ -51,6 +51,16 @@ unsigned fixedChannel = 149, channelClass = 0;
 bool awStart = true, awEnd = true;
 uint64_t awNextUS = 100000;
 unsigned frameDumps, awStartCalls;
+unsigned cacheChanges;   // itlAWDLPeerCacheChanged calls: the requests awdl0 accepted
+uint32_t cacheLastOp;
+uint8_t cacheLastPeer[6];
+}
+void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac)
+{
+    CHECK(mac);
+    ++Hal::cacheChanges;
+    Hal::cacheLastOp = opcode;
+    memcpy(Hal::cacheLastPeer, mac, 6);
 }
 bool itlResFlag(const char *name, uint32_t)
 {
@@ -596,10 +606,11 @@ static void requests()
     oobRequest(&oob, kPeer, kernelCopy(mi, miLength), uint16_t(miLength));
     CHECK(r.set(APPLE80211_IOC_AWDL_OOB_REQUEST, &oob) == kIOReturnSuccess && !itlAWDLUmiPending);
 
-    // No peer cache: refused, so IO80211 keeps its own default.
+    // No peer cache without -itlpeercache: refused, as before, so IO80211 keeps its own default.
     uint8_t cache[64] = {};
+    CHECK(a->property("ITLAWDLPeerCache") == "off");
     CHECK(r.set(APPLE80211_IOC_PEER_CACHE_CONTROL, cache) == kIOReturnUnsupported &&
-          a->property("ItlwmAWDLLastUnsupported") == "setPEER_CACHE_CONTROL");
+          a->property("ItlwmAWDLLastUnsupported") == "setPEER_CACHE_CONTROL" && Hal::cacheChanges == 0);
     CHECK(r.get(APPLE80211_IOC_PEER_CACHE_MAXIMUM_SIZE, cache) == kIOReturnUnsupported);
     for (int request : {APPLE80211_IOC_AWDL_MIN_RATE, APPLE80211_IOC_AWDL_ENCRYPTION_KEYS,
                         APPLE80211_IOC_AWDL_ENCRYPTION_TYPE, APPLE80211_IOC_AWDL_TXCAL_PERIOD,
@@ -1114,6 +1125,11 @@ static void notAccepted()
     oobRequest(&oob, kPeer, kernelCopy(buffer, 8), 8);
     CHECK(r.set(APPLE80211_IOC_AWDL_OOB_AUTO_REQUEST, &oob) == kIOReturnUnsupported);
     CHECK(r.set(APPLE80211_IOC_AWDL_OOB_REQUEST, &oob) == kIOReturnUnsupported);
+    // -itlpeercache is set in this scenario, but awdl0 isn't accepting requests: the cache is refused too.
+    uint8_t cache[0x1d0] = {};
+    CHECK(r.set(APPLE80211_IOC_PEER_CACHE_CONTROL, cache) == kIOReturnUnsupported && Hal::cacheChanges == 0);
+    itlAWDLLegacyWatchdog(r.controller);
+    CHECK(a->peerManager->events.empty());
     r.finish();
     puts("  -itlawdlnonativeup: the peer manager kept inactive, as before");
 }
@@ -1306,6 +1322,101 @@ static void availabilityWindows()
     CHECK((*Model::liveTimers.begin())->fire() && next.awdl()->messages.size() == 2);
     next.finish();
     puts("  -itlawstart: window events on awdl0, clamped period, stopped before the HAL goes and never restarted after");
+}
+
+// ---- The peer cache (-itlpeercache), against the model of 13.7.8's (kernel_model.hpp).
+
+// IO80211P2PDataPathManager::sendIoctlToCachePeer as 13.7.8's: the 464-byte request, version +0, opcode +4, peer +8.
+// An add awdl0 accepts counts the peer as cached, and as "being cached" until the chip's indication.
+static SInt32 cacheRequest(Rig &r, uint32_t opcode, const uint8_t *peer)
+{
+    uint8_t control[0x1d0] = {};
+    put32(control, 1);
+    put32(control + 4, opcode);
+    memcpy(control + 8, peer, 6);
+    ItlModelPeerManager *pm = r.awdl()->peerManager;
+    ++pm->inRequest;
+    const SInt32 result = r.set(APPLE80211_IOC_PEER_CACHE_CONTROL, control);
+    --pm->inRequest;
+    if (result == kIOReturnSuccess && opcode == 0) {
+        ++pm->cachedCount;
+        ItlModelPeerManager::Address address;
+        memcpy(address.data(), peer, 6);
+        pm->beingCached.push_back(address);
+    }
+    return result;
+}
+
+// awTimer: -itlawstart too, so the AW-start timer posts the indications; else the watchdog does, each second.
+static void peerCache(bool awTimer)
+{
+    Rig r;
+    CHECK(r.create() == kIOReturnSuccess);
+    auto *a = r.awdl();
+    ItlModelPeerManager *pm = a->peerManager;
+    CHECK(a->property("ITLAWDLPeerCache") == "on, no requests yet");
+    itlAWDLLegacyWatchdog(r.controller);
+    CHECK(Model::liveTimers.size() == (awTimer ? 1u : 0u));
+    IOTimerEventSource *timer = awTimer ? *Model::liveTimers.begin() : nullptr;
+    auto tick = [&] {
+        if (timer)
+            CHECK(timer->fire());
+        else
+            itlAWDLLegacyWatchdog(r.controller);
+    };
+
+    // An add: accepted and counted. Its indication isn't posted inside the request, but at the driver's next tick.
+    CHECK(cacheRequest(r, 0, kPeer) == kIOReturnSuccess);
+    CHECK(pm->cachedCount == 1 && pm->beingCached.size() == 1 && pm->events.empty());
+    CHECK(Hal::cacheChanges == 1 && Hal::cacheLastOp == 0 && !memcmp(Hal::cacheLastPeer, kPeer, 6));
+    tick();
+    CHECK(pm->events.size() == 1 && pm->events[0] == 51 && pm->addIndications == 1 && pm->beingCached.empty());
+    CHECK(a->property("ITLAWDLPeerCache") ==
+          "adds 1 updates 0 deletes 0 other 0 refused 0; last op 0 ver 1 peer ..:04:05; indications posted 1 lost 0");
+    tick();
+    CHECK(pm->events.size() == 1);   // nothing more owed
+    // An update (the peer's capabilities or channel sequence changed): indication 1 again, the count unchanged.
+    CHECK(cacheRequest(r, 6, kPeer) == kIOReturnSuccess);
+    tick();
+    CHECK(pm->cachedCount == 1 && pm->addIndications == 2);
+    // A delete: the count falls with its indication. The handler may cache a waiting peer from inside
+    // (handlePeerDeleteIndication); that request is accepted, and its own indication follows in the same tick.
+    pm->onDeleteIndication = [&] {
+        pm->onDeleteIndication = nullptr;
+        CHECK(cacheRequest(r, 0, kPeer2) == kIOReturnSuccess);
+    };
+    CHECK(cacheRequest(r, 2, kPeer) == kIOReturnSuccess && pm->cachedCount == 1);
+    tick();
+    CHECK(pm->deleteIndications == 1 && pm->cachedCount == 1 && pm->addIndications == 3 && pm->beingCached.empty());
+    CHECK(pm->events.size() == 4 && Hal::cacheChanges == 4 && Hal::cacheLastOp == 0 &&
+          !memcmp(Hal::cacheLastPeer, kPeer2, 6));
+    // The chip's own opcodes (1 and 3) aren't requests: refused, and nothing is owed for them.
+    CHECK(cacheRequest(r, 1, kPeer) == kIOReturnUnsupported && cacheRequest(r, 3, kPeer) == kIOReturnUnsupported);
+    tick();
+    CHECK(pm->events.size() == 4 && Hal::cacheChanges == 4);
+    // Room for 16 indications: a request with none left is refused, so IO80211 doesn't count an add that would never
+    // be confirmed. One tick posts all 16.
+    for (unsigned i = 0; i < 16; ++i)
+        CHECK(cacheRequest(r, 6, kPeer2) == kIOReturnSuccess);
+    CHECK(cacheRequest(r, 0, kPeer) == kIOReturnNoResources && pm->cachedCount == 1);
+    tick();
+    CHECK(pm->addIndications == 3 + 16 && pm->cachedCount == 1 && pm->beingCached.empty());
+    CHECK(a->property("ITLAWDLPeerCache") ==
+          "adds 2 updates 17 deletes 1 other 2 refused 1; last op 0 ver 1 peer ..:04:05; indications posted 20 lost 1");
+    // With AWDL off, 13.7.8 ignores the indication ("Ignoring cache operation"); the driver posts it all the same.
+    pm->awdlOn = false;
+    CHECK(cacheRequest(r, 2, kPeer2) == kIOReturnSuccess);
+    tick();
+    CHECK(pm->ignored == 1 && pm->cachedCount == 1);
+    pm->awdlOn = true;
+    CHECK(pm->stray == 0);
+    // awdl0 deleted while an indication is owed: nothing is posted to it, and nothing is left over.
+    CHECK(cacheRequest(r, 0, kPeer) == kIOReturnSuccess);
+    CHECK(r.destroy() == kIOReturnSuccess);
+    tick();
+    r.finish();
+    printf("  peer cache (%s): adds, updates and deletes accepted, each indication posted once, outside IO80211's "
+           "request\n", awTimer ? "AW-start timer" : "watchdog");
 }
 
 // ---- Bounded fuzzing: the peer manager's requests and the air's frames, mutated, against one awdl0.
@@ -1698,7 +1809,7 @@ int main(int argc, char **argv)
         Model::bootArgs = {"-itlawdlumi"};
         unicastMI();
     } else if (scenario == "noaccept") {
-        Model::bootArgs = {"-itlawdlnonativeup"};
+        Model::bootArgs = {"-itlawdlnonativeup", "-itlpeercache"};
         notAccepted();
     } else if (scenario == "nodata") {
         Model::bootArgs = {"-itlawdlnocoexdata"};
@@ -1717,8 +1828,14 @@ int main(int argc, char **argv)
         peerParse(false);
     } else if (scenario == "peer1") {
         peerParse(true);
+    } else if (scenario == "peercache") {
+        Model::bootArgs = {"-itlpeercache", "-itlawstart"};
+        peerCache(true);
+    } else if (scenario == "peercachewd") {
+        Model::bootArgs = {"-itlpeercache"};
+        peerCache(false);
     } else if (scenario == "fuzz") {
-        Model::bootArgs = {"-itlawdlumi"};
+        Model::bootArgs = {"-itlawdlumi", "-itlpeercache"};
         fuzz();
     } else {
         CHECK(!"unknown scenario");
