@@ -74,6 +74,26 @@ inline bool elementsCountry(const uint8_t *elements, size_t length, char country
     }
     return false;
 }
+// The country the Tahoe/Sequoia controller reports to macOS (AirportItlwmV2.cpp, getCOUNTRY_CODE), in order:
+// the user's itlwm_cc (lower case folded); while joined, the joined network's Country element; the
+// firmware's own country; macOS's own (geo) while the firmware has none (ZZ). out is always terminated.
+inline void reportedCountry(const char *userCC, bool joined, const uint8_t *elements, size_t length,
+                            const char *firmwareCC, const char *geoCC, char out[3]) {
+    out[0] = out[1] = out[2] = 0;
+    if (userCC && userCC[0]) {
+        for (int i = 0; i < 2; ++i)
+            out[i] = (userCC[i] >= 'a' && userCC[i] <= 'z') ? char(userCC[i] - ('a' - 'A')) : userCC[i];
+        return;
+    }
+    if (joined && elements && length <= 4096 && elementsCountry(elements, length, out))
+        return;
+    if (!firmwareCC)
+        return;
+    const bool none = firmwareCC[0] == 'Z' && firmwareCC[1] == 'Z';
+    const char *source = (none && geoCC && geoCC[0]) ? geoCC : firmwareCC;
+    out[0] = source[0];
+    out[1] = source[1];
+}
 inline void noteBeaconCountry(BeaconCountry *table, unsigned capacity, unsigned &count, uint32_t &overflow,
                               const uint8_t country[2], uint8_t channel) {
     for (unsigned i = 0; i < count; ++i) {

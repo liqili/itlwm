@@ -12,6 +12,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include <AWDLElection.hpp>
+#include <AWDLRegulatory.hpp>
 #include <ItlInfraReport.hpp>
 
 // Build marker shown as ItlwmAWDLInterfaceBuild; tools/build.py sets it per macOS target.
@@ -2802,6 +2803,7 @@ bool AirportItlwm::init(OSDictionary *properties)
     }
     power_state = 0;
     memset(geo_location_cc, 0, sizeof(geo_location_cc));
+    memset(fReportedCC, 0, sizeof(fReportedCC));
     return ret;
 }
 
@@ -3470,6 +3472,8 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
     that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
     static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(
         (IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
+    // The joined network's country applies only while joined (reportedCountryCode).
+    that->noteReportedCountryChange();
     return kIOReturnSuccess;
 #else
     IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
@@ -3483,6 +3487,7 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
         that->fNetIf->reportLinkStatus(1, 0);
     }
     that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+    that->noteReportedCountryChange();
     return ret;
 #endif
 }
@@ -3917,22 +3922,53 @@ IOReturn AirportItlwm::
 getCOUNTRY_CODE(OSObject *object,
                                 struct apple80211_country_code_data *cd)
 {
-    char user_override_cc[3];
-    const char *cc_fw = fHalService->getDriverInfo()->getFirmwareCountryCode();
-
     if (!cd)
         return kIOReturnError;
     cd->version = APPLE80211_VERSION;
-    memset(user_override_cc, 0, sizeof(user_override_cc));
-    if (PE_parse_boot_argn("itlwm_cc", user_override_cc, 3)) {
-        for (int i = 0; i < 2; ++i) {
-            if (user_override_cc[i] >= 'a' && user_override_cc[i] <= 'z')
-                user_override_cc[i] -= 'a' - 'A';
-        }
-    }
-    /* user_override_cc > firmware_cc > geo_location_cc */
-    strncpy((char*)cd->cc, user_override_cc[0] ? user_override_cc : ((cc_fw[0] == 'Z' && cc_fw[1] == 'Z' && geo_location_cc[0]) ? geo_location_cc : cc_fw), sizeof(cd->cc));
+    char cc[3];
+    reportedCountryCode(cc);
+    strncpy((char*)cd->cc, cc, sizeof(cd->cc));
+    memcpy(fReportedCC, cc, sizeof(fReportedCC));
     return kIOReturnSuccess;
+}
+
+// The country macOS is told, in the same order as the Ventura build (AirportSTAIOCTL.cpp):
+// 1. itlwm_cc, the user's own setting.
+// 2. The Country element (802.11d) of the network this Mac is joined to. Apple's Macs and iPhones take
+//    their country from the router they are joined to, and macOS picks the AirDrop (AWDL) channel from
+//    it: on a router that advertises DE, the iPhone and iMac plan AirDrop on 44, while an X1C8 that
+//    said US planned 149 and most unicast went unanswered. Reporting the router's country keeps this
+//    Mac on the channel its peers use.
+// 3. The firmware's own country, then macOS's (geo_location_cc) while the firmware has none (ZZ).
+void AirportItlwm::
+reportedCountryCode(char cc[3])
+{
+    char user_override_cc[3] = {};
+    if (!PE_parse_boot_argn("itlwm_cc", user_override_cc, 3))
+        user_override_cc[0] = 0;
+    struct ieee80211com *ic = fHalService ? fHalService->get80211Controller() : nullptr;
+    struct ieee80211_node *bss = ic ? ic->ic_bss : nullptr;
+    const bool joined = (currentStatus & kIONetworkLinkActive) && bss;
+    ItlAWDL::reportedCountry(user_override_cc, joined, joined ? bss->ni_rsnie_tlv : nullptr,
+                             joined ? bss->ni_rsnie_tlv_len : 0,
+                             fHalService ? fHalService->getDriverInfo()->getFirmwareCountryCode() : nullptr,
+                             geo_location_cc, cc);
+}
+
+// Joining or leaving a network can change the country above without the firmware's saying so. macOS
+// only reads it again when told, so it is told when the answer differs from what it last read.
+void AirportItlwm::
+noteReportedCountryChange()
+{
+    char cc[3];
+    reportedCountryCode(cc);
+    if (memcmp(cc, fReportedCC, 2) == 0 || !fNetIf)
+        return;
+#ifdef AIRPORT_WCL
+    static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->handleWCLEvent(IEEE80211_EVT_COUNTRY_CODE_UPDATE, nullptr);
+#else
+    fNetIf->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, NULL, 0, 0);
+#endif
 }
 
 extern void itlMccNoteMacOSCountry(const char *country);
