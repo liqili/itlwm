@@ -97,6 +97,10 @@ static const char *awdlCoexStandaloneState = "on: no listener yet";
 static constexpr uint64_t kAwdlCoexStandaloneRetryUS = 5000000ULL;
 static unsigned standalonePublishes;
 static void awdlCoexStandalonePublish() { ++standalonePublishes; }
+enum { kStandaloneWaitListener, kStandaloneWaitJoining, kStandaloneWaitBroken, kStandaloneWaitAwdlOff,
+       kStandaloneWaitScan, kStandaloneWaitBusy, kStandaloneWaitRetry, kStandaloneWaitDown, kStandaloneWaitCount };
+static uint32_t awdlCoexStandaloneWaits[kStandaloneWaitCount];
+static uint64_t awdlCoexStandalonePublishedUS;
 static bool ownChannelNone, failNextMacAdd;
 enum { IWX_FLAG_BGSCAN = 64 };
 static uint64_t awdlCoexLastCompletionUS, awdlCoexTxPauseUntilUS;

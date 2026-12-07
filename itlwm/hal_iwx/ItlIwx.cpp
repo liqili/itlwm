@@ -987,13 +987,13 @@ static uint32_t awdlMiFirst149, awdlMiFirst6, awdlMiBlocked149, awdlMiBlocked6, 
 // stays "awaiting" until its paired end, so no second request goes out on the same MAC. Also a startup timeline: until the
 // follower starts, the time each prerequisite blocked it, then the first session and the first successful start.
 static uint32_t awdlSchedSpFailedStarts;
-static uint64_t awdlStartBlockUS[9], awdlStartLastTickUS, awdlStartFirstSessionUS, awdlStartFirstOkUS;
+static uint64_t awdlStartBlockUS[10], awdlStartLastTickUS, awdlStartFirstSessionUS, awdlStartFirstOkUS;
 static uint8_t awdlStartLastBlock;
 static void awdlStartNote(unsigned why, uint64_t nowUS, bool followerStarted)
 {
     if (followerStarted)
         return;
-    if (awdlStartLastTickUS && why < 9 && nowUS > awdlStartLastTickUS)
+    if (awdlStartLastTickUS && why < 10 && nowUS > awdlStartLastTickUS)
         awdlStartBlockUS[why] += nowUS - awdlStartLastTickUS;
     awdlStartLastTickUS = nowUS;
     awdlStartLastBlock = uint8_t(why);
@@ -1033,6 +1033,8 @@ static void itlFwDiagPublish();
 static uint8_t awdlCoexSettleWidth;
 static uint64_t awdlCoexSettleSinceUS;
 static uint32_t awdlCoexMovesSettleDropped;
+static uint32_t awdlCoexMovesForMacOS;   // moves not held because the scheduler was paused for that channel
+static int awdlCoexMovesForMacOSWant;
 // The listener's last width decision, for ITLAWDLCoexWidth (PR #88: a listener left at 20 MHz). Taken in
 // awdlCoexRetarget: the choice and what decided its width, and what a move to it is waiting for.
 struct AwdlCoexWidthNote {
@@ -1100,12 +1102,23 @@ static int awdlCoexStandaloneLastErr;
 static const char *awdlCoexStandaloneState = "off";
 static constexpr uint64_t kAwdlCoexStandaloneRetryUS = 5000000ULL;
 static uint32_t awdlCoexStandaloneAwStarts;
+// Coex ticks with no network, by what held the listener back (the state string only keeps the last reason):
+// station's listener still up, joining, broken, macOS AWDL off, scan running, operation in flight, retry wait,
+// interface not up.
+enum { kStandaloneWaitListener, kStandaloneWaitJoining, kStandaloneWaitBroken, kStandaloneWaitAwdlOff,
+       kStandaloneWaitScan, kStandaloneWaitBusy, kStandaloneWaitRetry, kStandaloneWaitDown, kStandaloneWaitCount };
+static uint32_t awdlCoexStandaloneWaits[kStandaloneWaitCount];
+static uint64_t awdlCoexStandalonePublishedUS;
 static void awdlCoexStandalonePublish()
 {
-    char text[200];
-    snprintf(text, sizeof(text), "%s; tries %u adds %u removes %u failed %u (last error %d); AW starts on own clock %u",
+    char text[320];
+    const uint32_t *w = awdlCoexStandaloneWaits;
+    snprintf(text, sizeof(text), "%s; tries %u adds %u removes %u failed %u (last error %d); AW starts on own clock %u; "
+             "ticks waiting: station's listener %u joining %u broken %u AWDL off %u scan %u busy %u retry %u down %u",
              awdlCoexStandaloneState, awdlCoexStandaloneTries, awdlCoexStandaloneAdds, awdlCoexStandaloneRemoves,
-             awdlCoexStandaloneFails, awdlCoexStandaloneLastErr, awdlCoexStandaloneAwStarts);
+             awdlCoexStandaloneFails, awdlCoexStandaloneLastErr, awdlCoexStandaloneAwStarts,
+             w[kStandaloneWaitListener], w[kStandaloneWaitJoining], w[kStandaloneWaitBroken], w[kStandaloneWaitAwdlOff],
+             w[kStandaloneWaitScan], w[kStandaloneWaitBusy], w[kStandaloneWaitRetry], w[kStandaloneWaitDown]);
     IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLNoStation", text);
 }
 static inline bool awdlCoexStandaloneOn(const struct iwx_softc *sc)
@@ -8322,6 +8335,7 @@ static void awdlCoexPublish()
         root->setProperty("ITLAWDLCoexMoves", awdlCoexMoves, 32);
         root->setProperty("ITLAWDLCoexMoveFailures", awdlCoexMoveFailures, 32);
         root->setProperty("ITLAWDLCoexMovesSettleDropped", awdlCoexMovesSettleDropped, 32);
+        root->setProperty("ITLAWDLCoexMovesForMacOS", awdlCoexMovesForMacOS, 32);
         {
             // PR #88: why the listener has the width it has, and what a move to the current choice waits for.
             const AwdlCoexWidthNote &n = awdlCoexWidthNote;
@@ -9552,24 +9566,35 @@ awdlCoexTxTask(void *arg)
         !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
     // -itlawdlnostation: while the station isn't associated and macOS has AWDL on, the listener on its own (see
     // awdlCoexStandaloneGen). Not while the station is joining, a scan runs, or a listener operation is in flight.
+    if (awdlCoexNoStation && awdlCoexProbe && awdlCoexWant && !up && ic->ic_state <= IEEE80211_S_SCAN)
+        ++awdlCoexStandaloneWaits[kStandaloneWaitDown];
     if (awdlCoexNoStation && awdlCoexProbe && awdlCoexWant && up && ic->ic_state <= IEEE80211_S_SCAN) {
         const int gen = sc->sc_generation;
         const uint64_t now = awdlUptimeUS();
         const char *before = awdlCoexStandaloneState;
         if (awdlCoexAdded && awdlCoexGeneration == gen) {
-            awdlCoexStandaloneState = awdlCoexStandaloneOn(sc) ? "on: listener up without a network" :
-                                                                  "waiting: the station's listener is still up";
+            const bool own = awdlCoexStandaloneOn(sc);
+            if (!own)
+                ++awdlCoexStandaloneWaits[kStandaloneWaitListener];
+            awdlCoexStandaloneState = own ? "on: listener up without a network" :
+                                            "waiting: the station's listener is still up";
         } else if (awdlCoexStationReadyGen == gen || awdlCoexStationTransitionGen == gen) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitJoining];
             awdlCoexStandaloneState = "waiting: the station is joining";
         } else if (awdlCoexBrokenGeneration == gen) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitBroken];
             awdlCoexStandaloneState = "off until the firmware restarts: a listener command failed";
         } else if (!itlAWDLSyncOn) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitAwdlOff];
             awdlCoexStandaloneState = "waiting: macOS has AWDL off";
         } else if (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitScan];
             awdlCoexStandaloneState = "waiting: a scan is running";
         } else if (awdlCoexAddingGen == gen || awdlCoexRemovingGen == gen || awdlCoexTxSettingUpGen == gen) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitBusy];
             awdlCoexStandaloneState = "waiting: a listener operation is in flight";
         } else if (now < awdlCoexStandaloneRetryUS) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitRetry];
             awdlCoexStandaloneState = "waiting: retrying after a failed add";
         } else {
             awdlCoexStandaloneGen = gen;
@@ -9586,8 +9611,10 @@ awdlCoexTxTask(void *arg)
             }
             awdlCoexStandalonePublish();
         }
-        if (before != awdlCoexStandaloneState)
+        if (before != awdlCoexStandaloneState || now - awdlCoexStandalonePublishedUS >= 2000000ULL) {
+            awdlCoexStandalonePublishedUS = now;
             awdlCoexStandalonePublish();
+        }
         if (awdlStopping || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
             return;
     }
@@ -20252,12 +20279,12 @@ static void awdlSchedSpPublish()
             IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedFollowErr", fe);
         }
         {
-            char sd[600];
+            char sd[720];
             auto ms = [](uint64_t us) { return (unsigned long long)(us / 1000ULL); };
             snprintf(sd, sizeof(sd), "delay %llu s; first tick %llu ms uptime; follower started %llu ms after it; safe %s: "
                      "settled at %llu ms, settle waits %u, restarts %u, resumes %u, Wi-Fi re-inits %u; blocked ms before start: station %llu, "
                      "no sync %llu, sync settling %llu, no plan %llu, move %llu, recent move %llu, start delay %llu, "
-                     "handle %llu (last %u); first session at %llu ms, first good start at %llu ms uptime; failed starts %u",
+                     "handle %llu, paused for macOS's channel %llu (last %u); first session at %llu ms, first good start at %llu ms uptime; failed starts %u",
                      (unsigned long long)(awdlSchedStartDelayUS / 1000000ULL),
                      ms(awdlSchedSpFirstTickUS),
                      (unsigned long long)(awdlSchedFollowStartedUS && awdlSchedSpFirstTickUS &&
@@ -20267,7 +20294,8 @@ static void awdlSchedSpPublish()
                      awdlSchedSettleWaits, awdlSchedRestarts, awdlSchedResumes, awdlSchedReinits,
                      ms(awdlStartBlockUS[1]),
                      ms(awdlStartBlockUS[2]), ms(awdlStartBlockUS[3]), ms(awdlStartBlockUS[4]), ms(awdlStartBlockUS[5]),
-                     ms(awdlStartBlockUS[6]), ms(awdlStartBlockUS[7]), ms(awdlStartBlockUS[8]), unsigned(awdlStartLastBlock),
+                     ms(awdlStartBlockUS[6]), ms(awdlStartBlockUS[7]), ms(awdlStartBlockUS[8]), ms(awdlStartBlockUS[9]),
+                     unsigned(awdlStartLastBlock),
                      ms(awdlStartFirstSessionUS), ms(awdlStartFirstOkUS), awdlSchedSpFailedStarts);
             IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedStart", sd);
         }
@@ -20776,6 +20804,8 @@ awdlSchedSpTick(struct iwx_softc *sc)
             // the status and the listener's channel counts stay current while paused (every 10th tick).
             if (++awdlSchedPausedTicks % 10 == 0)
                 awdlSchedSpPublish();
+            // a pause before the follower's first start is its own reason (9), not the last one noted.
+            awdlStartNote(9, now, awdlSchedFollowStartedUS != 0);
             return;
         }
     }
@@ -20796,7 +20826,7 @@ awdlSchedSpTick(struct iwx_softc *sc)
             ++awdlSchedSettleWaits;
     }
     // why the follower isn't running yet (2 no sync, 3 sync < settle, 4 no plan, 5 move, 6 recent move,
-    // 7 start delay, 8 handle not ready).
+    // 7 start delay, 8 handle not ready; 9, noted above: paused for macOS's channel).
     unsigned why = 0;
     if (!settled)
         why = !awdlSchedSyncOnSinceUS ? 2 : now - awdlSchedSyncOnSinceUS < kAwdlSchedSettleUS ? 3 :
@@ -21845,7 +21875,21 @@ awdlCoexRetarget(struct iwx_softc *sc)
         !awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(have)) && awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(want));
     if (haveUnvisited && awdlCoexSettleWant)
         awdlCoexSettleWant = 0;
-    if (!safetyNarrowing && !haveUnvisited && !awdlCoexMovePending && want != 6 && have && have != 6 &&
+    // Not held either while the scheduler is paused because macOS wants this very channel (#101): no AW starts go
+    // out meanwhile, so on Ventura nothing works and there is no transfer to protect, and macOS's steady sends on
+    // awdl0 never leave 30 s of quiet. 2026-12-07, X1 Carbon: the router's country (DE) made macOS drop 149 for
+    // 44 while the firmware still allowed 149, and the listener stayed on 149, paused, for over 200 s after boot.
+    const bool macOSWaitsForIt = ItlAWDL::moveForMacOS(awdlSchedPaused, want, awdlSchedMacChanWant);
+    if (macOSWaitsForIt) {
+        awdlCoexSettleWant = 0;
+        if (awdlCoexMovesForMacOSWant != want) {   // once per channel macOS waits for
+            awdlCoexMovesForMacOSWant = want;
+            ++awdlCoexMovesForMacOS;
+        }
+    } else {
+        awdlCoexMovesForMacOSWant = 0;
+    }
+    if (!safetyNarrowing && !haveUnvisited && !macOSWaitsForIt && !awdlCoexMovePending && want != 6 && have && have != 6 &&
         awdlCoexChannelUsable(ic, unsigned(have))) {
         // A choice from an earlier listener (another generation) starts over.
         if (want != awdlCoexSettleWant || width != awdlCoexSettleWidth || awdlCoexSettleGen != gen) {

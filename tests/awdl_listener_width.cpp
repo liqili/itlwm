@@ -24,6 +24,27 @@ int main() {
     assert(moveWaitName(MoveWait::None)[0] == 'n' && moveWaitName(MoveWait::WidenQuiet)[0] == 'w');
     ++cases;
 
+    // 2026-12-07 boot: the router's country (DE) made macOS drop 149 for 44; the listener stayed on 149 and the
+    // scheduler paused. macOS sent on awdl0 every few seconds, so the 30 s quiet never came. Replayed for 300 s with
+    // a send every 4 s: the old hold never lets the move through; skipped while paused for 44, it goes at once.
+    {
+        uint64_t heldOld = 0, heldNew = 0;
+        const uint64_t boot = now, choiceSince = boot;
+        for (uint64_t t = boot; t < boot + 300000000; t += 113000) {   // coex ticks
+            const uint64_t lastData = t - (t - boot) % 4000000;
+            const bool oldHeld = moveWait(false, t, choiceSince, lastData, S, Q) != MoveWait::None;
+            const bool newHeld = !moveForMacOS(true, 44, 44) && oldHeld;
+            heldOld += oldHeld ? 113000 : 0;
+            heldNew += newHeld ? 113000 : 0;
+        }
+        assert(heldOld >= 299000000 && heldNew == 0);
+        std::printf("listener 149 -> 44 for macOS, sends every 4 s: held %llu s before, %llu s now\n",
+                    (unsigned long long)(heldOld / 1000000), (unsigned long long)(heldNew / 1000000));
+        // Only for macOS's own channel while paused: another choice, or no pause, keeps the waits.
+        assert(!moveForMacOS(true, 149, 44) && !moveForMacOS(false, 44, 44) && !moveForMacOS(true, 0, 0));
+        cases += 4;
+    }
+
     // After a drain timeout (the 12-03 stall: a router reconnect, then a widening whose queue didn't drain, left
     // listener TX off for the boot): rebuild once the move lands or is called off untouched, never when the
     // firmware state is unknown, and only a few times per generation.
