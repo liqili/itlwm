@@ -601,12 +601,26 @@ struct JoinRequest {
     uint8_t rsn[257];
 };
 
+// A PMK is exactly 32 bytes. An MSK is 64 and its first 32 bytes are the PMK (802.11-2020
+// 12.7.1.3), so an MSK of either size is accepted; cipher types from apple80211_cipher_type:
+// 6 PMK, 7 PMKSA, 9 MSK.
 inline bool validCipherKey(uint32_t cipher, uint32_t length, uint16_t flags,
                            uint16_t index, uint32_t rscLength) {
     // Native WCL accepts PMK/MSK for enterprise, not legacy PTK/GTK.
     (void)flags; // PTK/GTK selectors do not apply to PMK material.
     (void)index;
-    return (cipher == 6 || cipher == 7 || cipher == 9) && length == 32 && rscLength <= 8;
+    if (cipher != 6 && cipher != 7 && cipher != 9) return false;
+    if (cipher == 9) return length >= 32 && length <= 64 && rscLength <= 8;
+    return length == 32 && rscLength <= 8;
+}
+
+// The PMK out of a key WCL delivered: the key itself at 32 bytes, or the first 32 bytes of a
+// 32..64-byte MSK. False for anything else; out must hold 32 bytes.
+inline bool pmkFromKey(uint32_t cipher, const uint8_t *key, uint32_t length, uint8_t *out) {
+    if (!key || !out) return false;
+    if (!validCipherKey(cipher, length, 0, 0, 0)) return false;
+    memcpy(out, key, 32);
+    return true;
 }
 
 inline bool validRSNOverride(const uint8_t *ie, size_t length) {
@@ -631,7 +645,11 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
         return LegacyAuth::Invalid;
     }
     const uint32_t personal = (1u << 1) | (1u << 3) | (1u << 10);
-    const uint32_t enterprise = (1u << 0) | (1u << 2) | (1u << 11);
+    // WPA3-Enterprise and its FT variant, and FT-802.1X, are enterprise joins too: this driver has
+    // no WPA3 and no FT, so they join as WPA2 + 802.1X, the same mapping the V1 path applies at
+    // AirportItlwm.cpp's "hack". Requiring PMF for WPA3-Enterprise-only is a later step.
+    const uint32_t enterprise = (1u << 0) | (1u << 2) | (1u << 7) | (1u << 11) |
+        (1u << 14) | (1u << 15);
     const uint32_t sae = 1u << 12;
     if (j.upperAuth & ~(personal | enterprise | sae)) return LegacyAuth::Invalid;
     // WPA3-Personal is its own authentication type; mixing it with WPA2 is invalid.
@@ -660,10 +678,44 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
         }
         return LegacyAuth::PersonalSAE;
     }
-    if (j.upperAuth & enterprise)
-        return (!j.keyLength || (j.keyLength == 32 && (j.keyCipher == 6 || j.keyCipher == 7))) ?
+    if (j.upperAuth & enterprise) {
+        // A cached PMK may ride along with the join; a 32-byte PMK, a PMKSA, or a 32..64-byte MSK.
+        if (!j.keyLength) return LegacyAuth::Enterprise;
+        uint8_t pmk[32];
+        return pmkFromKey(j.keyCipher, j.key, j.keyLength, pmk) ?
             LegacyAuth::Enterprise : LegacyAuth::Invalid;
+    }
     return LegacyAuth::Invalid;
+}
+
+// The net80211 WPA parameters a join maps to: protocol and AKM bits for ieee80211_wpaparams.
+// Pure, so the host tests run it; it only reads the upper auth bits (apple80211_authtype), and
+// SAE is the caller's own join flavour. WPA proto bits WPA1=1 WPA2=2 and AKM bits 802.1X=1 PSK=2
+// SHA256-802.1X=4 SHA256-PSK=8 SAE=16 are ieee80211_ioctl.h's values.
+struct WpaJoinPlan {
+    uint32_t protos;
+    uint32_t akms;
+};
+inline WpaJoinPlan planWpaJoin(uint32_t upperAuth, bool sae) {
+    WpaJoinPlan plan = {};
+    if (upperAuth & ((1u << 0) | (1u << 1)))
+        plan.protos |= 1; // WPA_PROTO_WPA1: WPA, WPA-PSK
+    // WPA3-Enterprise (bits 14/15) joins as WPA2, like the V1 path's hack; FT bits (7/15) are
+    // plain WPA2 here, net80211 has no FT.
+    if ((upperAuth & ((1u << 2) | (1u << 3) | (1u << 7) | (1u << 10) | (1u << 11) |
+                      (1u << 14) | (1u << 15))) || sae)
+        plan.protos |= 2; // WPA_PROTO_WPA2
+    if (upperAuth & ((1u << 1) | (1u << 3)))
+        plan.akms |= 2; // AKM_PSK: WPA-PSK, WPA2-PSK
+    if (upperAuth & ((1u << 0) | (1u << 2) | (1u << 7)))
+        plan.akms |= 1; // AKM_8021X: WPA, WPA2, FT-802.1X
+    if (upperAuth & (1u << 10))
+        plan.akms |= 8 | 2; // SHA256-PSK networks still answer WPA2
+    if (upperAuth & ((1u << 11) | (1u << 14) | (1u << 15)))
+        plan.akms |= 4 | 1; // SHA256-802.1X alongside plain 802.1X
+    if (sae)
+        plan.akms |= 16;
+    return plan;
 }
 
 inline bool decodeJoin(const void *buffer, size_t length, JoinRequest &out) {

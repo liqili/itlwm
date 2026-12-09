@@ -132,6 +132,12 @@ struct ieee80211_pmk {
 	u_int8_t		pmk_pmkid[IEEE80211_PMKID_LEN];
 	u_int8_t		pmk_macaddr[IEEE80211_ADDR_LEN];
 	u_int8_t		pmk_key[IEEE80211_PMK_LEN];
+#ifndef USE_APPLE_SUPPLICANT
+	/* A full EAP run started or finished for this BSS after this PMK was cached, so the PMK is
+	 * the stale one of the previous run and must not answer a four-way handshake (plan G6).
+	 * ieee80211_pmksa_add of a new key clears it. */
+	int			pmk_stale;
+#endif
 
 	TAILQ_ENTRY(ieee80211_pmk) pmk_next;
 };
@@ -173,6 +179,14 @@ struct	ieee80211_pmk *ieee80211_pmksa_add(struct ieee80211com *,
 	    enum ieee80211_akm, const u_int8_t *, const u_int8_t *, u_int32_t);
 struct	ieee80211_pmk *ieee80211_pmksa_find(struct ieee80211com *,
 	    struct ieee80211_node *, const u_int8_t *);
+#ifndef USE_APPLE_SUPPLICANT
+/* Mark this BSS's cached PMKs stale (plan G6): a full EAP run means the next handshake must use
+ * the PMK of the run that is starting, not one cached before it. */
+void	ieee80211_pmksa_invalidate(struct ieee80211com *, const u_int8_t *);
+/* Answer the four-way Message 1 that arrived before the supplicant's PMK, if one is stashed
+ * fresh for this node (plan G5; the stash is ic_eapol_msg1). */
+void	ieee80211_answer_stashed_msg1(struct ieee80211com *, struct ieee80211_node *);
+#endif
 void	ieee80211_derive_ptk(enum ieee80211_akm, const u_int8_t *,
 	    const u_int8_t *, const u_int8_t *, const u_int8_t *,
 	    const u_int8_t *, struct ieee80211_ptk *);

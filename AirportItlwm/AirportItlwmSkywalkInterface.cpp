@@ -17,6 +17,7 @@
 #include <net80211/ieee80211_node.h>
 #include <net80211/ieee80211_ioctl.h>
 #include <net80211/ieee80211_priv.h>
+#include <EnterprisePMK.hpp>
 
 #ifdef AIRPORT_WCL
 extern IOCommandGate *_fCommandGate;
@@ -108,6 +109,9 @@ static uint32_t effectiveAuthUpper(uint32_t authtype_upper)
     if (authtype_upper == APPLE80211_AUTHTYPE_WPA3_SAE || authtype_upper == APPLE80211_AUTHTYPE_WPA3_FT_SAE)
         authtype_upper |= APPLE80211_AUTHTYPE_WPA2_PSK;
     if (authtype_upper == APPLE80211_AUTHTYPE_WPA3_ENTERPRISE || authtype_upper == APPLE80211_AUTHTYPE_WPA3_FT_ENTERPRISE)
+        authtype_upper |= APPLE80211_AUTHTYPE_WPA2;
+    // FT-802.1X without a WPA2 bit still negotiates WPA2 here; this build has no FT mobility.
+    if (authtype_upper & APPLE80211_AUTHTYPE_FT_8021X)
         authtype_upper |= APPLE80211_AUTHTYPE_WPA2;
 #endif
     return authtype_upper;
@@ -208,6 +212,12 @@ IOReturn AirportItlwmSkywalkInterface::associateSSID(uint8_t *ssid, uint32_t ssi
             ieee80211_ioctl_setnwkeys(ic, &nwkey);
         }
     }
+    // The join's diagnostics start here (plan G8); eapolclient's frames, the PMK handoff and the
+    // four-way handshake add to them as the join runs.
+    ic->ic_enterprise.reset();
+    ic->ic_enterprise.authUpper = authtype_upper;
+    ic->ic_eapol_msg1.clear();
+    enterprisePublish(ic);
     return kIOReturnSuccess;
 }
 
@@ -433,6 +443,17 @@ setAUTH_TYPE(struct apple80211_authtype_data *ad)
     return kIOReturnSuccess;
 }
 
+// Publish the enterprise join's counters (plan G8). The text is the shared formatter in
+// EnterpriseDiag.hpp: counts, cipher numbers and return codes only, never keys, identities or SSIDs.
+void AirportItlwmSkywalkInterface::enterprisePublish(const ieee80211com *ic) const
+{
+    if (!ic || !instance)
+        return;
+    char text[256];
+    ic->ic_enterprise.text(text, sizeof(text));
+    instance->setProperty("ItlwmEnterprise", text);
+}
+
 IOReturn AirportItlwmSkywalkInterface::
 setCIPHER_KEY(struct apple80211_key *key)
 {
@@ -479,22 +500,54 @@ setCIPHER_KEY(struct apple80211_key *key)
             }
             break;
         case APPLE80211_CIPHER_PMK:
+            // A personal network's supplicant hands its PMK here; the driver derives and installs
+            // the keys itself, so the old path ignores this and answers success. Keep that: a
+            // failure return makes the supplicant abort a personal join.
             XYLog("Setting WPA PMK is not supported\n");
             break;
-        case APPLE80211_CIPHER_MSK:
-            XYLog("Setting MSK\n");
-            if (!fHalService->get80211Controller()->ic_bss || key->key_len < 32)
-                return kIOReturnBadArgument;
-            ieee80211_pmksa_add(fHalService->get80211Controller(), IEEE80211_AKM_8021X,
-                                fHalService->get80211Controller()->ic_bss->ni_macaddr, key->key, 0);
-            break;
         case APPLE80211_CIPHER_PMKSA:
-            XYLog("Setting WPA PMKSA\n");
-            if (!fHalService->get80211Controller()->ic_bss || key->key_len < 32)
+        case APPLE80211_CIPHER_MSK: {
+            // eapolclient hands the PMK (or the 64-byte MSK whose first 32 bytes are the PMK) to
+            // the driver after EAP-Success. Cache it under the AKM the association negotiated
+            // (EnterprisePMK.hpp, G3): the associate path above enables both 802.1X AKMs, and
+            // net80211 picks SHA256-802.1X whenever the AP offers it, so always caching under
+            // plain 802.1X left the PMK unfound and the 4-way handshake dead.
+            struct ieee80211com *ic = fHalService->get80211Controller();
+            struct ieee80211_node *ni = ic->ic_bss;
+            if (!ni)
+                return kIOReturnNotReady;
+            if (key->key_len < 32 || key->key_len > APPLE80211_KEY_BUFF_LEN)
                 return kIOReturnBadArgument;
-            ieee80211_pmksa_add(fHalService->get80211Controller(), IEEE80211_AKM_8021X,
-                                fHalService->get80211Controller()->ic_bss->ni_macaddr, key->key, 0);
+            uint8_t any = 0;
+            for (unsigned i = 0; i < IEEE80211_ADDR_LEN; ++i) any |= key->key_ea.octet[i];
+            if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid))
+                return kIOReturnBadArgument;
+            if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+                // Not an 802.1X association: a personal network, or an enterprise PMK delivered
+                // before the AKM was negotiated. Do what the old path did — cache under plain
+                // 802.1X and answer success — so a personal join is never aborted over a PMK the
+                // driver has no use for. The RUN+AKM gate below applies to enterprise only.
+                ieee80211_pmksa_add(ic, IEEE80211_AKM_8021X, ni->ni_macaddr, key->key, 0);
+                break;
+            }
+            // Nothing to install into before the association; the supplicant only runs once the
+            // 802.1X link is up.
+            if (ic->ic_state != IEEE80211_S_RUN)
+                return kIOReturnNotReady;
+            const uint32_t akms = ItlEnterprise::pmkAkms(ni->ni_rsnakms);
+            struct ieee80211_pmk *pmk = NULL;
+            for (unsigned bit = 0; bit < 32 && !pmk; ++bit)
+                if (akms & (1u << bit))
+                    pmk = ieee80211_pmksa_add(ic, (enum ieee80211_akm)(1u << bit),
+                                              ni->ni_macaddr, key->key, 0);
+            ic->ic_enterprise.noteKeyInstall(key->key_cipher_type, key->key_len,
+                                             uint32_t(pmk ? kIOReturnSuccess : kIOReturnNoMemory), akms);
+            // A Message 1 the AP sent before this PMK arrived can be answered now (G5).
+            if (pmk)
+                ieee80211_answer_stashed_msg1(ic, ni);
+            enterprisePublish(ic);
             break;
+        }
     }
     //fInterface->postMessage(APPLE80211_M_CIPHER_KEY_CHANGED);
     return kIOReturnSuccess;

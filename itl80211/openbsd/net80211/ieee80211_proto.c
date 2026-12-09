@@ -1682,20 +1682,26 @@ ieee80211_check_wpa_supplicant_failure(struct ieee80211com *ic,
 		ni2->ni_assoc_fail |= ic->ic_bss->ni_assoc_fail;
 }
 
-#ifdef AIRPORT_WCL
+#ifndef USE_APPLE_SUPPLICANT
 /*
  * Whether entering RUN raises the link at once. A personal network waits for
  * the driver's own handshake to make the port valid. An 802.1X network can't:
  * macOS's supplicant authenticates first, and the BSD interface's output
  * thread, which carries its EAP frames, runs only while the link is up (#69,
  * runmain). ieee80211_encap still holds back everything but EAPOL until the
- * port is valid.
+ * port is valid. The WCL builds know the join is enterprise from ic_wcl_enterprise;
+ * Sonoma reads the AKM the association negotiated.
  */
 static int
-ieee80211_wcl_run_raises_link(struct ieee80211com *ic, struct ieee80211_node *ni)
+ieee80211_run_raises_link(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
+#ifdef AIRPORT_WCL
 	return !(ic->ic_flags & IEEE80211_F_RSNON) || ni->ni_port_valid ||
 	    ic->ic_wcl_enterprise;
+#else
+	return !(ic->ic_flags & IEEE80211_F_RSNON) || ni->ni_port_valid ||
+	    ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms);
+#endif
 }
 #endif
 
@@ -1981,12 +1987,12 @@ justcleanup:
                     " HE enabled" : "");
 			}
 #if defined(AIRPORT_WCL)
-            if (ieee80211_wcl_run_raises_link(ic, ni)) {
+            if (ieee80211_run_raises_link(ic, ni)) {
 #elif defined(USE_APPLE_SUPPLICANT)
             {
 #elif (defined IO80211FAMILY_V2)
-            if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms) ||
-                !(ic->ic_flags & IEEE80211_F_RSNON)) {
+            // The same decision as the WCL builds, from the AKM the association negotiated (G7).
+            if (ieee80211_run_raises_link(ic, ni)) {
 #else
 			if (!(ic->ic_flags & IEEE80211_F_RSNON)) {
 #endif

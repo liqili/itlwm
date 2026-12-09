@@ -661,6 +661,9 @@ ieee80211_pmksa_add(struct ieee80211com *ic, enum ieee80211_akm akm,
 	}
 	memcpy(pmk->pmk_key, key, IEEE80211_PMK_LEN);
 	pmk->pmk_lifetime = lifetime;	/* XXX not used yet */
+#ifndef USE_APPLE_SUPPLICANT
+	pmk->pmk_stale = 0;	/* a fresh key: usable until a full EAP marks it stale (plan G6) */
+#endif
 #ifndef IEEE80211_STA_ONLY
 	if (ic->ic_opmode == IEEE80211_M_HOSTAP) {
 		ieee80211_derive_pmkid(pmk->pmk_akm, pmk->pmk_key,
@@ -684,6 +687,10 @@ ieee80211_pmksa_find(struct ieee80211com *ic, struct ieee80211_node *ni,
 	struct ieee80211_pmk *pmk;
 
 	TAILQ_FOREACH(pmk, &ic->ic_pmksa, pmk_next) {
+#ifndef USE_APPLE_SUPPLICANT
+		if (pmk->pmk_stale)	/* a full EAP ran after this PMK; not this handshake's PMK (G6) */
+			continue;
+#endif
         if (pmk->pmk_akm == ni->ni_rsnakms &&
             IEEE80211_ADDR_EQ(pmk->pmk_macaddr, ni->ni_macaddr) &&
             (pmkid == NULL ||
@@ -692,3 +699,21 @@ ieee80211_pmksa_find(struct ieee80211com *ic, struct ieee80211_node *ni,
     }
 	return pmk;
 }
+
+#ifndef USE_APPLE_SUPPLICANT
+/*
+ * Mark every cached PMK of a station stale (plan G6). The supplicant starting or
+ * finishing a full EAP run means the AP has forgotten the PMK of the previous one,
+ * so a cached PMK from before it can no longer answer a four-way handshake. The PMK
+ * itself is not touched; the supplicant's next install clears the mark.
+ */
+void
+ieee80211_pmksa_invalidate(struct ieee80211com *ic, const u_int8_t *macaddr)
+{
+	struct ieee80211_pmk *pmk;
+
+	TAILQ_FOREACH(pmk, &ic->ic_pmksa, pmk_next)
+		if (IEEE80211_ADDR_EQ(pmk->pmk_macaddr, macaddr))
+			pmk->pmk_stale = 1;
+}
+#endif

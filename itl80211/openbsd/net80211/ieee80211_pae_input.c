@@ -54,6 +54,19 @@
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
 #include <EAPOLKeyLength.hpp>
+#ifndef USE_APPLE_SUPPLICANT
+#include <kern/clock.h>   /* clock_get_uptime: the Message 1 stash's freshness clock (plan G5) */
+
+/* Uptime in milliseconds; only the two-second stash lifetime is measured with it. */
+static uint32_t
+itlUptimeMs(void)
+{
+    uint64_t abstime, ns;
+    clock_get_uptime(&abstime);
+    absolutetime_to_nanoseconds(abstime, &ns);
+    return (uint32_t)(ns / 1000000);
+}
+#endif
 
 void	ieee80211_recv_4way_msg1(struct ieee80211com *,
                                  struct ieee80211_eapol_key *, struct ieee80211_node *);
@@ -274,6 +287,20 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
         if (pmk == NULL) {
             DPRINTF(("no PMK available for %s\n",
                      ether_sprintf(ni->ni_macaddr)));
+#ifndef USE_APPLE_SUPPLICANT
+            /*
+             * The AP sends Message 1 milliseconds after EAP-Success, while the PMK reaches
+             * the driver only after eapolclient -> airportd -> WCL (plan G5). Keep the newest
+             * Message 1 and answer it the moment a matching PMK is installed; the AP
+             * retransmits only a few times. Bytes: the fixed header through the Key Data.
+             */
+            ic->ic_enterprise.msg1NoPmk++;
+            const uint16_t stashLen = (uint16_t)
+                ((const u_int8_t *)&key[1] - (const u_int8_t *)key + BE_READ_2(key->paylen));
+            if (ic->ic_eapol_msg1.stash((const uint8_t *)key, stashLen, ni->ni_macaddr,
+                                          itlUptimeMs()))
+                ic->ic_enterprise.msg1Stashed++;
+#endif
             return;
         }
         memcpy(ni->ni_pmk, pmk->pmk_key, IEEE80211_PMK_LEN);
@@ -308,6 +335,29 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
     /* send message 2 to authenticator using TPTK */
     (void)ieee80211_send_4way_msg2(ic, ni, key->replaycnt, &tptk);
 }
+
+#ifndef USE_APPLE_SUPPLICANT
+/*
+ * Answer the four-way Message 1 that arrived before the supplicant's PMK (plan G5).
+ * WCL's installWCLKey and the Sonoma setCIPHER_KEY call this once the PMK is cached.
+ * The frame was fully checked by ieee80211_eapol_key_input when it was stashed, and
+ * ieee80211_recv_4way_msg1 reads no byte past the stashed range, so the replay re-runs
+ * only the message itself. take() hands it over exactly once, to the same BSS, fresh.
+ */
+void
+ieee80211_answer_stashed_msg1(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    const uint8_t *frame;
+    uint16_t length;
+
+    if (!ic || !ni)
+        return;
+    if (!ic->ic_eapol_msg1.take(ni->ni_macaddr, itlUptimeMs(), &frame, &length))
+        return;
+    ic->ic_enterprise.msg1Replayed++;
+    ieee80211_recv_4way_msg1(ic, (struct ieee80211_eapol_key *)frame, ni);
+}
+#endif
 
 #ifndef IEEE80211_STA_ONLY
 /*
@@ -588,6 +638,13 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
     /* send message 4 to authenticator */
     if (ieee80211_send_4way_msg4(ic, ni) != 0)
         return;    /* ..authenticator will retry */
+
+#ifndef USE_APPLE_SUPPLICANT
+    /* The pairwise key is installed and Message 4 is out: one four-way handshake has
+     * finished here (plan G8). Counts and numbers only, nothing secret. */
+    ic->ic_enterprise.portValid++;
+    ic->ic_enterprise.akms = ni->ni_rsnakms;
+#endif
     
     /*
      * Only install a new pairwise key if we are still expecting a new key,

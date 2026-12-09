@@ -629,6 +629,19 @@ fallback:
         goto bad;
     }
     
+#ifndef USE_APPLE_SUPPLICANT
+    /* Count the EAPOL frame about to go out (plan G8): eapolclient's EAP frames and the
+     * driver's own handshake messages all pass through here. rxEvents parses the EAPOL
+     * header the same way in both directions; noteTx keeps the packet-type bits only. */
+    if (eh.ether_type == htons(ETHERTYPE_PAE) &&
+        (mbuf_len(m) >= sizeof(struct ether_header) + 4 ||
+         mbuf_pullup(&m, sizeof(struct ether_header) + 4) == 0)) {
+        const uint8_t *pae = mtod(m, const uint8_t *) + sizeof(struct ether_header);
+        ic->ic_enterprise.noteTx(ItlEnterprise::rxEvents(pae,
+            mbuf_pkthdr_len(m) - sizeof(struct ether_header)));
+    }
+#endif
+
     if ((ic->ic_flags & IEEE80211_F_COUNTERM) &&
         ni->ni_rsncipher == IEEE80211_CIPHER_TKIP)
     /* XXX TKIP countermeasures! */;

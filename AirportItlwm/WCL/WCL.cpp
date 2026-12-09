@@ -16,6 +16,7 @@
 #include <net80211/ieee80211_priv.h>
 #include <crypto/sha1.h>
 #include <WCLScanDiag.hpp>
+#include <EnterprisePMK.hpp>
 
 extern IOCommandGate *_fCommandGate;
 
@@ -681,15 +682,31 @@ IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
         key->key_cipher_type == APPLE80211_CIPHER_MSK) {
         // WCL's native user-client rejects PTK/GTK, and delivers a PMK/MSK
         // instead. Use the existing net80211 four-way/group-key handshake.
-        if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms))
+        // The trace keeps cipher and length, never the key (plan G1/G8).
+        itlWCLTrace('k', key->key_cipher_type, key->key_len, 0);
+        if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+            ic->ic_enterprise.noteKeyInstall(key->key_cipher_type, key->key_len, kIOReturnBadArgument, 0);
+            enterprisePublish(ic);
             return kIOReturnBadArgument;
+        }
         uint8_t any = 0;
         for (auto byte : key->key_ea.octet) any |= byte;
-        if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid))
+        if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid)) {
+            ic->ic_enterprise.noteKeyInstall(key->key_cipher_type, key->key_len, kIOReturnBadArgument,
+                                              ni->ni_rsnakms);
+            enterprisePublish(ic);
             return kIOReturnBadArgument;
-        auto pmk = ieee80211_pmksa_add(ic, (enum ieee80211_akm)ni->ni_rsnakms,
+        }
+        // Only the negotiated AKM is looked up later by ieee80211_pmksa_find (G3).
+        const uint32_t akms = ItlEnterprise::pmkAkms(ni->ni_rsnakms);
+        auto pmk = ieee80211_pmksa_add(ic, (enum ieee80211_akm)akms,
                                      ni->ni_macaddr, key->key, 0);
-        IOReturn result = pmk ? kIOReturnSuccess : kIOReturnNoMemory;
+        const IOReturn result = pmk ? kIOReturnSuccess : kIOReturnNoMemory;
+        ic->ic_enterprise.noteKeyInstall(key->key_cipher_type, key->key_len, uint32_t(result), akms);
+        // A Message 1 the AP sent before this PMK arrived can be answered now (G5).
+        if (pmk)
+            ieee80211_answer_stashed_msg1(ic, ni);
+        enterprisePublish(ic);
         return result;
     }
     return kIOReturnUnsupported;
@@ -764,25 +781,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     if (personal || sae || enterprise) {
         ieee80211_wpaparams wpa = {};
         wpa.i_enabled = 1;
-        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA_PSK))
-            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA1;
-        if ((join.upperAuth & (APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK |
-                              APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X)) ||
-            sae)
-            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
-        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2_PSK))
-            wpa.i_akms |= IEEE80211_WPA_AKM_PSK;
-        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA2))
-            wpa.i_akms |= IEEE80211_WPA_AKM_8021X;
-        if (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_PSK) {
-            wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_PSK;
-            wpa.i_akms |= IEEE80211_WPA_AKM_PSK;
-        }
-        if (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_8021X)
-            wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_8021X;
-        if (sae) {
-            wpa.i_akms |= IEEE80211_WPA_AKM_SAE;
-        }
+        // planWpaJoin (WCL.hpp, host-tested): the auth bits to net80211 proto/AKM bits, with
+        // WPA3-Enterprise and FT bits mapped to WPA2 + 802.1X.
+        const AirportWCL::WpaJoinPlan plan = AirportWCL::planWpaJoin(join.upperAuth, sae);
+        wpa.i_protos = plan.protos;
+        wpa.i_akms = plan.akms;
         /* SAE only permits CCMP, never TKIP. */
         wpa.i_ciphers = sae ? IEEE80211_WPA_CIPHER_CCMP :
             IEEE80211_WPA_CIPHER_CCMP | IEEE80211_WPA_CIPHER_TKIP;
@@ -822,17 +825,28 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
                 memcpy(ic->ic_psk, join.key, sizeof(ic->ic_psk));
             }
             ic->ic_flags |= IEEE80211_F_PSK;
-        } else if (join.keyLength == IEEE80211_PMK_LEN) {
+        } else if (enterprise && join.keyLength) {
+            // A cached PMK rides along with the join (a cached-PMK reconnect). The negotiation hasn't
+            // picked an AKM yet, so cache under both enterprise AKMs (EnterprisePMK.hpp, G3); the
+            // first 32 bytes of an MSK are the PMK.
+            uint8_t pmk[32];
+            if (!AirportWCL::pmkFromKey(join.keyCipher, join.key, join.keyLength, pmk)) {
+                explicit_bzero(&join, sizeof(join));
+                return kIOReturnBadArgument;
+            }
             bool cached = true;
-            if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA2))
-                cached = ieee80211_pmksa_add(ic, IEEE80211_AKM_8021X, join.bssid, join.key, 0) != nullptr;
-            if (cached && (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_8021X))
-                cached = ieee80211_pmksa_add(ic, IEEE80211_AKM_SHA256_8021X, join.bssid, join.key, 0) != nullptr;
+            const uint32_t akms = ItlEnterprise::pmkAkms(0);
+            for (unsigned bit = 0; bit < 32 && cached; ++bit)
+                if (akms & (1u << bit))
+                    cached = ieee80211_pmksa_add(ic, (enum ieee80211_akm)(1u << bit),
+                                                 join.bssid, pmk, 0) != nullptr;
+            explicit_bzero(pmk, sizeof(pmk));
             if (!cached) {
                 clearWCLPMKSA();
                 explicit_bzero(&join, sizeof(join));
                 return kIOReturnNoMemory;
             }
+            ic->ic_enterprise.akms = akms;
         }
     } else if (auth == AirportWCL::LegacyAuth::Wep) {
         ieee80211_nwkey keys = {};
@@ -855,6 +869,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     ic->ic_wcl_scan_requested = false;
     current_authtype_lower = join.lowerAuth;
     current_authtype_upper = join.upperAuth;
+    // Enterprise join starts fresh: a new supplicant run, so no stale Message 1 may survive (G8).
+    ic->ic_enterprise.reset();
+    ic->ic_enterprise.authUpper = current_authtype_upper;
+    ic->ic_eapol_msg1.clear();
+    enterprisePublish(ic);
     explicit_bzero(&join, sizeof(join));
     wclBssValid = false;
     joinPending = true;
@@ -952,6 +971,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     ieee80211_disable_wep(ic);
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
     clearWCLPMKSA();
+    ic->ic_eapol_msg1.clear();
     ic->ic_wcl_enterprise = false;
     ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
     ic->ic_des_esslen = 0;
@@ -1305,6 +1325,10 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         case IEEE80211_EVT_STA_DEAUTH: {
             portAuthorized = false;
             updateWCLLinkQuality(true);
+            if (ic->ic_wcl_enterprise) {
+                ic->ic_enterprise.lastDeauth = ic->ic_deauth_reason;
+                enterprisePublish(ic);
+            }
             AirportWCL::DeauthEvent event = {};
             event.reason = ic->ic_deauth_reason;
             if (ic->ic_bss)

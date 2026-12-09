@@ -45,6 +45,8 @@ bool itlWCLTraceText(char *out, size_t size, uint32_t *version);
 // two words are known to carry the request itself, the remainder of the
 // payload is reserved and still holds whatever the framework had in its
 // buffer.
+struct ieee80211com;
+
 struct apple80211_pm_mode {
     uint32_t mode;         // 0x00, the power mode the framework asks for
     uint32_t flags;        // 0x04
@@ -584,6 +586,11 @@ private:
     u_int32_t current_authtype_lower;
     u_int32_t current_authtype_upper;
     bool disassocIsVoluntary;
+
+    // One ioreg string, "ItlwmEnterprise", for the enterprise join (plan G8): the counters
+    // itl80211 keeps in ic_enterprise, rendered without keys, identities or SSIDs. Published
+    // after every enterprise event, so a join that failed can be read off the interface after.
+    void enterprisePublish(const ieee80211com *ic) const;
 };
 
 

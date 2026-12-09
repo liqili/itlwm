@@ -46,6 +46,11 @@
 #ifndef _NET80211_IEEE80211_VAR_H_
 #define _NET80211_IEEE80211_VAR_H_
 
+#ifndef USE_APPLE_SUPPLICANT
+#include <EnterpriseDiag.hpp>   /* ItlEnterprise::Diag: the enterprise join counters (plan G8) */
+#include <EAPOLMsg1Stash.hpp>   /* ItlEAPOL::Msg1Stash: the pre-PMK Message 1 stash (plan G5) */
+#endif
+
 /*
  * Definitions for IEEE 802.11 drivers.
  */
@@ -460,6 +465,14 @@ struct ieee80211com {
     uint32_t ic_wcl_scan_away_time_ms;
     uint64_t ic_wcl_tx_packets[4];
     uint64_t ic_wcl_rx_packets[4];
+#endif
+#ifndef USE_APPLE_SUPPLICANT
+    /* WPA2-Enterprise: the last four-way Message 1 that arrived before the supplicant's PMK
+     * (EAPOLMsg1Stash.hpp, plan G5) and the join's counters (EnterpriseDiag.hpp, plan G8).
+     * V1 builds hand keys to Apple's supplicant and never run the net80211 PAE, so they
+     * neither field nor code (their kext stays byte-identical). */
+    ItlEAPOL::Msg1Stash ic_eapol_msg1;
+    ItlEnterprise::Diag ic_enterprise;
 #endif
     void            (*ic_event_handler)(struct ieee80211com *, int, void *);
 	CTimeout*		ic_bgscan_timeout;

@@ -1156,6 +1156,18 @@ ieee80211_enqueue_data(struct ieee80211com *ic, mbuf_t m,
         if ((ic->ic_flags & IEEE80211_F_RSNON) &&
             eh->ether_type == htons(ETHERTYPE_PAE)) {
             ifp->netStat->inputPackets++;
+#ifndef USE_APPLE_SUPPLICANT
+            /* Count this EAPOL frame for the enterprise join (plan G8), and when it says a full
+             * EAP run started or finished, mark this BSS's cached PMK unusable (plan G6). The
+             * pullup only guarantees the four header bytes the counter reads. */
+            if (mbuf_len(m) >= sizeof(*eh) + 4 || mbuf_pullup(&m, sizeof(*eh) + 4) == 0) {
+                eh = mtod(m, struct ether_header *);
+                const uint32_t events = ItlEnterprise::rxEvents((const uint8_t *)eh + sizeof(*eh),
+                                                                 mbuf_pkthdr_len(m) - sizeof(*eh));
+                if (ic->ic_enterprise.noteRx(events))
+                    ieee80211_pmksa_invalidate(ic, ni->ni_macaddr);
+            }
+#endif
 #if NBPFILTER > 0
             /*
              * If we forward frame into transmitter of the AP,
