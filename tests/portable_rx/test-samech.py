@@ -34,6 +34,13 @@ struct ieee80211_node { Phy *in_phyctxt=nullptr; };
 struct iwx_node { Phy *in_phyctxt=nullptr; };
 struct ieee80211com { ieee80211_node *ic_bss=nullptr; uint8_t ic_myaddr[6]={0,1,2,3,4,5}; };
 struct iwx_softc { ieee80211com sc_ic; int sc_generation=1; };
+// -itlawdlnostation's helpers (ItlIwx.cpp), with no standalone listener here: the BSS node's PHY context, as before.
+struct iwx_phy_ctxt { ieee80211_channel *channel=nullptr; };   // Phy's layout
+static bool awdlCoexStandaloneOn(const iwx_softc *) { return false; }
+static const iwx_phy_ctxt *awdlStationPhy(iwx_softc *sc) {
+ auto *in=(iwx_node *)sc->sc_ic.ic_bss;
+ return in && in->in_phyctxt && in->in_phyctxt->channel ? reinterpret_cast<const iwx_phy_ctxt *>(in->in_phyctxt) : nullptr;
+}
 static unsigned ieee80211_chan2ieee(ieee80211com*,const ieee80211_channel *p){return p->number;}
 struct iwx_mac_ctx_cmd { uint32_t id_and_color,action,mac_type,tsf_id; uint8_t node_addr[6],bssid_addr[6];uint32_t cck_rates,ofdm_rates,filter_flags; struct { uint32_t is_assoc,bi,bi_reciprocal,dtim_interval,dtim_reciprocal,listen_interval,assoc_id; } sta; };
 enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_REMOVE=3,IWX_FW_MAC_TYPE_LISTENER=4,IWX_FW_MAC_TYPE_P2P_DEVICE=6,IWX_FW_MAC_TYPE_P2P_STA=7,IWX_TSF_ID_B=1,IWX_MAC_CONTEXT_CMD=77,kAwdlCoexMacId=1,kCoexBaTxAsking=1,kCoexBaTxAgreed=2 };

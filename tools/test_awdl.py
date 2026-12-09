@@ -7,7 +7,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_capabilities", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_build_guard", "awdl_rx_fuzz", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_reported_country", "awdl_capabilities", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_build_guard", "awdl_rx_fuzz", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
         output = Path(directory) / name
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
@@ -44,6 +44,8 @@ subprocess.run(["python3", str(root / "tests/monitor_channel.py")], check=True)
 subprocess.run(["python3", str(root / "tests/monitor_probe.py")], check=True)
 # AWDL recovery across Wi-Fi reassociation: extracted production methods under ASan/UBSan (PR #12).
 subprocess.run(["python3", str(root / "tests/awdl_reconnect_recovery.py")], check=True)
+# -itlawdlnostation on Ventura: the real AW start/end and sync clock with no scheduler, through a leave and a join.
+subprocess.run(["python3", str(root / "tests/awdl_nostation_awstart.py")], check=True)
 # Joins in crowded places and on 802.1X networks: extracted net80211 bodies (#69, runmain).
 subprocess.run(["python3", str(root / "tests/node_cache_join.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_enterprise_link.py")], check=True)

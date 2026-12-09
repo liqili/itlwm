@@ -39,6 +39,14 @@ inline MoveWait moveWait(bool widen, uint64_t now, uint64_t sinceUS, uint64_t la
     return MoveWait::None;
 }
 
+// Whether a move to `want` skips the settle and quiet waits because the scheduler is paused until the listener is on
+// macOS's own AirDrop channel (#101): nothing works while it pauses (no AW starts), so there is no transfer to
+// protect, and macOS's own sends on awdl0 never leave the 30 s of quiet (2026-12-07: 149 -> 44 held 200+ s).
+inline bool moveForMacOS(bool schedPaused, int want, unsigned macOSWant)
+{
+    return schedPaused && want > 0 && unsigned(want) == macOSWant;
+}
+
 // A move whose drain timed out flushed and removed the listener's station and queue first. Once that teardown
 // succeeded the firmware holds none of the listener's frames, so a fresh station and queue can be set up again:
 // after the PHY and MAC moved (Moved), or when the move was called off before the PHY was touched (Untouched).

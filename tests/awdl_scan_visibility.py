@@ -60,6 +60,7 @@ static void mbuf_freem(Packet *m) { assert(!m->freed); m->freed = true; }
 static unsigned ieee80211_chan2ieee(ieee80211com *, ieee80211_channel *c) { return c->number; }
 
 static bool awdlSchedCh6, awdlSchedCh6Added, awdlCoexProbe;
+static bool awdlCoexStandaloneLive, awdlCoexAdded;   // -itlawdlnostation (off here)
 static bool awdlCoexPromiscLive, awdlCoexPromiscUncertain, awdlRxMacMaskValid;
 static unsigned awdlRxMacMask, awdlCoexChannel;
 static unsigned awdlScanFramesPassed, awdlSchedCh6Dropped;

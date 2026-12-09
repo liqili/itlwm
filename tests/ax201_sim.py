@@ -336,6 +336,7 @@ struct ieee80211com { void *ic_bss; ieee80211_channel ic_channels[256]; };
 static unsigned ieee80211_chan2ieee(ieee80211com *, const ieee80211_channel *c) { return c->number; }
 struct iwx_softc { int sc_device_family; ieee80211com sc_ic; };
 static bool awdlCoexProbe, awdlCoexPromiscLive, awdlCoexPromiscUncertain;
+static bool awdlCoexStandaloneLive, awdlCoexAdded;   // -itlawdlnostation: no standalone listener here
 static unsigned awdlCoexChannel;
 constexpr uint32_t kAwdlCoexMacId = ''' + listener_mac_id + r''';
 static bool awdlRxMacMaskValid;

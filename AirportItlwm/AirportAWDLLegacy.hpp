@@ -18,6 +18,7 @@
 #include "AWDLRequestedValue.hpp"
 #include "AWDLInactiveProtocol.hpp"
 #include <AWDLTxPass.hpp>
+#include <AWDLPeerCache.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 
@@ -45,6 +46,9 @@ public:
     unsigned heldShortTransmit() const { return transmitHeldShort; }
     bool ready() const { return isSetUp && workLoop; }
     IOWorkLoop *sharedWorkLoop() const { return workLoop; }
+    // -itlpeercache: posts the chip's indications for the peer-cache requests awdl0 accepted (event 51), from the
+    // driver's timers under the shared work loop's gate, never from inside IO80211's request.
+    void runPeerCache();
 
 private:
     IOReturn handleSet(int request, void *data);
@@ -64,6 +68,8 @@ private:
                      const uint8_t *execSlots);
     void publishRequestedSequence();
     void publishCounters();
+    IOReturn setPeerCacheControl(const void *);
+    void publishPeerCache();
     void currentAddress(uint8_t out[6]);
     IOReturn unsupported(const char *name) {
         setProperty("ItlwmAWDLLastUnsupported", name);
@@ -129,6 +135,13 @@ private:
     uint8_t umiPeer[6] = {};
     uint64_t umiAtUS = 0;
     unsigned umiRequests = 0, umiRejected = 0, umiSent = 0, umiStale = 0;
+    // -itlpeercache (setPeerCacheControl): the indications owed for the requests accepted, under configurationLock,
+    // and what IO80211 asked, for ITLAWDLPeerCache (only the last two address bytes are kept).
+    bool peerCacheAccept = false;
+    ItlAWDL::PeerCacheRequests peerCache{};
+    unsigned peerCacheAdds = 0, peerCacheUpdates = 0, peerCacheDeletes = 0, peerCacheOther = 0, peerCacheRefused = 0;
+    uint32_t peerCacheLastOp = 0, peerCacheLastVersion = 0;
+    uint8_t peerCacheLastPeer[2] = {};
     ItlAWDLRequestedValue<apple80211_awdl_bssid> requestedBSSID;
     ItlAWDLRequestedValue<apple80211_awdl_sync_params> requested_AWDL_SYNC_PARAMS;
     ItlAWDLRequestedValue<apple80211_awdl_extension_state_machine_parameter> requested_AWDL_EXTENSION_STATE_MACHINE_PARAMETERS;

@@ -376,6 +376,7 @@ static bool awdlSchedAwEnd;
 static bool awdlSchedAwOpen;                 // a start was posted and not yet closed
 static uint32_t awdlSchedAwOpenEaw;
 static ItlAWDL::Clock awdlSchedAwOpenClock = ItlAWDL::ownClock();
+static bool awdlSchedAwOpenOwn;              // -itlawdlnostation: that AW is on our own clock (no scheduler)
 static uint32_t awdlSchedAwEndServed, awdlSchedAwEndLate, awdlSchedAwEndClockMoved;
 static uint64_t awdlSchedAwEndBcnSince;      // station-up time for the beacon estimate (0 = station down)
 static ItlAWDL::Clock awdlSchedPlanClockNow = ItlAWDL::ownClock();   // the clock the follower last used
@@ -986,13 +987,13 @@ static uint32_t awdlMiFirst149, awdlMiFirst6, awdlMiBlocked149, awdlMiBlocked6, 
 // stays "awaiting" until its paired end, so no second request goes out on the same MAC. Also a startup timeline: until the
 // follower starts, the time each prerequisite blocked it, then the first session and the first successful start.
 static uint32_t awdlSchedSpFailedStarts;
-static uint64_t awdlStartBlockUS[9], awdlStartLastTickUS, awdlStartFirstSessionUS, awdlStartFirstOkUS;
+static uint64_t awdlStartBlockUS[10], awdlStartLastTickUS, awdlStartFirstSessionUS, awdlStartFirstOkUS;
 static uint8_t awdlStartLastBlock;
 static void awdlStartNote(unsigned why, uint64_t nowUS, bool followerStarted)
 {
     if (followerStarted)
         return;
-    if (awdlStartLastTickUS && why < 9 && nowUS > awdlStartLastTickUS)
+    if (awdlStartLastTickUS && why < 10 && nowUS > awdlStartLastTickUS)
         awdlStartBlockUS[why] += nowUS - awdlStartLastTickUS;
     awdlStartLastTickUS = nowUS;
     awdlStartLastBlock = uint8_t(why);
@@ -1032,6 +1033,8 @@ static void itlFwDiagPublish();
 static uint8_t awdlCoexSettleWidth;
 static uint64_t awdlCoexSettleSinceUS;
 static uint32_t awdlCoexMovesSettleDropped;
+static uint32_t awdlCoexMovesForMacOS;   // moves not held because the scheduler was paused for that channel
+static int awdlCoexMovesForMacOSWant;
 // The listener's last width decision, for ITLAWDLCoexWidth (PR #88: a listener left at 20 MHz). Taken in
 // awdlCoexRetarget: the choice and what decided its width, and what a move to it is waiting for.
 struct AwdlCoexWidthNote {
@@ -1080,6 +1083,58 @@ static uint32_t awdlCoexTxSettingUpOwner, awdlCoexTxSettingUpNext;
 // A failed transition leaves it withdrawn until a later successful RUN/restart.
 static int awdlCoexStationReadyGen = -1, awdlCoexStationTransitionGen = -1;
 static uint32_t awdlCoexStationTransitionOwner, awdlCoexStationTransitionNext;
+// -itlawdlnostation: the listener without a Wi-Fi network (docs/ROADMAP.md, "AirDrop without a Wi-Fi network"). The
+// listener needs the station only to decide when it may exist: in own-channel mode it has its own MAC, PHY context,
+// binding and TX station. So while the station isn't associated (net80211 in INIT or SCAN, no station transition),
+// awdlCoexStandaloneEnsure adds it in own-channel mode only, and the AWDL code treats the station as absent: no
+// station channel (awdlStationPhy), promiscuous receive, no scheduler (it needs the station's channel), and AW starts
+// on the listener's own clock (itlAWDLAwStart). iwx_newstate_task removes it before any transition other than
+// another scan, so a join starts with no listener, and the normal listener is added once the station runs.
+// awdlCoexStandaloneGen: the firmware generation whose listener operation is standalone (set before the add, so the
+// add takes the standalone rules; a firmware restart makes it stale). awdlCoexStandaloneLive: a standalone listener
+// exists (for code with no softc, such as itlAWDLAwStart).
+static bool awdlCoexNoStation;
+static int awdlCoexStandaloneGen = -1;
+static bool awdlCoexStandaloneLive;
+static uint32_t awdlCoexStandaloneTries, awdlCoexStandaloneAdds, awdlCoexStandaloneRemoves, awdlCoexStandaloneFails;
+static uint64_t awdlCoexStandaloneRetryUS;
+static int awdlCoexStandaloneLastErr;
+static const char *awdlCoexStandaloneState = "off";
+static constexpr uint64_t kAwdlCoexStandaloneRetryUS = 5000000ULL;
+static uint32_t awdlCoexStandaloneAwStarts;
+// Coex ticks with no network, by what held the listener back (the state string only keeps the last reason):
+// station's listener still up, joining, broken, macOS AWDL off, scan running, operation in flight, retry wait,
+// interface not up.
+enum { kStandaloneWaitListener, kStandaloneWaitJoining, kStandaloneWaitBroken, kStandaloneWaitAwdlOff,
+       kStandaloneWaitScan, kStandaloneWaitBusy, kStandaloneWaitRetry, kStandaloneWaitDown, kStandaloneWaitCount };
+static uint32_t awdlCoexStandaloneWaits[kStandaloneWaitCount];
+static uint64_t awdlCoexStandalonePublishedUS;
+static void awdlCoexStandalonePublish()
+{
+    char text[320];
+    const uint32_t *w = awdlCoexStandaloneWaits;
+    snprintf(text, sizeof(text), "%s; tries %u adds %u removes %u failed %u (last error %d); AW starts on own clock %u; "
+             "ticks waiting: station's listener %u joining %u broken %u AWDL off %u scan %u busy %u retry %u down %u",
+             awdlCoexStandaloneState, awdlCoexStandaloneTries, awdlCoexStandaloneAdds, awdlCoexStandaloneRemoves,
+             awdlCoexStandaloneFails, awdlCoexStandaloneLastErr, awdlCoexStandaloneAwStarts,
+             w[kStandaloneWaitListener], w[kStandaloneWaitJoining], w[kStandaloneWaitBroken], w[kStandaloneWaitAwdlOff],
+             w[kStandaloneWaitScan], w[kStandaloneWaitBusy], w[kStandaloneWaitRetry], w[kStandaloneWaitDown]);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLNoStation", text);
+}
+static inline bool awdlCoexStandaloneOn(const struct iwx_softc *sc)
+{
+    return awdlCoexStandaloneGen == sc->sc_generation;
+}
+// The station's PHY context as the AWDL code reads it: none for a standalone listener. (iwx_auth sets in_phyctxt and
+// only iwx_stop clears it, so without this a standalone listener would see the last network's channel.) Otherwise
+// what the code read before: the BSS node's context, whatever the state.
+static inline struct iwx_phy_ctxt *awdlStationPhy(struct iwx_softc *sc)
+{
+    struct iwx_node *in = (struct iwx_node *)sc->sc_ic.ic_bss;
+    if (awdlCoexStandaloneOn(sc) || !in || !in->in_phyctxt || !in->in_phyctxt->channel)
+        return nullptr;
+    return in->in_phyctxt;
+}
 static bool awdlCoexSetupCurrent(int generation);
 static bool awdlCoexBaQueueCurrent(int generation, uint32_t listener, uint32_t peer, uint8_t slot = 0);
 // Where its last queue allocation stopped, and the number the firmware gave.
@@ -6880,6 +6935,21 @@ static uint8_t awdlMacOverride[6];
 // an AWDL-style listener beside it. Counting only; nothing is sent from it.
 constexpr uint32_t kAwdlCoexMacId = 1;
 static bool awdlCoexProbe, awdlCoexAdded;
+// The state the listener's TX, data and setup may run in: the station associated, or (-itlawdlnostation) a standalone
+// listener while the station is in INIT or SCAN.
+static inline bool awdlCoexStateOk(struct iwx_softc *sc)
+{
+    const enum ieee80211_state state = sc->sc_ic.ic_state;
+    return awdlCoexStandaloneOn(sc) ? state <= IEEE80211_S_SCAN : state == IEEE80211_S_RUN;
+}
+// The listener's PHY context: its own in own-channel mode, else the station's (none for a standalone listener, which
+// is only ever added in own-channel mode).
+static inline struct iwx_phy_ctxt *awdlCoexListenerPhy(struct iwx_softc *sc)
+{
+    if (awdlCoexMultiActive)
+        return &sc->sc_phyctxt[kAwdlCoexPhyId];
+    return awdlStationPhy(sc);
+}
 // itlawdlcoexfilter=N: the listener's receive filter. 0 promiscuous with a broadcast BSSID (iface108,
 // which stopped the station's unicast traffic); 1, the default, AWDL's BSSID with group frames and no
 // promiscuous mode; 2 a broadcast BSSID with group frames and no promiscuous mode.
@@ -7484,8 +7554,8 @@ static ItlAWDL::SameChannelProbe awdlCoexSameChannelProbe;
 static bool awdlCoexSameChannelProbeWanted(struct iwx_softc *sc, uint64_t now)
 {
     if (awdlCoexFilter != 3 || !awdlCoexBaTxEnabled) return false;
-    auto *node = reinterpret_cast<struct iwx_node *>(sc->sc_ic.ic_bss);
-    const auto *station = node && node->in_phyctxt ? node->in_phyctxt->channel : nullptr;
+    const struct iwx_phy_ctxt *stationPhy = awdlStationPhy(sc);
+    const auto *station = stationPhy ? stationPhy->channel : nullptr;
     const unsigned ownNumber = awdlCoexOwnChan ? ieee80211_chan2ieee(&sc->sc_ic, awdlCoexOwnChan) : 0;
     const unsigned stationNumber = station ? ieee80211_chan2ieee(&sc->sc_ic, station) : 0;
     // Any slot's probe, as the filter rule in awdlCoexBaHandle reads them.
@@ -7521,12 +7591,15 @@ static bool awdlCoexListenerFrame(struct ieee80211com *ic, bool chanValid, unsig
 {
     if (!awdlCoexProbe || !(awdlCoexPromiscLive || awdlCoexPromiscUncertain))
         return false;
+    // -itlawdlnostation: a standalone listener has no station (the BSS node's PHY context is the last network's), so
+    // everything heard on its channel is the listener's.
+    const bool standalone = awdlCoexStandaloneLive && awdlCoexAdded;
     struct iwx_node *stationNode = (struct iwx_node *)ic->ic_bss;
-    const unsigned stationChannel = stationNode && stationNode->in_phyctxt && stationNode->in_phyctxt->channel ?
-        unsigned(ieee80211_chan2ieee(ic, stationNode->in_phyctxt->channel)) : 0;
+    const unsigned stationChannel = !standalone && stationNode && stationNode->in_phyctxt &&
+        stationNode->in_phyctxt->channel ? unsigned(ieee80211_chan2ieee(ic, stationNode->in_phyctxt->channel)) : 0;
     const bool maskListenerOnly = maskValid && (mask & (1U << kAwdlCoexMacId)) && !(mask & 1U);
-    const bool channelListener = chanValid && stationChannel && chan == awdlCoexChannel &&
-        stationChannel != awdlCoexChannel;
+    const bool channelListener = chanValid && chan == awdlCoexChannel &&
+        (standalone || (stationChannel && stationChannel != awdlCoexChannel));
     return maskListenerOnly || channelListener;
 }
 // Frames the listener heard that never reach the AWDL hand-off, dropped in iwx_rx_mpdu_mq before they're counted
@@ -8262,6 +8335,7 @@ static void awdlCoexPublish()
         root->setProperty("ITLAWDLCoexMoves", awdlCoexMoves, 32);
         root->setProperty("ITLAWDLCoexMoveFailures", awdlCoexMoveFailures, 32);
         root->setProperty("ITLAWDLCoexMovesSettleDropped", awdlCoexMovesSettleDropped, 32);
+        root->setProperty("ITLAWDLCoexMovesForMacOS", awdlCoexMovesForMacOS, 32);
         {
             // PR #88: why the listener has the width it has, and what a move to the current choice waits for.
             const AwdlCoexWidthNote &n = awdlCoexWidthNote;
@@ -9247,13 +9321,17 @@ bool itlAWDLAwStart(uint8_t *out, uint64_t *nextInUS)
         *nextInUS = 100000;
     const bool scheduled = awdlSchedHandle && !awdlSchedHandleOff && awdlSchedHandleAdded &&
         awdlSchedHandleGen == awdlCoexGeneration && awdlSchedSp && !awdlSchedSpOff;
-    if (!out || !nextInUS || !awdlSchedAwStart || !scheduled ||
-        !itlAWDLSyncOn || !awdlCoexMultiActive || !awdlCoexAddrKnown || !awdlSchedSpStation ||
+    // -itlawdlnostation: a standalone listener has no scheduler (it needs the station), so its AW starts follow the
+    // listener's own clock, the one our sync frames use while the scheduler doesn't run (itlAWDLClockState false),
+    // with the Mac as its own master. Ventura's peer manager adds no peer until an AW start arrives.
+    const bool standalone = !scheduled && awdlCoexStandaloneLive && awdlCoexAdded;
+    if (!out || !nextInUS || !awdlSchedAwStart || !(scheduled || standalone) ||
+        !itlAWDLSyncOn || !awdlCoexMultiActive || !awdlCoexAddrKnown || (!standalone && !awdlSchedSpStation) ||
         awdlCoexChannel > 0xff || awdlSchedSpStation > 0xff) {
         ++awdlSchedAwStartRefused;
         return false;
     }
-    const ItlAWDL::Clock c = awdlSchedPlanClockNow;
+    const ItlAWDL::Clock c = standalone ? ItlAWDL::ownClock() : awdlSchedPlanClockNow;
     const uint64_t now = awdlUptimeUS();
     const uint32_t eaw = ItlAWDL::clockEawAt(c, now, nullptr);
     const uint64_t start = ItlAWDL::clockEawStart(c, eaw);
@@ -9269,7 +9347,7 @@ bool itlAWDLAwStart(uint8_t *out, uint64_t *nextInUS)
     const uint16_t seq = uint16_t(eaw * 4);
     out[0] = uint8_t(seq);
     out[1] = uint8_t(seq >> 8);
-    const bool following = awdlSchedClock && awdlSchedElectionNow.following;
+    const bool following = !standalone && awdlSchedClock && awdlSchedElectionNow.following;
     itlAWDLAwStartFollowing = following ? 1 : 0;
     memcpy(out + 0x08, following ? awdlSchedElectionNow.sync : awdlCoexAddr, 6);     // Master
     memcpy(out + 0x0e, following ? awdlSchedElectionNow.master : awdlCoexAddr, 6);   // TopMaster
@@ -9280,7 +9358,17 @@ bool itlAWDLAwStart(uint8_t *out, uint64_t *nextInUS)
     out[0x17] = uint8_t(ts);
     // macOS's own entry for this slot (0 stays 0), with its band bit, as sanityCheckAWStart expects; not the
     // channel the radio is on (the station's in 0 and Wi-Fi slots).
-    const uint32_t ch = awdlSchedPlanLast[eaw % 16];
+    uint32_t ch = awdlSchedPlanLast[eaw % 16];
+    if (standalone) {
+        // macOS's own plan, copied without tearing as the follower does; the listener's channel until there is one.
+        uint8_t plan[16];
+        const uint32_t before = itlAWDLPlanVersion;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        ch = before && !(before & 1) && before == itlAWDLPlanVersion ? plan[eaw % 16] : awdlCoexChannel;
+        ++awdlCoexStandaloneAwStarts;
+    }
     const uint32_t flags = !ch ? 0 : 0x2 /* 20 MHz */ | (ch <= 14 ? 0x8u /* 2.4 GHz */ : 0x10u /* 5 GHz */);
     const uint32_t version = 1;
     memcpy(out + 0x18, &version, 4);
@@ -9291,6 +9379,7 @@ bool itlAWDLAwStart(uint8_t *out, uint64_t *nextInUS)
         awdlSchedAwOpen = true;
         awdlSchedAwOpenEaw = eaw;
         awdlSchedAwOpenClock = c;
+        awdlSchedAwOpenOwn = standalone;
     }
     return true;
 }
@@ -9315,7 +9404,8 @@ bool itlAWDLAwEnd(uint8_t *out, size_t length)
     if (now - end > 20000)
         ++awdlSchedAwEndLate;               // the timer fired more than 20 ms after the AW ended
     const ItlAWDL::Clock cur = awdlSchedPlanClockNow;
-    if (c.anchorEndUS != cur.anchorEndUS || c.anchorEaw != cur.anchorEaw || c.eawUS != cur.eawUS)
+    if (!awdlSchedAwOpenOwn &&              // a standalone listener's AW is on our own clock, not the follower's
+        (c.anchorEndUS != cur.anchorEndUS || c.anchorEaw != cur.anchorEaw || c.eawUS != cur.eawUS))
         ++awdlSchedAwEndClockMoved;         // the follower changed clocks while this AW was open
     if (awdlSchedSpStation) {
         if (!awdlSchedAwEndBcnSince)
@@ -9411,8 +9501,10 @@ void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac)
 // own). Our own master: ourselves and our own clock. False otherwise (frames as before).
 bool itlAWDLClockState(ItlAWDL::ElectionAdvert *advert, ItlAWDL::Clock *clock)
 {
+    // -itlawdlnostation: a standalone listener's AW starts are on our own clock, so its sync frames are too, also in
+    // the second after leaving a network while the last election is still recent.
     if (!advert || !clock || !awdlSchedClock || !awdlSchedElectionRunUS || !awdlSchedSp || awdlSchedSpOff ||
-        awdlUptimeUS() - awdlSchedElectionRunUS > 1000000ULL)
+        awdlUptimeUS() - awdlSchedElectionRunUS > 1000000ULL || (awdlCoexStandaloneLive && awdlCoexAdded))
         return false;
     const ItlAWDL::ElectionResult &r = awdlSchedElectionNow;
     memcpy(advert->master, r.master, 6);
@@ -9470,8 +9562,66 @@ awdlCoexTxTask(void *arg)
     if (awdlStopping)
         return;
     struct ieee80211com *ic = &sc->sc_ic;
-    const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
-        ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+    const bool up = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_opmode == IEEE80211_M_STA &&
+        !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
+    // -itlawdlnostation: while the station isn't associated and macOS has AWDL on, the listener on its own (see
+    // awdlCoexStandaloneGen). Not while the station is joining, a scan runs, or a listener operation is in flight.
+    if (awdlCoexNoStation && awdlCoexProbe && awdlCoexWant && !up && ic->ic_state <= IEEE80211_S_SCAN)
+        ++awdlCoexStandaloneWaits[kStandaloneWaitDown];
+    if (awdlCoexNoStation && awdlCoexProbe && awdlCoexWant && up && ic->ic_state <= IEEE80211_S_SCAN) {
+        const int gen = sc->sc_generation;
+        const uint64_t now = awdlUptimeUS();
+        const char *before = awdlCoexStandaloneState;
+        if (awdlCoexAdded && awdlCoexGeneration == gen) {
+            const bool own = awdlCoexStandaloneOn(sc);
+            if (!own)
+                ++awdlCoexStandaloneWaits[kStandaloneWaitListener];
+            awdlCoexStandaloneState = own ? "on: listener up without a network" :
+                                            "waiting: the station's listener is still up";
+        } else if (awdlCoexStationReadyGen == gen || awdlCoexStationTransitionGen == gen) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitJoining];
+            awdlCoexStandaloneState = "waiting: the station is joining";
+        } else if (awdlCoexBrokenGeneration == gen) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitBroken];
+            awdlCoexStandaloneState = "off until the firmware restarts: a listener command failed";
+        } else if (!itlAWDLSyncOn) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitAwdlOff];
+            awdlCoexStandaloneState = "waiting: macOS has AWDL off";
+        } else if (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitScan];
+            awdlCoexStandaloneState = "waiting: a scan is running";
+        } else if (awdlCoexAddingGen == gen || awdlCoexRemovingGen == gen || awdlCoexTxSettingUpGen == gen) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitBusy];
+            awdlCoexStandaloneState = "waiting: a listener operation is in flight";
+        } else if (now < awdlCoexStandaloneRetryUS) {
+            ++awdlCoexStandaloneWaits[kStandaloneWaitRetry];
+            awdlCoexStandaloneState = "waiting: retrying after a failed add";
+        } else {
+            awdlCoexStandaloneGen = gen;
+            ++awdlCoexStandaloneTries;
+            const int err = that->awdlCoexListener(sc, true);
+            if (gen == sc->sc_generation && !(awdlCoexAdded && awdlCoexGeneration == gen)) {
+                awdlCoexStandaloneGen = -1;
+                ++awdlCoexStandaloneFails;
+                awdlCoexStandaloneLastErr = err;
+                awdlCoexStandaloneRetryUS = now + kAwdlCoexStandaloneRetryUS;
+                awdlCoexStandaloneState = "waiting: retrying after a failed add";
+            } else if (gen == sc->sc_generation) {
+                awdlCoexStandaloneState = "on: listener up without a network";
+            }
+            awdlCoexStandalonePublish();
+        }
+        if (before != awdlCoexStandaloneState || now - awdlCoexStandalonePublishedUS >= 2000000ULL) {
+            awdlCoexStandalonePublishedUS = now;
+            awdlCoexStandalonePublish();
+        }
+        if (awdlStopping || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+            return;
+    }
+    // The per-tick work below runs while the station is associated, or for a standalone listener while it isn't.
+    const bool standaloneUp = awdlCoexStandaloneOn(sc) && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation &&
+        ic->ic_state <= IEEE80211_S_SCAN;
+    const bool running = up && (ic->ic_state == IEEE80211_S_RUN || standaloneUp);
     // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
     // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
     // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
@@ -9834,10 +9984,10 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
 #if defined(ITL_AWDL_GLUE)
     struct ieee80211com *ic = &sc->sc_ic;
     const int gen = sc->sc_generation;
-    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    struct iwx_phy_ctxt *listenerPhy = awdlCoexListenerPhy(sc);
     if (!awdlCoexData || !awdlCoexTxStaAdded || !awdlCoexAdded || awdlCoexGeneration != gen || awdlCoexTxHalted ||
-        awdlStopping || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) || !in || !in->in_phyctxt ||
-        ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_STA)
+        awdlStopping || awdlCoexQueue < 0 || awdlCoexQueue >= int(nitems(sc->txq)) || !listenerPhy ||
+        !listenerPhy->channel || !awdlCoexStateOk(sc) || ic->ic_opmode != IEEE80211_M_STA)
         return;
     if (awdlUptimeUS() < awdlCoexTxPauseUntilUS) {
         (void)itlAWDLServiceTransmit(getController());
@@ -9849,8 +9999,7 @@ awdlCoexDataPump(struct iwx_softc *sc, unsigned budget)
     }
     ++awdlCoexDataPumps;
     // The firmware's regulatory decision stands: nothing starts on a channel it doesn't allow.
-    struct ieee80211_channel *listen = awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
-        in->in_phyctxt->channel;
+    struct ieee80211_channel *listen = listenerPhy->channel;
     if (!awdlCoexChannelEligible(ic, listen, "data", gen)) {
         if (awdlSchedSecond && awdlSchedSecondTuned && awdlSchedSecondTx && !awdlSchedSecondSwitching &&
             !awdlSchedSecondDraining)
@@ -13954,7 +14103,8 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
               ba_res->retry_cnt));
     }
 
-    if (ic->ic_state != IEEE80211_S_RUN)
+    // -itlawdlnostation: a standalone listener's queues are reclaimed here too, with no association.
+    if (ic->ic_state != IEEE80211_S_RUN && !(awdlCoexStandaloneOn(sc) && awdlCoexAdded))
         return;
 
     if (!le16toh(ba_res->tfd_cnt))
@@ -15810,7 +15960,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         ItlAWDL::PeerSlot &awdlPeer = *aggSlot;
         if (!awdlCoexBaSendingAgg || awdlPeer.txState != kCoexBaTxAgreed || !awdlPeer.added ||
             !awdlCoexAdded || awdlCoexGeneration != sc->sc_generation || !getMainWorkLoop()->inGate() ||
-            sc->sc_ic.ic_opmode != IEEE80211_M_STA || sc->sc_ic.ic_state != IEEE80211_S_RUN || mbuf_next(m) ||
+            sc->sc_ic.ic_opmode != IEEE80211_M_STA || !awdlCoexStateOk(sc) || mbuf_next(m) ||
             mbuf_len(m) != mbuf_pkthdr_len(m) || mbuf_len(m) > (awdlAmsduFrame ? kAwdlAmsduTxBuffer : 2304U) ||
             (!awdlAmsduFrame && !awdlMonitorRequestValidCoex(m))) {
             mbuf_freem(m);
@@ -19595,10 +19745,13 @@ awdlCoexMacSend(struct iwx_softc *sc, uint32_t action)
         // context without it passes AWDL's broadcast action frames but no data (iface130: AwdlData 0 on
         // both channels), and dedicated mode, where data arrives, is always promiscuous. On the station's
         // own channel it would take the station's frames from it (iface108), so not there.
-        struct ieee80211_channel *stationChan = in && in->in_phyctxt ? in->in_phyctxt->channel : nullptr;
-        promiscWanted = awdlCoexFilter == 3 && !awdlCoexBaFilterOff && awdlCoexOwnChan && stationChan &&
-            (ieee80211_chan2ieee(ic, awdlCoexOwnChan) != ieee80211_chan2ieee(ic, stationChan) ||
-             sameChannelProbe);
+        const struct iwx_phy_ctxt *stationPhy = awdlStationPhy(sc);
+        struct ieee80211_channel *stationChan = stationPhy ? stationPhy->channel : nullptr;
+        // -itlawdlnostation: a standalone listener has no station's frames to take, so it is always promiscuous.
+        promiscWanted = awdlCoexFilter == 3 && !awdlCoexBaFilterOff && awdlCoexOwnChan &&
+            (awdlCoexStandaloneOn(sc) ||
+             (stationChan && (ieee80211_chan2ieee(ic, awdlCoexOwnChan) != ieee80211_chan2ieee(ic, stationChan) ||
+                              sameChannelProbe)));
         mac.filter_flags = htole32(awdlCoexFilter == 0 ?
             IWX_MAC_FILTER_IN_PROMISC | IWX_MAC_FILTER_IN_CONTROL_AND_MGMT | IWX_MAC_FILTER_ACCEPT_GRP |
             IWX_MAC_FILTER_IN_BEACON | IWX_MAC_FILTER_IN_PROBE_REQUEST :
@@ -20126,12 +20279,12 @@ static void awdlSchedSpPublish()
             IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedFollowErr", fe);
         }
         {
-            char sd[600];
+            char sd[720];
             auto ms = [](uint64_t us) { return (unsigned long long)(us / 1000ULL); };
             snprintf(sd, sizeof(sd), "delay %llu s; first tick %llu ms uptime; follower started %llu ms after it; safe %s: "
                      "settled at %llu ms, settle waits %u, restarts %u, resumes %u, Wi-Fi re-inits %u; blocked ms before start: station %llu, "
                      "no sync %llu, sync settling %llu, no plan %llu, move %llu, recent move %llu, start delay %llu, "
-                     "handle %llu (last %u); first session at %llu ms, first good start at %llu ms uptime; failed starts %u",
+                     "handle %llu, paused for macOS's channel %llu (last %u); first session at %llu ms, first good start at %llu ms uptime; failed starts %u",
                      (unsigned long long)(awdlSchedStartDelayUS / 1000000ULL),
                      ms(awdlSchedSpFirstTickUS),
                      (unsigned long long)(awdlSchedFollowStartedUS && awdlSchedSpFirstTickUS &&
@@ -20141,7 +20294,8 @@ static void awdlSchedSpPublish()
                      awdlSchedSettleWaits, awdlSchedRestarts, awdlSchedResumes, awdlSchedReinits,
                      ms(awdlStartBlockUS[1]),
                      ms(awdlStartBlockUS[2]), ms(awdlStartBlockUS[3]), ms(awdlStartBlockUS[4]), ms(awdlStartBlockUS[5]),
-                     ms(awdlStartBlockUS[6]), ms(awdlStartBlockUS[7]), ms(awdlStartBlockUS[8]), unsigned(awdlStartLastBlock),
+                     ms(awdlStartBlockUS[6]), ms(awdlStartBlockUS[7]), ms(awdlStartBlockUS[8]), ms(awdlStartBlockUS[9]),
+                     unsigned(awdlStartLastBlock),
                      ms(awdlStartFirstSessionUS), ms(awdlStartFirstOkUS), awdlSchedSpFailedStarts);
             IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLSchedStart", sd);
         }
@@ -20595,9 +20749,9 @@ awdlSchedSpTick(struct iwx_softc *sc)
         awdlStartNote(1, awdlUptimeUS(), awdlSchedFollowStartedUS != 0);
         return;
     }
-    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
-    const unsigned stationChannel = in && in->in_phyctxt && in->in_phyctxt->channel ?
-        unsigned(ieee80211_chan2ieee(ic, in->in_phyctxt->channel)) : 0;
+    // -itlawdlnostation: none for a standalone listener, so the scheduler doesn't start (it plans around the station).
+    const struct iwx_phy_ctxt *stationPhy = awdlStationPhy(sc);
+    const unsigned stationChannel = stationPhy ? unsigned(ieee80211_chan2ieee(ic, stationPhy->channel)) : 0;
     if (!awdlCoexMultiActive || !stationChannel || awdlCoexMovePending ||
         awdlCoexTxHalted || awdlCoexBrokenGeneration == gen) {
         awdlStartNote(1, awdlUptimeUS(), awdlSchedFollowStartedUS != 0);   // station/listener not ready
@@ -20650,6 +20804,8 @@ awdlSchedSpTick(struct iwx_softc *sc)
             // the status and the listener's channel counts stay current while paused (every 10th tick).
             if (++awdlSchedPausedTicks % 10 == 0)
                 awdlSchedSpPublish();
+            // a pause before the follower's first start is its own reason (9), not the last one noted.
+            awdlStartNote(9, now, awdlSchedFollowStartedUS != 0);
             return;
         }
     }
@@ -20670,7 +20826,7 @@ awdlSchedSpTick(struct iwx_softc *sc)
             ++awdlSchedSettleWaits;
     }
     // why the follower isn't running yet (2 no sync, 3 sync < settle, 4 no plan, 5 move, 6 recent move,
-    // 7 start delay, 8 handle not ready).
+    // 7 start delay, 8 handle not ready; 9, noted above: paused for macOS's channel).
     unsigned why = 0;
     if (!settled)
         why = !awdlSchedSyncOnSinceUS ? 2 : now - awdlSchedSyncOnSinceUS < kAwdlSchedSettleUS ? 3 :
@@ -21719,7 +21875,21 @@ awdlCoexRetarget(struct iwx_softc *sc)
         !awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(have)) && awdlCoexPeerVisits(awdlCoexPeerSeq, unsigned(want));
     if (haveUnvisited && awdlCoexSettleWant)
         awdlCoexSettleWant = 0;
-    if (!safetyNarrowing && !haveUnvisited && !awdlCoexMovePending && want != 6 && have && have != 6 &&
+    // Not held either while the scheduler is paused because macOS wants this very channel (#101): no AW starts go
+    // out meanwhile, so on Ventura nothing works and there is no transfer to protect, and macOS's steady sends on
+    // awdl0 never leave 30 s of quiet. 2026-12-07, X1 Carbon: the router's country (DE) made macOS drop 149 for
+    // 44 while the firmware still allowed 149, and the listener stayed on 149, paused, for over 200 s after boot.
+    const bool macOSWaitsForIt = ItlAWDL::moveForMacOS(awdlSchedPaused, want, awdlSchedMacChanWant);
+    if (macOSWaitsForIt) {
+        awdlCoexSettleWant = 0;
+        if (awdlCoexMovesForMacOSWant != want) {   // once per channel macOS waits for
+            awdlCoexMovesForMacOSWant = want;
+            ++awdlCoexMovesForMacOS;
+        }
+    } else {
+        awdlCoexMovesForMacOSWant = 0;
+    }
+    if (!safetyNarrowing && !haveUnvisited && !macOSWaitsForIt && !awdlCoexMovePending && want != 6 && have && have != 6 &&
         awdlCoexChannelUsable(ic, unsigned(have))) {
         // A choice from an earlier listener (another generation) starts over.
         if (want != awdlCoexSettleWant || width != awdlCoexSettleWidth || awdlCoexSettleGen != gen) {
@@ -21886,13 +22056,17 @@ int ItlIwx::
 awdlCoexListener(struct iwx_softc *sc, bool add)
 {
     const int gen = sc->sc_generation;
+    // -itlawdlnostation: an operation on a standalone listener (awdlCoexStandaloneEnsure marks the generation before
+    // it adds; a removal keeps the mark until the listener is gone).
+    const bool standalone = awdlCoexStandaloneOn(sc);
     if (add) {
         if (awdlCoexStationTransitionGen == gen)
             return EBUSY;
         if (awdlCoexBrokenGeneration == gen)
             return EIO;
-        if (awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN || awdlStopping ||
-            (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+        if ((standalone ? awdlCoexStationReadyGen == gen || sc->sc_ic.ic_state > IEEE80211_S_SCAN :
+                          awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN) ||
+            awdlStopping || (sc->sc_flags & IWX_FLAG_SHUTDOWN))
             return ECANCELED;
     }
     if (!add) {
@@ -21934,12 +22108,14 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
     }
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
-    if (!in || !in->in_phyctxt)
+    // A standalone listener uses nothing of the station's: it has its own PHY context, binding and MAC.
+    if (!standalone && (!in || !in->in_phyctxt))
         return EINVAL;
     if (awdlCoexGeneration != sc->sc_generation) {
         // A firmware restart dropped every context, ours included, and its station and queue.
         if (awdlCoexAdded)
             awdlCoexLostToRestart = true;
+        awdlCoexStandaloneLive = false;
         awdlCoexAdded = false;
         awdlCoexTxStaAdded = false;
         awdlCoexInFlight = false;
@@ -22018,9 +22194,15 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
     // operation, firmware and association, with no removal or detach meanwhile; the BSS node is fetched again.
     // The association this add is for: its node, the station's PHY context, and the station's MAC id.
     const struct ieee80211_node *addBss = ic->ic_bss;
-    const struct iwx_phy_ctxt *addStationPhy = in->in_phyctxt;
-    const uint32_t addStationMac = IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color);
+    const struct iwx_phy_ctxt *addStationPhy = in ? in->in_phyctxt : nullptr;
+    const uint32_t addStationMac = in ? IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color) : 0;
     auto stillWanted = [&]() {
+        if (standalone) {
+            // No association to stay the same: still standalone, still not associated, no transition started.
+            return tok == awdlCoexToken && gen == sc->sc_generation && awdlCoexStandaloneOn(sc) &&
+                awdlCoexStationReadyGen != gen && awdlCoexStationTransitionGen != gen &&
+                sc->sc_ic.ic_state <= IEEE80211_S_SCAN && !awdlStopping && !awdlCoexRemoveRequested;
+        }
         if (ic->ic_bss != addBss)
             return false;
         in = (struct iwx_node *)ic->ic_bss;
@@ -22086,13 +22268,19 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
             awdlCoexMultiState = "fallback-same";
         }
     }
+    if (add && standalone && !multi) {
+        // No station channel to share: a standalone listener needs its own (none usable now, or the PHY failed).
+        awdlCoexMultiState = "standalone: no own channel";
+        awdlCoexPublish();
+        return EAGAIN;
+    }
     struct iwx_phy_ctxt *phy = multi ? &sc->sc_phyctxt[kAwdlCoexPhyId] : in->in_phyctxt;
     struct iwx_binding_cmd bind;
     memset(&bind, 0, sizeof(bind));
     bind.id_and_color = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
     bind.action = htole32(IWX_FW_CTXT_ACTION_MODIFY);
     bind.phy = htole32(IWX_FW_CMD_ID_AND_COLOR(phy->id, phy->color));
-    bind.macs[0] = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+    bind.macs[0] = in ? htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color)) : htole32(IWX_FW_CTXT_INVALID);
     for (int i = 1; i < IWX_MAX_MACS_IN_BINDING; i++)
         bind.macs[i] = htole32(IWX_FW_CTXT_INVALID);
     bind.lmac_id = htole32(IEEE80211_IS_CHAN_2GHZ(phy->channel) ||
@@ -22211,7 +22399,10 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
         awdlCoexAdded = true;
         awdlCoexMultiActive = multi;
         if (multi)
-            awdlCoexMultiState = "own-channel";
+            awdlCoexMultiState = standalone ? "own-channel, no station (-itlawdlnostation)" : "own-channel";
+        awdlCoexStandaloneLive = standalone;
+        if (standalone)
+            ++awdlCoexStandaloneAdds;
 
         if (awdlCoexAdds) {
             if (awdlCoexLostToRestart)
@@ -22235,6 +22426,7 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
         // A command can sleep in the gate. If the firmware restarted meanwhile, everything is gone already,
         // and the new generation's state, which may already be set up again, is left alone.
         awdlCoexAdded = false;
+        awdlCoexStandaloneLive = false;
         awdlCoexAddrApplied = false;
         awdlCoexOwnChan = nullptr;
         awdlSchedSecondTuned = nullptr;
@@ -22279,6 +22471,12 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
         awdlCoexRemovingGen = -1;
         getMainCommandGate()->commandWakeup(&awdlCoexAddingGen);
         ++awdlCoexRemoves;
+        if (standalone) {
+            // The standalone listener is gone: the generation's next listener is the station's, or a new standalone
+            // one that awdlCoexStandaloneEnsure marks again.
+            awdlCoexStandaloneGen = -1;
+            ++awdlCoexStandaloneRemoves;
+        }
         if (!err)
             err = macErr;
         if (!err)
@@ -22302,7 +22500,10 @@ awdlCoexTxSetup(struct iwx_softc *sc)
     const int gen = sc->sc_generation;
     if (awdlCoexStationTransitionGen == gen || awdlCoexTxSettingUpGen == gen || awdlCoexRemovingGen == gen)
         return EBUSY;
-    if (awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN ||
+    // -itlawdlnostation: a standalone listener's station is set up while the station isn't associated.
+    const bool standalone = awdlCoexStandaloneOn(sc);
+    if ((standalone ? awdlCoexStationReadyGen == gen || !awdlCoexStateOk(sc) :
+                      awdlCoexStationReadyGen != gen || sc->sc_ic.ic_state != IEEE80211_S_RUN) ||
         !awdlCoexAdded || awdlCoexGeneration != gen || awdlCoexRemoveRequested || awdlStopping ||
         (sc->sc_flags & IWX_FLAG_SHUTDOWN) || awdlCoexBrokenGeneration == gen)
         return ECANCELED;
@@ -22337,7 +22538,9 @@ awdlCoexTxSetup(struct iwx_softc *sc)
     // may be gone, the association changed, the firmware restarted or the driver detaching.
     const uint32_t token = awdlCoexToken;
     auto stillOurs = [&]() {
-        return token == awdlCoexToken && gen == sc->sc_generation && awdlCoexStationReadyGen == gen &&
+        return token == awdlCoexToken && gen == sc->sc_generation &&
+            (standalone ? awdlCoexStandaloneOn(sc) && awdlCoexStationReadyGen != gen && awdlCoexStateOk(sc) :
+                          awdlCoexStationReadyGen == gen) &&
             awdlCoexStationTransitionGen != gen && awdlCoexAdded && !awdlStopping;
     };
     struct iwx_rm_sta_cmd rm;
@@ -22471,16 +22674,16 @@ awdlCoexTxSend(struct iwx_softc *sc)
 {
 #if defined(ITL_AWDL_GLUE)
     struct ieee80211com *ic = &sc->sc_ic;
-    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
-    if (!in || !in->in_phyctxt || !in->in_phyctxt->channel)
+    // The listener's channel: its own, or the station's (-itlawdlnostation: a standalone listener has only its own).
+    struct iwx_phy_ctxt *listenerPhy = awdlCoexListenerPhy(sc);
+    if (!listenerPhy || !listenerPhy->channel || !ic->ic_bss)
         return;
     const uint32_t token = awdlCoexToken;
     const int gen = sc->sc_generation;
     {
         // A channel our frames can't describe, or one the firmware won't let us start on, is refused
         // before anything is built or the firmware's address is changed. Checked again before sending.
-        if (!awdlCoexChannelEligible(ic, awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
-                                     in->in_phyctxt->channel, "before-build", gen))
+        if (!awdlCoexChannelEligible(ic, listenerPhy->channel, "before-build", gen))
             return;
     }
     mbuf_t packet = nullptr;
@@ -22543,17 +22746,15 @@ awdlCoexTxSend(struct iwx_softc *sc)
         memcpy(awdlCoexAddrInFirmware, sent, sizeof(awdlCoexAddrInFirmware));
         awdlCoexAddrApplied = !memcmp(sent, awdlCoexAddr, sizeof(sent));
         // MODIFY waited on the firmware: check everything again, and fetch the node afresh.
-        in = (struct iwx_node *)ic->ic_bss;
+        listenerPhy = awdlCoexListenerPhy(sc);
         if (!awdlCoexAddrApplied || token != awdlCoexToken || gen != sc->sc_generation || awdlStopping || !awdlCoexAdded ||
-            !awdlCoexTxStaAdded || ic->ic_state != IEEE80211_S_RUN || !in || !in->in_phyctxt ||
-            !in->in_phyctxt->channel) {
+            !awdlCoexTxStaAdded || !awdlCoexStateOk(sc) || !listenerPhy || !listenerPhy->channel || !ic->ic_bss) {
             mbuf_freem(packet);
             return;
         }
     }
     // The firmware's regulatory decision stands: nothing is started on a channel it marks passive.
-    if (!awdlCoexChannelEligible(ic, awdlCoexMultiActive ? sc->sc_phyctxt[kAwdlCoexPhyId].channel :
-                                 in->in_phyctxt->channel, "before-send", gen)) {
+    if (!awdlCoexChannelEligible(ic, listenerPhy->channel, "before-send", gen)) {
         mbuf_freem(packet);
         return;
     }
@@ -22846,6 +23047,24 @@ iwx_newstate_task(void *psc)
         that->nativeDeferredState = false;
     }
 #endif
+    // -itlawdlnostation: the standalone listener goes before any transition but another scan, so a join (or Wi-Fi
+    // going down) starts with no listener; the station's own listener is added once it runs. The transition scope
+    // above already stops the coex task from adding it again meanwhile.
+    if (awdlCoexStandaloneOn(sc) && nstate != IEEE80211_S_SCAN &&
+        (awdlCoexAdded || awdlCoexAddingGen == generation || awdlCoexTxStaAdded ||
+         awdlCoexRemovingGen == generation || awdlCoexTxSettingUpGen == generation)) {
+        const int removeErr = that->awdlCoexListener(sc, false);
+        if (generation != sc->sc_generation || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+            splx(s);
+            return;
+        }
+        if (removeErr) {
+            // AWDL is optional: quarantine it for this generation, never fail the station's transition.
+            awdlCoexBrokenGeneration = generation;
+            awdlCoexPublish();
+        }
+        awdlCoexStandaloneGen = -1;
+    }
     if (ostate == IEEE80211_S_SCAN) {
         if (nstate == ostate) {
             if (sc->sc_flags & IWX_FLAG_SCANNING) {
@@ -27190,6 +27409,13 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         awdlCoexMulti = awdlCoexTx && itlAWDLFlag("-itlawdlcoexmulti");
         awdlCoexData = awdlCoexTx && itlAWDLFlag("-itlawdlcoexdata");
         awdlCoexBaTxEnabled = awdlCoexData && itlAWDLFlag("-itlawdlcoexbatx");
+        // -itlawdlnostation (opt-in): the listener without a Wi-Fi network, in own-channel mode only.
+        awdlCoexNoStation = awdlCoexMulti && PE_parse_boot_argn("-itlawdlnostation", &dummy, sizeof(dummy));
+        awdlCoexStandaloneGen = -1;
+        awdlCoexStandaloneLive = false;
+        awdlCoexStandaloneState = awdlCoexNoStation ? "on: no listener yet" : "off";
+        if (awdlCoexNoStation)
+            awdlCoexStandalonePublish();
         // On by default since 0.6.0 (PR #47; A/B on 149/149 and 44/44 by three testers). The old opt-in
         // flag -itlawdlcoexsamechprobe is still accepted and changes nothing; -itlawdlnosamechprobe turns it off.
         awdlCoexSameChannelProbe.enabled = awdlCoexBaTxEnabled &&

@@ -47,7 +47,8 @@ run on `iwm` and get normal Wi-Fi only. `bash tools/compat/check_compat.sh` tell
    Without Bluetooth LE advertising the iPhone never finds the Mac. Disable `IntelBTPatcher.kext`
    ([INSTALL](INSTALL.md#opencore)).
 3. A Wi-Fi network joined. AirDrop's listener runs beside the station, so with no network joined transfers stay on
-   "Waiting".
+   "Waiting". `-itlawdlnostation` (experimental, not yet run on hardware, see [BOOT-FLAGS](BOOT-FLAGS.md#experimental))
+   runs the listener on its own while no network is joined.
 4. No OCLP "Modern Wireless" root patch.
 
 The Wi-Fi side needs no flags: the tested AirDrop set is on by default. `-itlawdloff` turns AirDrop off and leaves
@@ -112,8 +113,15 @@ Ventura's AWDL stack is an older design than the one the Sonoma+ code plugs into
 - **Requests.** macOS's AWDL settings arrive as `apple80211VirtualRequest` calls. They follow the Sonoma class's
   rules: the sync parameters and frame template, the channel sequence (which the scheduler follows), the master
   and secondary master channels, the election values, the master indication and unicast MI, and the presence mode.
-  `setPEER_CACHE_CONTROL` and `getPEER_CACHE_MAXIMUM_SIZE` return unsupported, so IO80211's default cache (8 peers)
-  applies.
+  `getPEER_CACHE_MAXIMUM_SIZE` returns unsupported, so IO80211's default cache (8 peers) applies.
+- **Peer cache (`-itlpeercache`, opt-in).** 13.7.8's peer manager asks the driver to cache each AWDL peer it
+  hears (`setPEER_CACHE_CONTROL`). By default the request is refused, as before. IO80211 then logs "Cache Peer …
+  ioctl failed!" and tries again on every packet from that peer (42 tries within a millisecond in one X1 Carbon
+  log), and it sends no unicast MIs to a peer it hasn't cached ("Not sending UMI because peer … is not cached"). With `-itlpeercache` the driver accepts the request, as
+  Sonoma's does, and posts the chip's indication (event 51) from its next timer tick. 13.7.8 accepts that event
+  while AWDL is up. `ITLAWDLPeerCache` counts the adds, updates and deletes, the refused requests, and the
+  indications posted and lost. The answer to `getPEER_CACHE_MAXIMUM_SIZE` stays unsupported: an answer of 4 would
+  make 13.7.8 drop every packet to a peer it hasn't cached.
 - **HT and VHT capabilities.** `awdl0` answers them with Sonoma's values (two HT streams and VHT MCS 0–9 on two
   streams; one stream on a one-stream card). 13.7.8's peer manager builds TLV 7 of every AWDL frame from the HT
   answer. The controller's older answer had no MCS set, so TLV 7 ended without the MCS map. Peers' `wifip2pd` logged
@@ -131,7 +139,9 @@ Ventura's AWDL stack is an older design than the one the Sonoma+ code plugs into
   peers stayed on 44. So on Ventura, `itlwm_cc` puts the Mac out of step with Apple devices joined to a router that
   advertises another country; setting the router's region fixes that for all of them.
 - **Flags.** The tested set is on by default, as on Sonoma: `-itlawdliface` creates `awdl0`. `-itlawdloff` goes
-  back to plain Wi-Fi. `-itlawstart` adds the availability-window start and end events.
+  back to plain Wi-Fi. `-itlawstart` adds the availability-window start and end events. `-itlpeercache` accepts
+  the peer cache (above); on Sonoma and later it's part of the scheduler's default set, on Ventura it's only the boot
+  argument.
 - **Build check.** Only 22H730 is on the allow-list. At load the kext also checks spread-out slots of
   `IO80211P2PInterface`'s table, and `ItlwmAWDLBuildCheck` reads "blocked: IO80211P2PInterface table differs" if
   they moved.
@@ -141,6 +151,9 @@ Not known yet, and the first things to look at on hardware:
 - Other cards and peers: only an AX201 sending to an iMac has been tried. `ItlwmAWDLLegacyCounters` counts what
   was handed to the peer manager and what failed.
 - The availability-window events use Sonoma's payload sizes; Ventura's weren't checked.
+- `-itlpeercache` on the X1 Carbon (13.7.8): `ITLAWDLPeerCache` showed 8 adds, 0 refused, 16 indications posted
+  and 0 lost, and the "ioctl failed" lines were gone. An iPhone still took about 10 s to find the Mac, so the
+  refusals weren't what made discovery slow. What does isn't known yet.
 - Why AirDrop once failed after a cold boot. `awdl0` was up and BTLEAdvFixup's hooks were in place, but
   `ITLAWDLAwStartPosts` showed no availability-window starts posted (sync role 0). Turning Wi-Fi off and on fixed it.
 - Instant Hotspot: `-btleadvlocalkeys` and `-btleadvirklist` have no Ventura patterns. BTLEAdvFixup's other Ventura
