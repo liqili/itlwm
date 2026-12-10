@@ -5,7 +5,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>   // snprintf; the kernel build's -nostdinc leaves no stdio.h to include
+#else
 #include <stdio.h>
+#endif
 
 namespace ItlEnterprise {
 
