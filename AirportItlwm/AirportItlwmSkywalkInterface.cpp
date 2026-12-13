@@ -478,23 +478,32 @@ setCIPHER_KEY(struct apple80211_key *key)
                     break;
             }
             break;
-        case APPLE80211_CIPHER_PMK:
-            XYLog("Setting WPA PMK is not supported\n");
-            break;
+        case APPLE80211_CIPHER_PMK: {
+            // An 802.1X association takes the PMK like an MSK; anything else logs as before.
+            struct ieee80211_node *ni = fHalService->get80211Controller()->ic_bss;
+            if (!ni || key->key_len < 32 ||
+                !ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+                XYLog("Setting WPA PMK is not supported\n");
+                break;
+            }
+        }
+            XYLog("Setting WPA PMK\n");
+            [[fallthrough]];
         case APPLE80211_CIPHER_MSK:
-            XYLog("Setting MSK\n");
-            if (!fHalService->get80211Controller()->ic_bss || key->key_len < 32)
+        case APPLE80211_CIPHER_PMKSA: {
+            XYLog("Setting %s\n", key->key_cipher_type == APPLE80211_CIPHER_PMKSA ? "WPA PMKSA" : "MSK");
+            struct ieee80211com *ic = fHalService->get80211Controller();
+            struct ieee80211_node *ni = ic->ic_bss;
+            if (!ni || key->key_len < 32)
                 return kIOReturnBadArgument;
-            ieee80211_pmksa_add(fHalService->get80211Controller(), IEEE80211_AKM_8021X,
-                                fHalService->get80211Controller()->ic_bss->ni_macaddr, key->key, 0);
+            // ieee80211_pmksa_find matches the AKM exactly: cache under the one this association
+            // negotiated (SHA256-802.1X when the AP offers it), not always 802.1X (plan G3).
+            const bool dot1x = ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms);
+            const enum ieee80211_akm akm = dot1x ? (enum ieee80211_akm)ni->ni_rsnakms : IEEE80211_AKM_8021X;
+            if (ieee80211_pmksa_add(ic, akm, ni->ni_macaddr, key->key, 0) && dot1x)
+                ieee80211_eapol_msg1_replay(ic, ni);   // a Message 1 that beat the PMK (plan G5)
             break;
-        case APPLE80211_CIPHER_PMKSA:
-            XYLog("Setting WPA PMKSA\n");
-            if (!fHalService->get80211Controller()->ic_bss || key->key_len < 32)
-                return kIOReturnBadArgument;
-            ieee80211_pmksa_add(fHalService->get80211Controller(), IEEE80211_AKM_8021X,
-                                fHalService->get80211Controller()->ic_bss->ni_macaddr, key->key, 0);
-            break;
+        }
     }
     //fInterface->postMessage(APPLE80211_M_CIPHER_KEY_CHANGED);
     return kIOReturnSuccess;

@@ -1165,7 +1165,7 @@ ieee80211_enqueue_data(struct ieee80211com *ic, mbuf_t m,
                 bpf_mtap(ifp->if_bpf, m, BPF_DIRECTION_IN);
 #endif
 #if defined(AIRPORT_WCL)
-            if (ic->ic_wcl_enterprise) {
+            if (ic->ic_wcl_enterprise) { ieee80211_eapol_rx_note(ic, ni, m);   /* G6 */
                 mbuf_t eapCopy = NULL;
                 if (mbuf_dup(m, MBUF_DONTWAIT, &eapCopy) == 0 && eapCopy)
                     ml_enqueue(ml, eapCopy);
@@ -1177,7 +1177,7 @@ ieee80211_enqueue_data(struct ieee80211com *ic, mbuf_t m,
 #ifdef IO80211FAMILY_V2
             // 802.1X: a copy goes to user space with the other received frames, as in the WCL branch
             // (audit NX02: the copy was delivered straight to ifp->iface without checking it or mbuf_dup).
-            if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
+            if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) { ieee80211_eapol_rx_note(ic, ni, m);   /* G6 */
                 m2 = NULL;
                 if (mbuf_dup(m, MBUF_DONTWAIT, &m2) == 0 && m2)
                     ml_enqueue(ml, m2);

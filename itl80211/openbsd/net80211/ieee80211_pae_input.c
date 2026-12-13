@@ -274,7 +274,7 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
         if (pmk == NULL) {
             DPRINTF(("no PMK available for %s\n",
                      ether_sprintf(ni->ni_macaddr)));
-            return;
+            ieee80211_eapol_msg1_stash(ic, key, ni); return;    /* answered once the PMK arrives (G5) */
         }
         memcpy(ni->ni_pmk, pmk->pmk_key, IEEE80211_PMK_LEN);
     } else if (ieee80211_node_allow_wpa3(ic, ni)) {
@@ -1262,3 +1262,103 @@ ieee80211_recv_eapol_key_req(struct ieee80211com *ic,
     }
 }
 #endif	/* IEEE80211_STA_ONLY */
+
+#ifndef USE_APPLE_SUPPLICANT
+/*
+ * WPA2-Enterprise (802.1X) support, docs/WPA2-ENTERPRISE-PLAN.md G5 and G6.
+ *
+ * Every function here returns at once unless the association negotiated an 802.1X AKM, so a
+ * personal (PSK/SAE) join never changes state here.
+ */
+#include <EAPOLMsg1Stash.hpp>
+
+/* One interface per kext: the stash lives here, not in struct ieee80211com. */
+static ItlEAPOL::Msg1Stash ieee80211_msg1_stash;
+
+static uint32_t
+ieee80211_eapol_uptime_ms(void)
+{
+	uint64_t abstime, ns;
+
+	clock_get_uptime(&abstime);
+	absolutetime_to_nanoseconds(abstime, &ns);
+	return (uint32_t)(ns / 1000000);
+}
+
+/*
+ * G5: the AP sends Message 1 milliseconds after EAP-Success, but the PMK reaches the driver
+ * only after eapolclient -> airportd -> the driver. ieee80211_recv_4way_msg1 found no PMK:
+ * keep the frame so the key install can answer it instead of waiting for a retransmission.
+ * The frame is contiguous here (ieee80211_eapol_key_input pulled up the whole body).
+ */
+void
+ieee80211_eapol_msg1_stash(struct ieee80211com *ic,
+    const struct ieee80211_eapol_key *key, struct ieee80211_node *ni)
+{
+	if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms))
+		return;
+	const uint32_t length = 4 + BE_READ_2(key->len);
+	if (length > ItlEAPOL::Msg1Stash::kMaxFrame)
+		return;
+	if (ieee80211_msg1_stash.stash((const uint8_t *)key, (uint16_t)length,
+	    ni->ni_macaddr, ieee80211_eapol_uptime_ms()))
+		XYLog("%s: Message 1 kept until the PMK arrives\n", __FUNCTION__);
+}
+
+/* G5: a PMK was just cached for ni. Answer a Message 1 that arrived before it, once. */
+void
+ieee80211_eapol_msg1_replay(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+	const uint8_t *bytes;
+	uint16_t length;
+
+	if (!ni || !ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms))
+		return;
+	if (!ieee80211_msg1_stash.take(ni->ni_macaddr, ieee80211_eapol_uptime_ms(),
+	    &bytes, &length))
+		return;
+	/* Answer from a copy: take() leaves the bytes in the stash, which a new frame may reuse. */
+	uint8_t frame[ItlEAPOL::Msg1Stash::kMaxFrame];
+	memcpy(frame, bytes, length);
+	XYLog("%s: answering the kept Message 1\n", __FUNCTION__);
+	ieee80211_recv_4way_msg1(ic, (struct ieee80211_eapol_key *)frame, ni);
+	explicit_bzero(frame, sizeof(frame));
+}
+
+/*
+ * G6: an EAP-Request/Identity or EAP-Success from the joined BSS means a full EAP run is
+ * starting or has finished, so a PMK cached before it (one WCL handed over with the join)
+ * is no longer the AP's. Drop it, so Message 1 waits for the new PMK instead of answering
+ * with the old one (wrong MIC). A Request/Identity also starts over, so a kept Message 1
+ * from before it is dropped. m starts at the Ethernet header; only bytes are copied out,
+ * m is not changed.
+ */
+void
+ieee80211_eapol_rx_note(struct ieee80211com *ic, struct ieee80211_node *ni, mbuf_t m)
+{
+	uint8_t hdr[9];	/* EAPOL version, type, length(2); EAP code, id, length(2), type */
+	struct ieee80211_pmk *pmk, *next;
+
+	if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms))
+		return;
+	if (mbuf_pkthdr_len(m) < sizeof(struct ether_header) + sizeof(hdr) ||
+	    mbuf_copydata(m, sizeof(struct ether_header), sizeof(hdr), hdr) != 0)
+		return;
+	if (hdr[1] != 0)	/* EAPOL type 0: EAP-Packet */
+		return;
+	const bool requestIdentity = hdr[4] == 1 && hdr[8] == 1;
+	const bool success = hdr[4] == 3;
+	if (!requestIdentity && !success)
+		return;
+	if (requestIdentity)
+		ieee80211_msg1_stash.clear();
+	for (pmk = TAILQ_FIRST(&ic->ic_pmksa); pmk != NULL; pmk = next) {
+		next = TAILQ_NEXT(pmk, pmk_next);
+		if (!IEEE80211_ADDR_EQ(pmk->pmk_macaddr, ni->ni_macaddr))
+			continue;
+		TAILQ_REMOVE(&ic->ic_pmksa, pmk, pmk_next);
+		explicit_bzero(pmk, sizeof(*pmk));
+		free(pmk);
+	}
+}
+#endif	/* !USE_APPLE_SUPPLICANT */
