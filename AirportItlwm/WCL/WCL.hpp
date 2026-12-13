@@ -674,6 +674,17 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
     return LegacyAuth::Invalid;
 }
 
+// net80211's capabilities for the next association: protected management frames (PMF, 802.11w)
+// on enterprise joins too (plan G9). WPA3-Enterprise APs require PMF (MFPR), and net80211 refuses
+// an AP that requires it unless the PMF capability is set, which before only -itlwmwpa3 did.
+// With -itlwmwpa3 the capability stays on as it always was; without it, every other join
+// (personal, SAE, open, WEP) runs with it off, as before, also after an enterprise join.
+inline uint32_t joinCapabilities(uint32_t caps, uint32_t pmfCapability, bool wpa3Flag, bool enterprise) {
+    if (wpa3Flag)
+        return caps;
+    return enterprise ? (caps | pmfCapability) : (caps & ~pmfCapability);
+}
+
 inline bool decodeJoin(const void *buffer, size_t length, JoinRequest &out) {
     if (!buffer || length < 0x218)
         return false;

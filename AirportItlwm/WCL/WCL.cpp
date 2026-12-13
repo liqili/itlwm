@@ -766,6 +766,12 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     clearWCLPMKSA();
     ic->ic_flags &= ~(IEEE80211_F_AUTO_JOIN | IEEE80211_F_PSK);
     ic->ic_wcl_enterprise = enterprise;
+    // PMF for enterprise joins: a WPA3-Enterprise AP requires it (plan G9). Off for every other
+    // join unless -itlwmwpa3 keeps it on, as before.
+    ic->ic_caps = AirportWCL::joinCapabilities(ic->ic_caps, IEEE80211_C_MFP, ic->ic_wpa3, enterprise);
+    // The auth bits macOS sends for an enterprise network, and whether PMF is on (plan G9).
+    if (enterprise)
+        itlWCLTrace('E', join.upperAuth, (ic->ic_caps & IEEE80211_C_MFP) ? 1 : 0, join.rsnLength);
 
     /* SAE uses the WPA path with AKM SAE and a password token instead of a PSK. */
     if (personal || sae || enterprise) {
@@ -969,6 +975,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
     clearWCLPMKSA();
     ic->ic_wcl_enterprise = false;
+    ic->ic_caps = AirportWCL::joinCapabilities(ic->ic_caps, IEEE80211_C_MFP, ic->ic_wpa3, false);
     ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
     ic->ic_des_esslen = 0;
     bzero(ic->ic_des_essid, sizeof(ic->ic_des_essid));

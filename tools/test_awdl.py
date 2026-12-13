@@ -51,6 +51,8 @@ subprocess.run(["python3", str(root / "tests/node_cache_join.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_enterprise_link.py")], check=True)
 subprocess.run(["python3", str(root / "tests/enterprise_v2_differential.py")], check=True)
 subprocess.run(["python3", str(root / "tests/enterprise_v2_join_sim.py")], check=True)
+# WPA3-Enterprise: PMF on enterprise joins only (plan G9).
+subprocess.run(["python3", str(root / "tests/enterprise_pmf.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_lid_wake.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=True)

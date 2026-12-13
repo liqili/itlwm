@@ -242,6 +242,36 @@ command gate, like `ItlwmScanLast`. It holds:
 
 No keys, no identities, no SSID.
 
+**G9. WPA3-Enterprise needs PMF, which only `-itlwmwpa3` turned on** (code; found 2026-12-13 from a user report
+that a WPA3-Enterprise network won't join on the X1C8 with the v2 kext; no log yet, SSH was blocked).
+- A WPA3-Enterprise-only AP advertises AKM 5 (SHA256-802.1X) with PMF required (RSN capabilities MFPC|MFPR,
+  group management cipher BIP-CMAC-128). A WPA2/WPA3-Enterprise transition AP advertises AKM 1+5 with MFPC only.
+- G4 lets the join through WCL, but net80211 then refuses every scanned BSS of an MFPR network in
+  `ieee80211_match_bss` ("we do not support MFP but AP requires it", `ieee80211_node.c` around line 1141),
+  because `IEEE80211_C_MFP` is set only with `-itlwmwpa3` (`ItlIwx.cpp`, attach). The X1C8's boot-args don't have
+  it. The join finds no candidate and `wclJoinTimeout` ends it after 30 s with 1004.
+- On a transition AP the join goes through, but with SHA256-802.1X and no PMF: allowed by 802.11, refused by APs
+  that enforce the WPA3 rule that AKM 5 comes with PMF.
+- **Fix (done, host-tested):** `AirportWCL::joinCapabilities` (`WCL.hpp`). `startWCLJoin` turns `IEEE80211_C_MFP` on for
+  enterprise joins and off for every other join; `leaveWCLNetwork` turns it off. With `-itlwmwpa3` the capability
+  stays on as before. PMF is negotiated as capable, never required (`IEEE80211_F_MFPR` stays off), so WPA2-Enterprise
+  APs without PMF still join; with an AP offering it, PMF is used (software BIP and `IWX_STA_KEY_MFP`, the code
+  `-itlwmwpa3` already runs). An `'E'` WCL-trace entry records each enterprise join's `upperAuth`, whether PMF is on,
+  and the RSN override length, which answers open question 5.
+- Personal, SAE, open and WEP joins run with the same capabilities as before, also right after an enterprise join:
+  `tests/enterprise_pmf.py` cuts the RSN part of `ieee80211_match_bss` and `ieee80211_choose_rsnparams` and runs
+  every join kind (with and without `-itlwmwpa3`) against eight AP kinds, and checks that `startWCLJoin` and
+  `leaveWCLNetwork` differ from v2 only by the G9 lines.
+- **Not covered:**
+  - WPA3-Enterprise 192-bit mode (AKM 12, GCMP-256, BIP-GMAC-256, SHA-384 KDF, 48-byte PMK). net80211 parses none of
+    these suites, so such an AP stays refused. It needs GCMP-256 in `iwx_set_key`, SHA-384 PTK derivation and a
+    24-byte MIC: a separate project.
+  - Sonoma has no WCL join, so G9 doesn't apply there; Ventura (V1) is unchanged.
+  - Whether macOS sends the join at all: Tahoe may filter networks that require PMF on the card's MFP capability
+    bit (byte 6 bit 0, also only with `-itlwmwpa3`), as it filters SAE. If the trace shows no `'E'` entry after a
+    join attempt, that is the next gap (advertising the bit changes personal joins, so it needs its own plan).
+- **Hardware test:** H8 in section 7.
+
 **Ventura (V1)** needs no planned change. If the hardware test fails there, the likely places are:
 - `AirportSTAIOCTL.cpp`: `setCIPHER_KEY`, `getRSN_IE`/`setRSN_IE`, `getAP_IE_LIST`;
 - `ieee80211_output.c`: the `ic_rsn_ie_override` in the association request.
@@ -422,6 +452,7 @@ one configuration per row:
 | H5 | Leave and rejoin within the PMKSA lifetime | PMK caching: the association carries a PMKID, no EAP on rejoin (hostapd log) |
 | H6 | Two APs, same SSID, same RADIUS | Roaming: full EAP on the second AP, time without traffic |
 | H7 | `wpa_key_mgmt=WPA-EAP WPA-EAP-SHA256` with WPA3-Enterprise transition (`ieee80211w=1`); FT-EAP if available | G4 |
+| H8 | `wpa_key_mgmt=WPA-EAP-SHA256`, `ieee80211w=2` (WPA3-Enterprise only), or the real WPA3-Enterprise network | G9: the join's `'E'` trace entry, association with PMF, protected deauth on leave |
 
 Per run, record:
 - the time from the click to an IP;
