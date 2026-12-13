@@ -242,8 +242,14 @@ command gate, like `ItlwmScanLast`. It holds:
 
 No keys, no identities, no SSID.
 
-**G9. WPA3-Enterprise needs PMF, which only `-itlwmwpa3` turned on** (code; found 2026-12-13 from a user report
-that a WPA3-Enterprise network won't join on the X1C8 with the v2 kext; no log yet, SSH was blocked).
+**G9. WPA3-Enterprise needs PMF, which only `-itlwmwpa3` turned on** (code, confirmed by a hardware log;
+2026-12-13, a WPA3-Enterprise network that won't join on the X1C8 with the v2 kext).
+- Hardware log (Tahoe 26.7.3, v2 kext, boot-args without `-itlwmwpa3`): airportd shows the network as
+  `auths={ ft_8021x sha256_8021x }, mfp=required, caps=0xCC` (WPA3-Enterprise only, with FT; no plain 802.1X,
+  no group management cipher field, so BIP-CMAC-128). macOS sends the join (`setASSOCIATE ret:0`, so G4's
+  classification works), `eapolclient` starts, and no EAP frame ever arrives: each attempt ends about 10 s later
+  with "Association Failed with status code = 1009", and airportd gives up with -3905 ("failed association
+  request"). So the card's missing MFP capability bit doesn't stop macOS; the driver never associates.
 - A WPA3-Enterprise-only AP advertises AKM 5 (SHA256-802.1X) with PMF required (RSN capabilities MFPC|MFPR,
   group management cipher BIP-CMAC-128). A WPA2/WPA3-Enterprise transition AP advertises AKM 1+5 with MFPC only.
 - G4 lets the join through WCL, but net80211 then refuses every scanned BSS of an MFPR network in
@@ -267,9 +273,7 @@ that a WPA3-Enterprise network won't join on the X1C8 with the v2 kext; no log y
     these suites, so such an AP stays refused. It needs GCMP-256 in `iwx_set_key`, SHA-384 PTK derivation and a
     24-byte MIC: a separate project.
   - Sonoma has no WCL join, so G9 doesn't apply there; Ventura (V1) is unchanged.
-  - Whether macOS sends the join at all: Tahoe may filter networks that require PMF on the card's MFP capability
-    bit (byte 6 bit 0, also only with `-itlwmwpa3`), as it filters SAE. If the trace shows no `'E'` entry after a
-    join attempt, that is the next gap (advertising the bit changes personal joins, so it needs its own plan).
+  - FT-802.1X (AKM 3) is ignored: the join uses SHA256-802.1X, which such networks also offer.
 - **Hardware test:** H8 in section 7.
 
 **Ventura (V1)** needs no planned change. If the hardware test fails there, the likely places are:
