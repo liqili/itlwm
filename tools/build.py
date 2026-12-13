@@ -56,12 +56,16 @@ TARGETS={
 }
 # The controller and interface sources of each IO80211 generation. Everything else in sources.txt is shared.
 V2_ONLY=['AirportItlwm/AirportItlwmV2.cpp','AirportItlwm/AirportItlwmEthernetInterface.cpp','AirportItlwm/AirportItlwmSkywalkInterface.cpp',
-         'AirportItlwm/IOPCIEDeviceWrapper.cpp','AirportItlwm/WCL/WCL.cpp']
+         'AirportItlwm/IOPCIEDeviceWrapper.cpp','AirportItlwm/WCL/WCL.cpp',
+         # WPA3-Enterprise 192-bit (plan G10): WCL only, empty elsewhere; kept out of V1 so Ventura's kext is unchanged.
+         'itl80211/openbsd/net80211/ieee80211_suiteb.c']
 V1_ONLY=['AirportItlwm/AirportItlwm.cpp','AirportItlwm/AirportItlwmInterface.cpp','AirportItlwm/AirportSTAIOCTL.cpp',
          'AirportItlwm/AirportVirtualIOCTL.cpp','AirportItlwm/AirportAWDL.cpp',
          'AirportItlwm/AirportAWDLLegacy.cpp']   # AirDrop on Ventura; empty on the older V1 targets
 # The upstream V1 sources keep upstream's warning level; the Ventura AirDrop file is this project's own.
 V1_UPSTREAM=[n for n in V1_ONLY if n!='AirportItlwm/AirportAWDLLegacy.cpp']
+# net80211 files this project wrote (not inherited from OpenBSD): they get the project's warnings.
+OWN_NET80211=['ieee80211_suiteb.c']
 ITLWM_ONLY=['itlwm/itlwm.cpp','itlwm/ItlNetworkUserClient.cpp','itlwm/pm.cpp']
 # Warnings for AirportItlwm/ sources. The disabled ones only fire in Apple's private headers.
 PROJECT_WARNINGS=['-Wall','-Wextra','-Wsign-compare','-Wuninitialized','-Wsometimes-uninitialized','-Werror=sign-compare','-Werror=uninitialized','-Werror=sometimes-uninitialized',
@@ -197,7 +201,7 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
         # The inherited driver stays at -w. This project's own files get warnings, and
         # the two classes that hide memory bugs (sign mixing, uninitialised reads) fail the build.
         # The V1 controller is upstream itlwm's code as it is, so it keeps upstream's warning level.
-        if src.is_relative_to(R/'AirportItlwm') and str(src.relative_to(R)) not in V1_UPSTREAM:extra+=PROJECT_WARNINGS
+        if (src.is_relative_to(R/'AirportItlwm') and str(src.relative_to(R)) not in V1_UPSTREAM) or src.name in OWN_NET80211:extra+=PROJECT_WARNINGS
         cmd=base+extra
         if PROJECT_WARNINGS[0] in extra:cmd=[x for x in cmd if x!='-w']
         r=subprocess.run(cmd+['-c',str(src),'-o',str(o)],capture_output=True,text=True)

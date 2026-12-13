@@ -1487,7 +1487,7 @@ ieee80211_parse_rsn_cipher(const u_int8_t selector[4])
                 return IEEE80211_CIPHER_BIP;
         }
     }
-    return IEEE80211_CIPHER_NONE;    /* ignore unknown ciphers */
+    return IEEE80211_SUITEB_CIPHER(selector);    /* ignore unknown ciphers (G10: Suite-B on WCL) */
 }
 
 enum ieee80211_akm
@@ -1515,7 +1515,7 @@ ieee80211_parse_rsn_akm(const u_int8_t selector[4])
                 return IEEE80211_AKM_SAE;
         }
     }
-    return IEEE80211_AKM_NONE;    /* ignore unknown AKMs */
+    return IEEE80211_SUITEB_AKM(selector);    /* ignore unknown AKMs (G10: Suite-B on WCL) */
 }
 
 /*
@@ -1620,7 +1620,7 @@ ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
     if (frm + 4 > efrm)
         return 0;
     rsn->rsn_groupmgmtcipher = ieee80211_parse_rsn_cipher(frm);
-    if (rsn->rsn_groupmgmtcipher != IEEE80211_CIPHER_BIP)
+    if (!IEEE80211_SUITEB_MGMT_OK(rsn->rsn_groupmgmtcipher))
         return IEEE80211_STATUS_BAD_GROUP_CIPHER;
     
     return IEEE80211_STATUS_SUCCESS;

@@ -17,6 +17,7 @@ itl80211/openbsd/net80211/ieee80211_crypto_tkip.c
 itl80211/openbsd/net80211/ieee80211_crypto_ccmp.c
 itl80211/openbsd/net80211/ieee80211_crypto_wep.c
 itl80211/openbsd/net80211/ieee80211_pae_input.c
+itl80211/openbsd/net80211/ieee80211_suiteb.c
 itl80211/openbsd/net80211/ieee80211_amrr.c
 itl80211/openbsd/net80211/ieee80211_output.c
 itl80211/openbsd/net80211/ieee80211_crypto.c

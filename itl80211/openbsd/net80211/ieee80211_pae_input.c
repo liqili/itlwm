@@ -118,7 +118,7 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     
     if (key->type != EAPOL_KEY)
         goto done;
-    ic->ic_stats.is_rx_eapol_key++;
+    ic->ic_stats.is_rx_eapol_key++; IEEE80211_SUITEB_EAPOL(ic, m, ni)
     
     if ((ni->ni_rsnprotos == IEEE80211_PROTO_RSN &&
          key->desc != EAPOL_KEY_DESC_IEEE80211) ||
@@ -1339,6 +1339,7 @@ ieee80211_eapol_rx_note(struct ieee80211com *ic, struct ieee80211_node *ni, mbuf
 	uint8_t hdr[9];	/* EAPOL version, type, length(2); EAP code, id, length(2), type */
 	struct ieee80211_pmk *pmk, *next;
 
+	IEEE80211_SUITEB_RX_NOTE(ic, ni, m)
 	if (!ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms))
 		return;
 	if (mbuf_pkthdr_len(m) < sizeof(struct ether_header) + sizeof(hdr) ||

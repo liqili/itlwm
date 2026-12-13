@@ -145,7 +145,7 @@ ieee80211_cipher_keylen(enum ieee80211_cipher cipher)
 	case IEEE80211_CIPHER_BIP:
 		return 16;
 	default:	/* unknown cipher */
-		return 0;
+		return IEEE80211_SUITEB_KEYLEN(cipher);
 	}
 }
 
@@ -171,7 +171,7 @@ ieee80211_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         break;
     default:
         /* should not get there */
-        error = EINVAL;
+        error = IEEE80211_SUITEB_SET_KEY(ic, k);
     }
 
     if (error == 0)
@@ -201,7 +201,7 @@ ieee80211_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         ieee80211_bip_delete_key(ic, k);
         break;
     default:
-        /* should not get there */
+        IEEE80211_SUITEB_DELETE_KEY(ic, k);    /* should not get there */
         break;
     }
     explicit_bzero(k, sizeof(*k));
@@ -254,7 +254,7 @@ ieee80211_get_rxkey(struct ieee80211com *ic, mbuf_t m,
        kid = ivp[3] >> 6;
        k = &ic->ic_nw_keys[kid];
    } else {
-       /* retrieve integrity group key id from MMIE */
+       IEEE80211_SUITEB_RXKEY(ic, m)    /* retrieve integrity group key id from MMIE */
        if (mbuf_len(m) < sizeof(*wh) + IEEE80211_MMIE_LEN)
            return NULL;
        /* it is assumed management frames are contiguous */
@@ -298,7 +298,7 @@ ieee80211_encrypt(struct ieee80211com *ic, mbuf_t m0,
 		m0 = ieee80211_bip_encap(ic, m0, k);
 		break;
 	default:
-		/* should not get there */
+		IEEE80211_SUITEB_ENCRYPT(ic, m0, k)    /* should not get there */
 		panic("invalid key cipher 0x%x", k->k_cipher);
 	}
 	return m0;
@@ -332,7 +332,7 @@ ieee80211_decrypt(struct ieee80211com *ic, mbuf_t m0,
         m0 = ieee80211_bip_decap(ic, m0, k);
         break;
     default:
-        /* key not defined */
+        IEEE80211_SUITEB_DECRYPT(ic, m0, k)    /* key not defined */
         mbuf_freem(m0);
         m0 = NULL;
     }
