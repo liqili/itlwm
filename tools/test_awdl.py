@@ -55,6 +55,7 @@ subprocess.run(["python3", str(root / "tests/enterprise_v2_join_sim.py")], check
 subprocess.run(["python3", str(root / "tests/enterprise_pmf.py")], check=True)
 # WPA3-Enterprise 192-bit (plan G10): every other join runs the code it ran before.
 subprocess.run(["python3", str(root / "tests/suiteb_differential.py")], check=True)
+subprocess.run(["python3", str(root / "tests/suiteb_join_sim.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_lid_wake.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=True)
