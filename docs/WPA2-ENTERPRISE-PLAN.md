@@ -276,6 +276,78 @@ No keys, no identities, no SSID.
   - FT-802.1X (AKM 3) is ignored: the join uses SHA256-802.1X, which such networks also offer.
 - **Hardware test:** H8 in section 7.
 
+**G10. WPA3-Enterprise 192-bit mode (Suite-B: AKM 12, GCMP-256, BIP-GMAC-256)** (feasibility 2026-12-14, branch
+`claude/wpa3-suiteb-e62a22`). A 192-bit network advertises AKM `00-0F-AC:12` (802.1X Suite-B, SHA-384), pairwise
+and group cipher GCMP-256 (`00-0F-AC:9`), group management cipher BIP-GMAC-256 (`00-0F-AC:12`) and MFPR. Before
+this gap, net80211 refuses it at the first step: `ieee80211_parse_rsn_cipher` (`ieee80211_input.c:1458`) and
+`ieee80211_parse_rsn_akm` (1494) don't know suites 9, 11, 12 and 13, `ieee80211_parse_rsn_body` returns
+BAD_GROUP_CIPHER for a non-BIP group management cipher (1624), and `ieee80211_match_bss` accepts only
+WEP/TKIP/CCMP group ciphers and a BIP management cipher (`ieee80211_node.c` around 1103–1152).
+
+Go/no-go per piece:
+
+1. **GCMP-256 data encryption: GO, in software for v1.**
+   - Firmware: iwlwifi offloads it. `fw/api/sta.h` has `STA_KEY_FLG_GCMP = (5 << 0)` and
+     `STA_KEY_FLG_KEY_32BYTES = BIT(12)`, the key array is 32 bytes, and `mvm/sta.c` `iwl_mvm_send_sta_key` sets
+     KEY_32BYTES for `WLAN_CIPHER_SUITE_GCMP_256` and falls through to GCMP. But `mvm/mac80211.c`
+     `iwl_mvm_mac_setup_register` registers GCMP and GCMP-256 only `if (iwl_mvm_has_new_rx_api(mvm))`, i.e. the
+     firmware has `IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT` (68; `if_iwxreg.h:1404` here, never tested by this
+     driver). The RX status for it is `IWL_RX_MPDU_STATUS_SEC_GCM = 0x5 << 8` (`fw/api/rx.h`), and
+     `rxmq.c` `iwl_mvm_rx_crypto` handles it in the same case as CCM. (Linux v6.6.)
+   - This driver: `iwx_add_sta_key_common` already has `key[32]` (`if_iwxreg.h` around 7699), but there is no
+     GCMP/KEY_32BYTES flag, `iwx_set_key` (`ItlIwx.cpp:22877`) offloads only CCMP and hands every other cipher to
+     `ieee80211_set_key`, `iwx_tx` (16165) calls `ieee80211_encrypt` and sets `IWX_TX_FLAGS_ENCRYPT_DIS` for a
+     non-CCMP key, and `iwx_rx_hwdecrypt` (6544) claims only CCMP frames, so others reach net80211's software
+     decrypt. That is how WEP and TKIP already run on this card.
+   - v1 therefore adds GCMP-256 to net80211's software crypto (`ieee80211_crypto_gcmp.c`, AES from BearSSL's
+     constant-time `aes.c`, GHASH from `gmac.c`) and changes nothing in the HAL. Cost: CPU, roughly a few hundred
+     Mbps at most. The RX header padding (`ItlIwx.cpp` around 13680) adds the IV length only for SEC_CCM, which is
+     right for a frame the firmware didn't decrypt (padding then follows the header). Hardware offload
+     (`IWX_STA_KEY_FLG_GCMP|KEY_32BYTES`, SEC_GCM in RX) is a follow-up once the capability bit is checked on the
+     AX201's firmware.
+   - Known limit: `iwx`'s protected deauth on leave (`ItlIwx.cpp` around 17105) needs a CCMP pairwise key, so a
+     Suite-B leave sends a plain deauth. The AP drops it under PMF and keeps the station until its own timeout.
+2. **BIP-GMAC-256: GO, in software** next to `ieee80211_crypto_bip.c` (BIP-CMAC-128). MMIE of 26 bytes (16-byte
+   MIC), GMAC over the same AAD as BIP with nonce A2 || IPN. RX goes through `ieee80211_get_rxkey`'s MMIE branch
+   (`ieee80211_crypto.c:231`), which today accepts only an 18-byte MMIE; the 26-byte form gets its own branch.
+3. **EAPOL 4-way and group handshakes for AKM 12: GO, with a separate handler.**
+   - 802.11-2020 12.7: descriptor version 0 ("AKM-defined"); MIC = HMAC-SHA-384 truncated to 24 bytes; PTK by
+     KDF-SHA-384 = KCK 24 + KEK 32 + TK 32 (704 bits); Key Data wrapped with AES-256 key wrap; GTK 32 bytes; IGTK KDE
+     = key id 2 + IPN 6 + key 32. With a 24-byte MIC the Key Data Length and Key Data sit 8 bytes later than
+     `struct ieee80211_eapol_key` (`mic[16]`) assumes.
+   - Today everything is 16-byte: `IEEE80211_PMK_LEN` 32 (`ieee80211_crypto.h:84`), `struct ieee80211_ptk` with
+     16-byte KCK/KEK, `ieee80211_derive_ptk` (`ieee80211_crypto.c:412`) SHA-1/SHA-256 only,
+     `ieee80211_eapol_key_mic` (478) a 16-byte MIC, `ieee80211_eapol_key_decrypt` (599) a 16-byte KEK, and
+     `ieee80211_recv_4way_msg3` takes an IGTK KDE only of 4+24 bytes (`ieee80211_pae_input.c` around 681).
+   - Rather than widen those shared structures (every join would run changed code and Ventura's kext would
+     change), `ieee80211_eapol_key_input` diverts AKM-12 frames, on WCL only, to a new handler
+     (`ieee80211_suiteb.c`) with its own 88-byte PTK, its own frame layout, and msg2/msg4/group-msg2 senders. The
+     G5 message-1 stash replay routes to it too. Primitives: `sha2.c` (SHA-384 is there), `key_wrap.c` (any key
+     length); HMAC-SHA-384 is written in the new file.
+4. **PMK path (eapolclient → driver): needs fixes, all on WCL.** For AKM 12 the PMK is the first 48 bytes of the
+   64-byte MSK (802.11-2020 12.7.1.3). Today it is refused or truncated:
+   - `AirportWCL::validCipherKey` (`WCL.hpp:604`) accepts a PMK (cipher 6/7) only at exactly 32 bytes;
+   - `installWCLKey` (`WCL.cpp:669`) caches it with `ieee80211_pmksa_add` (`WCL.cpp:694`), which copies
+     `IEEE80211_PMK_LEN` = 32 bytes, so a 64-byte MSK yields its first 32 bytes, not 48;
+   - a join-time PMK must be 0 or 32 bytes or `classifyLegacyAuth` (`WCL.hpp:627`) returns Invalid;
+   - `struct apple80211_key` has `key[32]` followed by `pad[30]` (`apple80211_var.h:332`), so a 48-byte key lies in
+     key+pad, readable, and a 64-byte one can't be fully present.
+   - Fix: for a Suite-B join, accept a 48-byte PMK (or ≥ 48 bytes of MSK, first 48 taken) and keep it in a separate
+     Suite-B PMK slot, so `struct ieee80211_pmk` and the `pmksa_*` code are untouched. Which length macOS actually
+     passes for AKM 12 is open; the `'k'` WCL trace already records the cipher and length.
+5. **WCL join classification: GO for detection, capability bit open.** `apple80211_var.h` auth bits end at 15
+   (`WPA3_FT_ENTERPRISE`); there is no 192-bit bit, and CoreWLAN's newest is `kCWSecurityWPA3Enterprise` (12). The
+   Ventura dyld cache on this host has no Suite-B, GCMP-256 or 192-bit strings in airportd (checked with
+   `strings`), and Tahoe's isn't available here. So macOS most likely sends a 192-bit join as WPA3-Enterprise
+   (bit 14 or 15), which G4 already accepts, with the AP's RSN IE in the join request (`decodeJoin`, at 0xd6).
+   Today that join ends with 1004 after 30 s: no BSS matches. v1 detects Suite-B from AKM 12 in the join's RSN
+   together with an enterprise auth bit and configures net80211 for it. Whether macOS refuses earlier because the
+   card advertises no GCMP-256 capability (`getCARD_CAPABILITIES`, `AirportItlwmV2.cpp` around 3761: WCL byte 0
+   is AES_CCM|TKIP only; `APPLE80211_CIPHER_AES_GCM256` = 12 exists as a cipher value) is open; the `'E'` trace
+   records the join's AKM 12 bit so H9 shows it.
+
+Overall: **go**. Nothing needs the firmware; the first version runs GCMP-256 and BIP-GMAC-256 in software.
+
 **Ventura (V1)** needs no planned change. If the hardware test fails there, the likely places are:
 - `AirportSTAIOCTL.cpp`: `setCIPHER_KEY`, `getRSN_IE`/`setRSN_IE`, `getAP_IE_LIST`;
 - `ieee80211_output.c`: the `ic_rsn_ie_override` in the association request.
