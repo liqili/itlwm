@@ -606,7 +606,12 @@ inline bool validCipherKey(uint32_t cipher, uint32_t length, uint16_t flags,
     // Native WCL accepts PMK/MSK for enterprise, not legacy PTK/GTK.
     (void)flags; // PTK/GTK selectors do not apply to PMK material.
     (void)index;
-    return (cipher == 6 || cipher == 7 || cipher == 9) && length == 32 && rscLength <= 8;
+    // A PMK/PMKSA is exactly 32 bytes. An MSK is 32-64 (64 from EAP-TLS/PEAP/TTLS); its first
+    // 32 bytes are the PMK (IEEE 802.11-2020 12.7.1.3), and only those are read (plan G1).
+    if (rscLength > 8) return false;
+    if (cipher == 6 || cipher == 7) return length == 32;
+    if (cipher == 9) return length >= 32 && length <= 64;
+    return false;
 }
 
 inline bool validRSNOverride(const uint8_t *ie, size_t length) {
@@ -631,7 +636,10 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
         return LegacyAuth::Invalid;
     }
     const uint32_t personal = (1u << 1) | (1u << 3) | (1u << 10);
-    const uint32_t enterprise = (1u << 0) | (1u << 2) | (1u << 11);
+    // WPA, WPA2, SHA256-802.1X; plus FT-802.1X (7), WPA3-Enterprise (14) and its FT variant (15),
+    // which startWCLJoin joins as WPA2 802.1X/SHA256-802.1X: net80211 has no FT (plan G4).
+    const uint32_t enterprise = (1u << 0) | (1u << 2) | (1u << 7) | (1u << 11) | (1u << 14) |
+                                (1u << 15);
     const uint32_t sae = 1u << 12;
     if (j.upperAuth & ~(personal | enterprise | sae)) return LegacyAuth::Invalid;
     // WPA3-Personal is its own authentication type; mixing it with WPA2 is invalid.

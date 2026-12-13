@@ -218,4 +218,22 @@ extern	void ieee80211_output_ba_move_window_to_first_unacked(
 extern	void ieee80211_output_ba_record_ack(struct ieee80211com *,
 	    struct ieee80211_node *, uint8_t, uint16_t);
 
+/*
+ * WPA2-Enterprise (802.1X) hooks, ieee80211_pae_input.c (docs/WPA2-ENTERPRISE-PLAN.md G5/G6).
+ * They act only when the association negotiated an 802.1X AKM, so a personal join never
+ * reaches them. Ventura (USE_APPLE_SUPPLICANT) hands keys to Apple's supplicant: there they
+ * are empty inlines, and the call sites compile to nothing.
+ */
+#ifndef USE_APPLE_SUPPLICANT
+extern	void ieee80211_eapol_msg1_stash(struct ieee80211com *,
+	    const struct ieee80211_eapol_key *, struct ieee80211_node *);
+extern	void ieee80211_eapol_msg1_replay(struct ieee80211com *,
+	    struct ieee80211_node *);
+extern	void ieee80211_eapol_rx_note(struct ieee80211com *,
+	    struct ieee80211_node *, mbuf_t);
+#else
+static inline void ieee80211_eapol_msg1_stash(struct ieee80211com *,
+	    const struct ieee80211_eapol_key *, struct ieee80211_node *) {}
+#endif
+
 #endif /* _NET80211_IEEE80211_PROTO_H_ */

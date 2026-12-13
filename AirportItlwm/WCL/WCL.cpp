@@ -669,6 +669,9 @@ IOReturn AirportItlwmSkywalkInterface::setCLEAR_PMKSA_CACHE(void *)
 IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
 {
     static_assert(sizeof(apple80211_key) == 0x94, "WCL cipher key layout");
+    // The trace keeps the cipher and length, never the key (plan G8).
+    if (key)
+        itlWCLTrace('k', key->key_cipher_type, key->key_len, 0);
     if (!key || !AirportWCL::validCipherKey(key->key_cipher_type, key->key_len,
             key->key_flags, key->key_index, key->key_rsc_len))
         return kIOReturnBadArgument;
@@ -687,9 +690,13 @@ IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
         for (auto byte : key->key_ea.octet) any |= byte;
         if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid))
             return kIOReturnBadArgument;
+        // Only the first 32 bytes are read: an MSK's PMK (plan G1).
         auto pmk = ieee80211_pmksa_add(ic, (enum ieee80211_akm)ni->ni_rsnakms,
                                      ni->ni_macaddr, key->key, 0);
         IOReturn result = pmk ? kIOReturnSuccess : kIOReturnNoMemory;
+        // A Message 1 that arrived before this PMK is answered now (plan G5).
+        if (pmk)
+            ieee80211_eapol_msg1_replay(ic, ni);
         return result;
     }
     return kIOReturnUnsupported;
@@ -783,6 +790,14 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         if (sae) {
             wpa.i_akms |= IEEE80211_WPA_AKM_SAE;
         }
+        // FT-802.1X, WPA3-Enterprise and WPA3-FT-Enterprise: net80211 has no FT, so join them as
+        // WPA2 with both 802.1X AKMs (plan G4). Enterprise joins only; personal bits never get here.
+        if (enterprise && (join.upperAuth & (APPLE80211_AUTHTYPE_FT_8021X |
+                                             APPLE80211_AUTHTYPE_WPA3_ENTERPRISE |
+                                             APPLE80211_AUTHTYPE_WPA3_FT_ENTERPRISE))) {
+            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
+            wpa.i_akms |= IEEE80211_WPA_AKM_8021X | IEEE80211_WPA_AKM_SHA256_8021X;
+        }
         /* SAE only permits CCMP, never TKIP. */
         wpa.i_ciphers = sae ? IEEE80211_WPA_CIPHER_CCMP :
             IEEE80211_WPA_CIPHER_CCMP | IEEE80211_WPA_CIPHER_TKIP;
@@ -823,10 +838,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             }
             ic->ic_flags |= IEEE80211_F_PSK;
         } else if (join.keyLength == IEEE80211_PMK_LEN) {
-            bool cached = true;
-            if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA2))
-                cached = ieee80211_pmksa_add(ic, IEEE80211_AKM_8021X, join.bssid, join.key, 0) != nullptr;
-            if (cached && (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_8021X))
+            // A cached PMK rides along with an enterprise join. The association hasn't picked
+            // the AKM yet and ieee80211_pmksa_find matches it exactly, so cache it under both
+            // 802.1X AKMs (plan G3); before, an AP offering SHA256-802.1X never found it.
+            bool cached = ieee80211_pmksa_add(ic, IEEE80211_AKM_8021X, join.bssid, join.key, 0) != nullptr;
+            if (cached)
                 cached = ieee80211_pmksa_add(ic, IEEE80211_AKM_SHA256_8021X, join.bssid, join.key, 0) != nullptr;
             if (!cached) {
                 clearWCLPMKSA();
