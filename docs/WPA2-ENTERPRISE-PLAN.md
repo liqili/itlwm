@@ -269,9 +269,7 @@ No keys, no identities, no SSID.
   every join kind (with and without `-itlwmwpa3`) against eight AP kinds, and checks that `startWCLJoin` and
   `leaveWCLNetwork` differ from v2 only by the G9 lines.
 - **Not covered:**
-  - WPA3-Enterprise 192-bit mode (AKM 12, GCMP-256, BIP-GMAC-256, SHA-384 KDF, 48-byte PMK). net80211 parses none of
-    these suites, so such an AP stays refused. It needs GCMP-256 in `iwx_set_key`, SHA-384 PTK derivation and a
-    24-byte MIC: a separate project.
+  - WPA3-Enterprise 192-bit mode (AKM 12, GCMP-256, BIP-GMAC-256, SHA-384 KDF, 48-byte PMK): G10, its own code path.
   - Sonoma has no WCL join, so G9 doesn't apply there; Ventura (V1) is unchanged.
   - FT-802.1X (AKM 3) is ignored: the join uses SHA256-802.1X, which such networks also offer.
 - **Hardware test:** H8 in section 7.
@@ -299,8 +297,8 @@ Go/no-go per piece:
      `ieee80211_set_key`, `iwx_tx` (16165) calls `ieee80211_encrypt` and sets `IWX_TX_FLAGS_ENCRYPT_DIS` for a
      non-CCMP key, and `iwx_rx_hwdecrypt` (6544) claims only CCMP frames, so others reach net80211's software
      decrypt. That is how WEP and TKIP already run on this card.
-   - v1 therefore adds GCMP-256 to net80211's software crypto (`ieee80211_crypto_gcmp.c`, AES from BearSSL's
-     constant-time `aes.c`, GHASH from `gmac.c`) and changes nothing in the HAL. Cost: CPU, roughly a few hundred
+   - v1 therefore adds GCMP-256 to net80211's software crypto (`ieee80211_suiteb.c`, AES from the kernel's
+     `crypto/aes.c`, GCM/GHASH in `include/SuiteB.hpp`) and changes nothing in the HAL. Cost: CPU, roughly a few hundred
      Mbps at most. The RX header padding (`ItlIwx.cpp` around 13680) adds the IV length only for SEC_CCM, which is
      right for a frame the firmware didn't decrypt (padding then follows the header). Hardware offload
      (`IWX_STA_KEY_FLG_GCMP|KEY_32BYTES`, SEC_GCM in RX) is a follow-up once the capability bit is checked on the
@@ -323,7 +321,7 @@ Go/no-go per piece:
      change), `ieee80211_eapol_key_input` diverts AKM-12 frames, on WCL only, to a new handler
      (`ieee80211_suiteb.c`) with its own 88-byte PTK, its own frame layout, and msg2/msg4/group-msg2 senders. The
      G5 message-1 stash replay routes to it too. Primitives: `sha2.c` (SHA-384 is there), `key_wrap.c` (any key
-     length); HMAC-SHA-384 is written in the new file.
+     length); HMAC-SHA-384, KDF-SHA-384 and the 24-byte-MIC frame layout are in `include/SuiteB.hpp`.
 4. **PMK path (eapolclient → driver): needs fixes, all on WCL.** For AKM 12 the PMK is the first 48 bytes of the
    64-byte MSK (802.11-2020 12.7.1.3). Today it is refused or truncated:
    - `AirportWCL::validCipherKey` (`WCL.hpp:604`) accepts a PMK (cipher 6/7) only at exactly 32 bytes;
@@ -347,6 +345,37 @@ Go/no-go per piece:
    records the join's AKM 12 bit so H9 shows it.
 
 Overall: **go**. Nothing needs the firmware; the first version runs GCMP-256 and BIP-GMAC-256 in software.
+
+**Status (2026-12-14): implemented on branch `claude/wpa3-suiteb-e62a22`, host-tested, not tried on hardware.**
+- `include/SuiteB.hpp`: GCM/GMAC, GCMP AAD/nonce/header, BIP-GMAC AAD/nonce, HMAC-SHA-384, KDF-SHA-384 (PTK,
+  PMKID), the 24-byte-MIC EAPOL-Key layout (parse, classify, build, MIC), Key Data KDEs and the 192-bit RSN body.
+  Templates over AES and SHA-384, so the host test runs the same code against CommonCrypto.
+- `itl80211/openbsd/net80211/ieee80211_suiteb.c` (WCL targets only, wrapped in `AIRPORT_WCL`; listed in
+  `tools/build.py` `V2_ONLY`, so Ventura doesn't compile it): GCMP-256 encrypt/decrypt and BIP-GMAC-256
+  encap/decap on net80211's mbuf chains; the RSN parse/match/choose/RSN-element pieces; the 4-way handshake
+  (Messages 1–4) and group handshake for AKM 12 with its own 48-byte PMK and 88-byte PTK; its own Message 1 stash
+  (G5) and G6 note handling. Built with the project's warning set.
+- Hooks: one macro per touched line in `ieee80211_input.c`, `ieee80211_node.c`, `ieee80211_output.c`,
+  `ieee80211_crypto.c` and `ieee80211_pae_input.c` (`ieee80211_suiteb.h`). Without `AIRPORT_WCL` each expands
+  to what the line had; on WCL each acts only while `ic_wcl_suiteb` is set. No line was added or removed in any
+  file Ventura compiles (the one new line is in `ieee80211_pae_input.c`'s `!USE_APPLE_SUPPLICANT` block).
+- WCL (`WCL.hpp`, `WCL.cpp`): `suiteBJoin` = an enterprise join whose RSN element lists AKM 12; it turns Suite-B
+  on after `setwpaparms` and every join end turns it off. A cached 48-byte PMK may ride along with the join (not
+  cached: v1 always runs EAP); `setCIPHER_KEY` takes a 48-byte PMK/PMKSA or a 48–64-byte MSK (first 48 bytes)
+  for a Suite-B association. The `'E'` trace's second value is now PMF | 2 × Suite-B.
+- Tests: `tests/suiteb_crypto.cpp` (NIST GCM, IEEE 802.11 GCMP-256/GCMP-128 MPDUs and BIP-GMAC-256/128 vectors,
+  RFC 4231 HMAC-SHA-384, PTK/PMKID/Message 2 MIC against Python's hmac, frame and KDE parsing, RSN body);
+  `tests/wcl_suiteb.cpp` (AKM-12 detection, malformed elements, PMK lengths, classification);
+  `tests/suiteb_differential.py` (every touched shared file equals 1115ee4 once the G10 lines are undone; each hook
+  is token-identical without WCL; WCL hooks guarded; the parse helpers give the old answer for all 2048 selectors
+  with Suite-B off; 319 032 WCL join requests classify as before except a 48-byte PMK on an AKM-12 network).
+  `enterprise_pmf.py`, `enterprise_v2_differential.py` and `enterprise_v2_join_sim.py` run on the pre-G10 source
+  (`tests/g10_strip.py`), which the differential test proves equal.
+- Ventura's kext is byte-identical to before (3 640 256 bytes, SHA-256 prefix `2834d15f9518f3f7`).
+- **Not tried on hardware** (H9): which auth bits and key length macOS sends for a 192-bit join, and whether it
+  refuses one first because the card advertises no GCMP-256 capability; whether the AX201 firmware passes up GCMP
+  frames it holds no key for, with the expected padding; protected management frames under BIP-GMAC-256; the
+  plain deauth on leave; throughput in software.
 
 **Ventura (V1)** needs no planned change. If the hardware test fails there, the likely places are:
 - `AirportSTAIOCTL.cpp`: `setCIPHER_KEY`, `getRSN_IE`/`setRSN_IE`, `getAP_IE_LIST`;
@@ -529,6 +558,43 @@ one configuration per row:
 | H6 | Two APs, same SSID, same RADIUS | Roaming: full EAP on the second AP, time without traffic |
 | H7 | `wpa_key_mgmt=WPA-EAP WPA-EAP-SHA256` with WPA3-Enterprise transition (`ieee80211w=1`); FT-EAP if available | G4 |
 | H8 | `wpa_key_mgmt=WPA-EAP-SHA256`, `ieee80211w=2` (WPA3-Enterprise only), or the real WPA3-Enterprise network | G9: the join's `'E'` trace entry, association with PMF, protected deauth on leave |
+| H9 | WPA3-Enterprise 192-bit, EAP-TLS with P-384 certificates (configuration below) | G10: the `'E'` trace (value 3 = PMF + Suite-B) and `'k'` trace (cipher, PMK length); Messages 1–4 in hostapd's log; DHCP and traffic; a GTK rekey (`wpa_group_rekey=60`); leave and rejoin; iperf3 both ways for the software-crypto cost |
+
+H9's hostapd configuration (hostapd 2.10 or later, built with `CONFIG_SUITEB192=y` and OpenSSL; the card must do
+GCMP-256, e.g. an AX200/AX210 or ath10k/ath11k under Linux). Certificates: a test CA, a server and a client
+certificate, all ECDSA P-384 with SHA-384; install the client certificate and CA on the Mac with a configuration
+profile (EAP-TLS).
+
+```
+interface=wlan0
+driver=nl80211
+ssid=suiteb-test
+hw_mode=a
+channel=36
+ieee80211n=1
+ieee80211ac=1
+wpa=2
+wpa_key_mgmt=WPA-EAP-SUITE-B-192
+rsn_pairwise=GCMP-256
+group_cipher=GCMP-256
+group_mgmt_cipher=BIP-GMAC-256
+ieee80211w=2
+ieee8021x=1
+eapol_version=2
+eap_server=1
+eap_user_file=/etc/hostapd/suiteb.eap_user
+ca_cert=/etc/hostapd/suiteb/ca.pem
+server_cert=/etc/hostapd/suiteb/server.pem
+private_key=/etc/hostapd/suiteb/server.key
+openssl_ciphers=SUITEB192
+tls_flags=[SUITEB]
+wpa_group_rekey=60
+logger_stdout=-1
+logger_stdout_level=0
+```
+
+`/etc/hostapd/suiteb.eap_user` holds one line: `* TLS`. Read the result from hostapd's log, the WCL trace
+(`ItlwmWCLTrace`), and `log show --last 5m --predicate 'process == "kernel" && eventMessage CONTAINS "suiteb"'`.
 
 Per run, record:
 - the time from the click to an IP;

@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from g10_strip import strip   # the code as it was before G10 (192-bit mode); suiteb_differential.py checks it
 
 root = Path(__file__).resolve().parents[1]
 BASE = sys.argv[1] if len(sys.argv) > 1 else "27cea2f"
@@ -124,7 +125,7 @@ def build(directory, wcl_hpp, wcl_cpp, name):
 
 base_hpp, base_cpp = git_show("AirportItlwm/WCL/WCL.hpp"), git_show("AirportItlwm/WCL/WCL.cpp")
 new_hpp = (root / "AirportItlwm/WCL/WCL.hpp").read_text()
-new_cpp = (root / "AirportItlwm/WCL/WCL.cpp").read_text()
+new_cpp = strip("AirportItlwm/WCL/WCL.cpp", (root / "AirportItlwm/WCL/WCL.cpp").read_text())
 
 assert personal_keys(base_cpp) == personal_keys(new_cpp), "personal/SAE key handling changed"
 

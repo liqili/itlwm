@@ -16,11 +16,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from g10_strip import strip   # the code as it was before G10 (192-bit mode); suiteb_differential.py checks it
 
 root = Path(__file__).resolve().parents[1]
 BASE = sys.argv[1] if len(sys.argv) > 1 else "5e07ed0"
-node = (root / "itl80211/openbsd/net80211/ieee80211_node.c").read_text()
-wcl = (root / "AirportItlwm/WCL/WCL.cpp").read_text()
+node = strip("itl80211/openbsd/net80211/ieee80211_node.c", (root / "itl80211/openbsd/net80211/ieee80211_node.c").read_text())
+wcl = strip("AirportItlwm/WCL/WCL.cpp", (root / "AirportItlwm/WCL/WCL.cpp").read_text())
 
 
 def body(source, signature):

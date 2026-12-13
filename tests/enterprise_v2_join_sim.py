@@ -15,11 +15,12 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from g10_strip import strip   # the code as it was before G10 (192-bit mode); suiteb_differential.py checks it
 
 root = Path(__file__).resolve().parents[1]
-pae = (root / "itl80211/openbsd/net80211/ieee80211_pae_input.c").read_text()
-crypto = (root / "itl80211/openbsd/net80211/ieee80211_crypto.c").read_text()
-wcl = (root / "AirportItlwm/WCL/WCL.cpp").read_text()
+pae = strip("itl80211/openbsd/net80211/ieee80211_pae_input.c", (root / "itl80211/openbsd/net80211/ieee80211_pae_input.c").read_text())
+crypto = strip("itl80211/openbsd/net80211/ieee80211_crypto.c", (root / "itl80211/openbsd/net80211/ieee80211_crypto.c").read_text())
+wcl = strip("AirportItlwm/WCL/WCL.cpp", (root / "AirportItlwm/WCL/WCL.cpp").read_text())
 
 
 def body(source, signature):
