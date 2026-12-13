@@ -690,6 +690,9 @@ IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
         for (auto byte : key->key_ea.octet) any |= byte;
         if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid))
             return kIOReturnBadArgument;
+        // FT-802.1X derives from the MSK's second half (XXKey), before Message 1 is answered.
+        if (key->key_cipher_type == APPLE80211_CIPHER_MSK)
+            ieee80211_fr_set_msk(ic, key->key, key->key_len);
         // Only the first 32 bytes are read: an MSK's PMK (plan G1).
         auto pmk = ieee80211_pmksa_add(ic, (enum ieee80211_akm)ni->ni_rsnakms,
                                      ni->ni_macaddr, key->key, 0);
@@ -764,6 +767,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     ieee80211_disable_wep(ic);
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
     clearWCLPMKSA();
+    ieee80211_fr_join_reset(ic);
     ic->ic_flags &= ~(IEEE80211_F_AUTO_JOIN | IEEE80211_F_PSK);
     ic->ic_wcl_enterprise = enterprise;
 
@@ -789,6 +793,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_8021X;
         if (sae) {
             wpa.i_akms |= IEEE80211_WPA_AKM_SAE;
+        }
+        // FT-PSK joins as WPA2-PSK; ieee80211_fr_choose upgrades the AKM when the AP offers FT.
+        if (personal && (join.upperAuth & APPLE80211_AUTHTYPE_FT_PSK)) {
+            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
+            wpa.i_akms |= IEEE80211_WPA_AKM_PSK;
         }
         // FT-802.1X, WPA3-Enterprise and WPA3-FT-Enterprise: net80211 has no FT, so join them as
         // WPA2 with both 802.1X AKMs (plan G4). Enterprise joins only; personal bits never get here.

@@ -1922,7 +1922,7 @@ justcleanup:
 			break;
 		case IEEE80211_S_AUTH:
 			IEEE80211_SEND_MGMT(ic, ni,
-			    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+			    ieee80211_fr_assoc_type(ic, ni), 0);
 			break;
 		case IEEE80211_S_RUN:
 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
@@ -1981,11 +1981,11 @@ justcleanup:
                     " HE enabled" : "");
 			}
 #if defined(AIRPORT_WCL)
-            if (ieee80211_wcl_run_raises_link(ic, ni)) {
+            if (ieee80211_fr_run(ic, ni) || ieee80211_wcl_run_raises_link(ic, ni)) {
 #elif defined(USE_APPLE_SUPPLICANT)
             {
 #elif (defined IO80211FAMILY_V2)
-            if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms) ||
+            if (ieee80211_fr_run(ic, ni) || ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms) ||
                 !(ic->ic_flags & IEEE80211_F_RSNON)) {
 #else
 			if (!(ic->ic_flags & IEEE80211_F_RSNON)) {

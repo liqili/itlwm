@@ -146,6 +146,7 @@ IOReturn AirportItlwmSkywalkInterface::associateSSID(uint8_t *ssid, uint32_t ssi
         return kIOReturnBadArgument;
     
     ieee80211_disable_rsn(ic);
+    ieee80211_fr_join_reset(ic);
     ieee80211_disable_wep(ic);
     // Don't leave the previous network's PMK behind (the WCL join path clears it the same way).
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
@@ -177,12 +178,12 @@ IOReturn AirportItlwmSkywalkInterface::associateSSID(uint8_t *ssid, uint32_t ssi
     authtype_upper = effectiveAuthUpper(authtype_upper);
     if (authtype_upper != requestedUpper)
         wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
-    if (authtype_upper & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK | APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X)) {
+    if (authtype_upper & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK | APPLE80211_AUTHTYPE_FT_PSK | APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X)) {
         XYLog("%s %d\n", __FUNCTION__, __LINE__);
         wpa.i_protos = IEEE80211_WPA_PROTO_WPA1 | IEEE80211_WPA_PROTO_WPA2;
     }
     
-    if (authtype_upper & (APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2_PSK | APPLE80211_AUTHTYPE_SHA256_PSK)) {
+    if (authtype_upper & (APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2_PSK | APPLE80211_AUTHTYPE_FT_PSK | APPLE80211_AUTHTYPE_SHA256_PSK)) {
         XYLog("%s %d\n", __FUNCTION__, __LINE__);
         // associateRequestValid checked that the key is exactly the 32-byte PMK (audit P-R04).
         wpa.i_akms |= IEEE80211_WPA_AKM_PSK | IEEE80211_WPA_AKM_SHA256_PSK;
@@ -496,6 +497,8 @@ setCIPHER_KEY(struct apple80211_key *key)
             struct ieee80211_node *ni = ic->ic_bss;
             if (!ni || key->key_len < 32)
                 return kIOReturnBadArgument;
+            if (key->key_cipher_type == APPLE80211_CIPHER_MSK)   // FT-802.1X XXKey
+                ieee80211_fr_set_msk(ic, key->key, key->key_len);
             // ieee80211_pmksa_find matches the AKM exactly: cache under the one this association
             // negotiated (SHA256-802.1X when the AP offers it), not always 802.1X (plan G3).
             const bool dot1x = ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms);
@@ -1188,6 +1191,10 @@ static void staScanPublish(IOService *service)
 #else
     service->setProperty("ItlwmScanStats", text);
 #endif
+    // 802.11r/k/v state and counters (docs/FAST-ROAMING.md), refreshed with every scan.
+    char fastRoam[640];
+    ieee80211_fr_describe(fastRoam, sizeof(fastRoam));
+    service->setProperty("ItlwmFastRoam", fastRoam);
 }
 
 IOReturn AirportItlwmSkywalkInterface::

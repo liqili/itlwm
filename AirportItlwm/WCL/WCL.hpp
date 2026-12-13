@@ -635,9 +635,11 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
             return LegacyAuth::Wep;
         return LegacyAuth::Invalid;
     }
-    const uint32_t personal = (1u << 1) | (1u << 3) | (1u << 10);
+    // WPA-PSK, WPA2-PSK, FT-PSK (4; net80211 picks FT when the AP's RSNE and MDE offer it,
+    // docs/FAST-ROAMING.md), SHA256-PSK.
+    const uint32_t personal = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 10);
     // WPA, WPA2, SHA256-802.1X; plus FT-802.1X (7), WPA3-Enterprise (14) and its FT variant (15),
-    // which startWCLJoin joins as WPA2 802.1X/SHA256-802.1X: net80211 has no FT (plan G4).
+    // which startWCLJoin joins as WPA2 802.1X/SHA256-802.1X (plan G4); FT-802.1X is chosen in net80211.
     const uint32_t enterprise = (1u << 0) | (1u << 2) | (1u << 7) | (1u << 11) | (1u << 14) |
                                 (1u << 15);
     const uint32_t sae = 1u << 12;

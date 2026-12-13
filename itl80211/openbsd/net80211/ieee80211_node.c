@@ -1547,7 +1547,7 @@ ieee80211_end_scan(struct _ifnet *ifp)
     if (!bgscan && ic->ic_opmode == IEEE80211_M_STA)
         ieee80211_switch_ess(ic);
     
-    selbs = ieee80211_node_choose_bss(ic, bgscan, &curbs);
+    selbs = ieee80211_fr_end_scan(ic, ieee80211_node_choose_bss(ic, bgscan, &curbs), &curbs, bgscan);
     if (bgscan) {
         struct ieee80211_node_switch_bss_arg *arg;
         
@@ -1653,7 +1653,7 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
         ni->ni_rsnprotos = IEEE80211_PROTO_WPA;
     
     /* filter out unsupported AKMPs */
-    ni->ni_rsnakms &= ic->ic_rsnakms;
+    ni->ni_rsnakms &= ic->ic_rsnakms; if (ieee80211_fr_choose(ic, ni)) goto fr_chosen;
     /*
      * Prefer SAE when both ends support it: WPA3-Personal requires MFP and,
      * for the H2E method we implement, a precomputed password token.
@@ -1688,7 +1688,7 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
         }
     }
     
-    /* filter out unsupported pairwise ciphers */
+    fr_chosen: /* filter out unsupported pairwise ciphers */
     ni->ni_rsnciphers &= ic->ic_rsnciphers;
     /* prefer CCMP over TKIP */
     if (ni->ni_rsnciphers & IEEE80211_CIPHER_CCMP)

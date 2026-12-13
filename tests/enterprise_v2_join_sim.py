@@ -135,6 +135,14 @@ struct ieee80211_pmk *ieee80211_pmksa_find(struct ieee80211com *ic, struct ieee8
 void ieee80211_eapol_msg1_stash(struct ieee80211com *, const struct ieee80211_eapol_key *, struct ieee80211_node *);
 void ieee80211_eapol_msg1_replay(struct ieee80211com *, struct ieee80211_node *);
 void ieee80211_eapol_rx_note(struct ieee80211com *, struct ieee80211_node *, mbuf_t);
+// 802.11r hooks (ieee80211_fastroam.h) as they behave without -itlfastroam/-itlft: no FT AKM is ever
+// chosen, so each is the call the line had before. The MSK is only remembered for FT.
+static struct ieee80211_pmk *ieee80211_fr_pmksa_find(ieee80211com *ic, ieee80211_node *ni, const uint8_t *pmkid)
+{ return ieee80211_pmksa_find(ic, ni, pmkid); }
+static void ieee80211_fr_derive_ptk(ieee80211com *, ieee80211_node *, int akm, const uint8_t *pmk,
+    const uint8_t *aa, const uint8_t *spa, const uint8_t *anonce, const uint8_t *snonce, ieee80211_ptk *ptk)
+{ ieee80211_derive_ptk((enum ieee80211_akm)akm, pmk, aa, spa, anonce, snonce, ptk); }
+static void ieee80211_fr_set_msk(ieee80211com *, const uint8_t *, size_t) {}
 void ieee80211_recv_4way_msg1(struct ieee80211com *ic, struct ieee80211_eapol_key *key, struct ieee80211_node *ni)
 ''' + recv_msg1 + "\n" + hooks + r'''
 // ---- the WCL glue ----

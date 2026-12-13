@@ -355,7 +355,7 @@ ieee80211_send_4way_msg2(struct ieee80211com *ic, struct ieee80211_node *ni,
     if (ni->ni_rsnprotos == IEEE80211_PROTO_WPA)
         pktlen = 2 + IEEE80211_WPAIE_MAXLEN;
     else {
-        pktlen = 2 + IEEE80211_RSNIE_MAXLEN;
+        pktlen = 2 + IEEE80211_RSNIE_MAXLEN + ieee80211_fr_msg2_extra(ic, ni);
         /* WPA3 must echo the RSNXE in message 2 as well. */
         if (ieee80211_node_allow_wpa3(ic, ni) &&
             ni->ni_sae.sae_state == SAE_STATE_ACCEPTED)
@@ -385,7 +385,7 @@ ieee80211_send_4way_msg2(struct ieee80211com *ic, struct ieee80211_node *ni,
         keylen = ieee80211_cipher_keylen(ni->ni_rsncipher);
         BE_WRITE_2(key->keylen, keylen);
     } else {	/* RSN */
-        frm = ieee80211_add_rsn(frm, ic, ni);
+        frm = ieee80211_fr_msg2_ies(frm, ic, ni);
         if (ieee80211_node_allow_wpa3(ic, ni) &&
             ni->ni_sae.sae_state == SAE_STATE_ACCEPTED)
             frm = ieee80211_add_rsnxe_h2e(frm);
