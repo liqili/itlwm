@@ -619,6 +619,9 @@ static void resetStation() {{
     uint8_t my[6] = {{0x02, 0x00, 0x5e, 0x11, 0x22, 0x33}};
     memcpy(ic.ic_myaddr, my, 6);
     ic.ic_opmode = IEEE80211_M_STA; ic.ic_caps = IEEE80211_C_RSN; ic.ic_state = IEEE80211_S_SCAN;
+    // ieee80211_crypto_attach's defaults
+    ic.ic_rsnprotos = IEEE80211_PROTO_RSN; ic.ic_rsnakms = IEEE80211_AKM_PSK; ic.ic_rsnciphers = IEEE80211_CIPHER_CCMP;
+    ic.ic_rsngroupcipher = IEEE80211_CIPHER_CCMP; ic.ic_rsngroupmgmtcipher = IEEE80211_CIPHER_BIP;
     ic.ic_if.if_start = simStart; ic.ic_if.if_flags = 0; ic.ic_if.if_xname = "en1";
     ic.ic_set_key = ieee80211_set_key;      // iwx_set_key: every cipher but CCMP falls back to this
     ic.ic_delete_key = ieee80211_delete_key;
