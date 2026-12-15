@@ -1,0 +1,154 @@
+name: Release
+
+# A release with one zip per macOS version, built by tools/build.py.
+#
+# Start it either way:
+#   - push a tag that starts with v, e.g. `git tag v2.4.1 && git push origin v2.4.1`
+#   - Actions -> Release -> Run workflow, and type a tag (created on the chosen branch's tip if it doesn't exist yet)
+#
+# Each zip holds one kext for one macOS version: load only the one that matches the Mac. Tahoe, Sequoia and Sonoma
+# carry AirDrop and WPA2/WPA3-Enterprise; the older ones are upstream's targets. Every kext carries all cards'
+# firmware. main.yml's alpha prerelease on every master push is unchanged.
+#
+# Don't put "alpha" or "beta" in the tag: on every master push main.yml deletes the newest tag (and its release)
+# that contains either word. A tag with a hyphen (v2.4.1-rc1) is published as a prerelease.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release, e.g. v2.4.1'
+        required: true
+      prerelease:
+        description: 'Mark it as a prerelease'
+        type: boolean
+        default: true
+
+# Creating the release and its tag writes to the repository.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+
+  tests:
+    name: Host tests
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install MacKernelSDK
+      run: git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
+    - name: Run
+      run: FORBIDDEN_SKIP_LOCALKEYS=1 python3 tools/test_awdl.py
+
+  kexts:
+    name: ${{ matrix.name }}
+    needs: tests
+    runs-on: macos-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+        - { target: tahoe,      name: Tahoe,      kext: AirportItlwm }  # macOS 26
+        - { target: sequoia,    name: Sequoia,    kext: AirportItlwm }  # macOS 15
+        - { target: sonoma,     name: Sonoma14.4, kext: AirportItlwm }  # macOS 14.4 and later
+        - { target: sonoma14.0, name: Sonoma14.0, kext: AirportItlwm }  # macOS 14.0 to 14.3
+        - { target: ventura,    name: Ventura,    kext: AirportItlwm }  # macOS 13
+        - { target: monterey,   name: Monterey,   kext: AirportItlwm }  # macOS 12
+        - { target: bigsur,     name: BigSur,     kext: AirportItlwm }  # macOS 11
+        - { target: catalina,   name: Catalina,   kext: AirportItlwm }  # macOS 10.15
+        - { target: mojave,     name: Mojave,     kext: AirportItlwm }  # macOS 10.14
+        - { target: highsierra, name: HighSierra, kext: AirportItlwm }  # macOS 10.13
+        - { target: itlwm,      name: HeliPort,   kext: itlwm }         # itlwm.kext, any macOS, with HeliPort
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install MacKernelSDK
+      run: git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
+
+    - name: Build
+      run: python3 tools/build.py --target "${{ matrix.target }}" --out "build/${{ matrix.target }}"
+
+    - name: Zip
+      run: |
+        kext="build/${{ matrix.target }}/${{ matrix.kext }}.kext"
+        test -d "$kext"
+        mkdir -p dist
+        zip_name="${{ matrix.kext }}-${{ matrix.name }}-${TAG}.zip"
+        (cd "build/${{ matrix.target }}" && zip -qry "$GITHUB_WORKSPACE/dist/$zip_name" "${{ matrix.kext }}.kext")
+        (cd dist && shasum -a 256 "$zip_name" > "$zip_name.sha256")
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ matrix.target }}
+        path: dist/
+        retention-days: 7
+
+  release:
+    name: Publish
+    needs: kexts
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+
+    - name: Release notes
+      run: |
+        version="$(grep -m1 'MODULE_VERSION =' itlwm.xcodeproj/project.pbxproj | tr -d ' \t;' | cut -d= -f2)"
+        {
+          echo "Built from ${GITHUB_SHA::7} (driver version ${version})."
+          echo
+          echo "Pick the zip for your macOS version and load only that kext:"
+          echo
+          echo "| macOS | Zip |"
+          echo "|---|---|"
+          echo "| 26 Tahoe | \`AirportItlwm-Tahoe-${TAG}.zip\` |"
+          echo "| 15 Sequoia | \`AirportItlwm-Sequoia-${TAG}.zip\` |"
+          echo "| 14.4 and later Sonoma | \`AirportItlwm-Sonoma14.4-${TAG}.zip\` |"
+          echo "| 14.0 to 14.3 Sonoma | \`AirportItlwm-Sonoma14.0-${TAG}.zip\` |"
+          echo "| 13 Ventura | \`AirportItlwm-Ventura-${TAG}.zip\` |"
+          echo "| 12 Monterey | \`AirportItlwm-Monterey-${TAG}.zip\` |"
+          echo "| 11 Big Sur | \`AirportItlwm-BigSur-${TAG}.zip\` |"
+          echo "| 10.15 Catalina | \`AirportItlwm-Catalina-${TAG}.zip\` |"
+          echo "| 10.14 Mojave | \`AirportItlwm-Mojave-${TAG}.zip\` |"
+          echo "| 10.13 High Sierra | \`AirportItlwm-HighSierra-${TAG}.zip\` |"
+          echo "| Any, with HeliPort | \`itlwm-HeliPort-${TAG}.zip\` |"
+          echo
+          echo "Boot flags: docs/BOOT-FLAGS.md. Fast roaming (off by default): docs/FAST-ROAMING.md."
+          echo
+          # The previous release tag, skipping main.yml's rolling alpha/beta ones.
+          prev="$(git describe --tags --abbrev=0 --exclude '*alpha*' --exclude '*beta*' "${GITHUB_SHA}^" 2>/dev/null || true)"
+          if [ -n "$prev" ]; then
+            echo "### Changes since ${prev}"
+            git log --no-merges --format='- %s (%h)' "${prev}..${GITHUB_SHA}" | head -50
+          fi
+        } > ReleaseNotes.md
+        cat ReleaseNotes.md
+
+    - name: Publish
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        PRERELEASE: ${{ github.event_name == 'push' && contains(env.TAG, '-') || github.event.inputs.prerelease == 'true' }}
+      run: |
+        flags=()
+        [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+        if gh release view "$TAG" >/dev/null 2>&1; then
+          # Re-run for the same tag: replace the files, keep the release.
+          gh release upload "$TAG" dist/* --clobber
+        else
+          gh release create "$TAG" dist/* --title "$TAG" --notes-file ReleaseNotes.md --target "$GITHUB_SHA" "${flags[@]}"
+        fi

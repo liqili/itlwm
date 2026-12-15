@@ -1,7 +1,7 @@
 # Fast roaming: 802.11r, 802.11k and 802.11v
 
-Not released yet; built and host-tested, not yet run against a real access point. Tahoe, Sequoia and Sonoma
-builds only. **Off by default**: turn it on with `-itlfastroam` in `boot-args` (or one part at a time, see
+Tested on a ThinkPad X1 Carbon Gen 8 (AX201) on Tahoe with FT-PSK access points (9 roams across 3 access
+points, no drops); FT-802.1X is host-tested only. Tahoe, Sequoia and Sonoma builds only. **Off by default**: turn it on with `-itlfastroam` in `boot-args` (or one part at a time, see
 [Boot flags](#boot-flags)).
 
 ## Why AirportItlwm can do this

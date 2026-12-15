@@ -21,6 +21,45 @@ kext to build, AX201 and Ventura notes: [docs/AIRDROP.md](docs/AIRDROP.md).
 On Ventura, if AirDrop doesn't work after a cold boot, turn Wi-Fi off and on in the menu bar. That fixed it once on
 the X1 Carbon, with no kext or config change.
 
+## Fast roaming (802.11r FT, 802.11k, 802.11v)
+
+AirportItlwm can move between access points of the same network with 802.11r Fast BSS Transition: the keys
+for the next access point are set up during authentication, so a roam takes a few frames instead of a new
+4-way handshake or EAP exchange. 802.11k (neighbor and beacon reports) and 802.11v (the access point asks the
+Mac to move) help it pick where to go. Tahoe, Sequoia and Sonoma builds only.
+
+Tested on a ThinkPad X1 Carbon Gen 8 (AX201) on Tahoe with FT-PSK access points: 9 roams across 3 access
+points, no drops, about 160 ms each. FT-802.1X (enterprise networks) is host-tested only.
+
+**It is off by default.** To turn it on:
+
+1. In OpenCore's `config.plist`, under `NVRAM` → `Add` → `7C436110-AB2A-4BBB-A880-FE41995C9F82` →
+   `boot-args`, add `-itlfastroam` (all three parts) or only the ones you want:
+
+   | Flag | Turns on |
+   | --- | --- |
+   | `-itlfastroam` | 802.11r, 802.11k and 802.11v |
+   | `-itlft` | 802.11r only |
+   | `-itlrrm` | 802.11k only |
+   | `-itlwnm` | 802.11v only |
+   | `-itlft8021x` | With 802.11r, use FT-802.1X from the first enterprise join (for testing) |
+
+2. Reboot and join the network. Each part only acts when the access points advertise it; on any other
+   network nothing changes.
+3. Check that it is working:
+
+   ```bash
+   ioreg -l -w0 | grep -o '"ItlwmFastRoam" = "[^"]*"'
+   ```
+
+   `ft=1` means 802.11r is on. `session=on initial=1` means the join used FT. `roamsDone` counts the FT roams
+   that finished, and `trail=` shows the steps of the last roam.
+
+The access points need 802.11r with the same mobility domain on every one, FT over the air (not over the DS),
+and for PSK networks "generate PMK locally" (OpenWrt: `ieee80211r '1'`, `mobility_domain`, `ft_over_ds '0'`,
+`ft_psk_generate_local '1'`). How each part works, the full OpenWrt setup and the `ItlwmFastRoam` fields:
+[docs/FAST-ROAMING.md](docs/FAST-ROAMING.md).
+
 ## Download
 
 [![Download from https://github.com/OpenIntelWireless/itlwm/releases](https://img.shields.io/github/v/release/OpenIntelWireless/itlwm?label=Download)](https://github.com/OpenIntelWireless/itlwm/releases)
