@@ -47,6 +47,10 @@ jobs:
     runs-on: macos-latest
     steps:
     - uses: actions/checkout@v4
+      with:
+        # The differential tests (enterprise_v2_differential, enterprise_pmf, suiteb_differential) read older
+        # commits with git show; a shallow clone fails them.
+        fetch-depth: 0
     - name: Install MacKernelSDK
       run: git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
     - name: Run
