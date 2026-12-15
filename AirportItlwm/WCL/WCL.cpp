@@ -286,6 +286,7 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
         return kIOReturnNotReady;
     switch (uintptr_t(a1)) {
         case 18: self->publishEarlyBssid(); return kIOReturnSuccess;
+        case 19: self->adoptRoamedBss(); return kIOReturnSuccess;
         case 13: return self->copyWCLChannels(a2);
         case 16: {  // getWCL_VALID_CHANNEL_COUNT, under the gate (audit ST04)
             auto *count = static_cast<unsigned long *>(a2);
@@ -396,6 +397,18 @@ static struct {
         bgscanFailed, stateError, doneEvents, doneSkipped, completedOk, completedTimeout, beaconsWhilePending;
 } wclScanStats;
 
+// 802.11r/k/v state and counters (docs/FAST-ROAMING.md). The WCL kexts never reach staScanPublish
+// (their scans take this path), so they publish it here and with the periodic LQM counters.
+static uint32_t wclRoamsAdopted;   // FT roams whose new BSSID WCL was given (adoptRoamedBss)
+static void wclFastRoamPublish(IOService *service)
+{
+    char fastRoam[640];
+    ieee80211_fr_describe(fastRoam, sizeof(fastRoam));
+    const size_t used = strnlen(fastRoam, sizeof(fastRoam));
+    snprintf(fastRoam + used, sizeof(fastRoam) - used, " wclAdopted=%u", wclRoamsAdopted);
+    service->setProperty("ItlwmFastRoam", fastRoam);
+}
+
 static void wclScanPublish(IOService *service, const char *last)
 {
     char text[200];
@@ -410,6 +423,7 @@ static void wclScanPublish(IOService *service, const char *last)
     service->setProperty("ItlwmScanStats", text);
     if (last)
         service->setProperty("ItlwmScanLast", last);
+    wclFastRoamPublish(service);
 }
 static uint32_t wclScanPreempts, wclFastLaneRequests;
 
@@ -646,6 +660,33 @@ void AirportItlwmSkywalkInterface::publishEarlyBssid()
     memcpy(joinBSSID, earlyBssid, sizeof(joinBSSID));
     setCurrentApAddress(reinterpret_cast<ether_addr *>(joinBSSID));
     earlyBssidPending = false;
+}
+
+// An FT roam (ieee80211_fastroam.c) changes ic_bss while the link stays up and the port authorized, so the
+// network's BSSID moves without a new join. Everything WCL is told about the link is matched against
+// joinBSSID: beacon info, LQM snapshots and link quality, which reads -2 ("off") while the BSSIDs differ.
+// On the X1C8 macOS left the network 65 s after a roam that had worked. Take the new BSSID and indicate
+// the link on it, as handleWCLLink does after a join.
+void AirportItlwmSkywalkInterface::adoptRoamedBss()
+{
+    ieee80211com *ic = fHalService->get80211Controller();
+    if (!ic || !ic->ic_bss || !AirportWCL::canAdoptRoamedBss(wclStopping, joinPending, portAuthorized,
+            wclLinkIndicated, ic->ic_state == IEEE80211_S_RUN, ic->ic_bss->ni_port_valid, ic->ic_bss->ni_bssid,
+            joinBSSID))
+        return;
+    XYLog("%s: %s -> ", __FUNCTION__, ether_sprintf(joinBSSID));
+    XYLog("%s\n", ether_sprintf(ic->ic_bss->ni_bssid));
+    memcpy(joinBSSID, ic->ic_bss->ni_bssid, sizeof(joinBSSID));
+    setCurrentApAddress(reinterpret_cast<ether_addr *>(joinBSSID));
+    ++wclRoamsAdopted;
+    wclLqmLastPostNs = 0;
+    wclFastRoamPublish(instance);
+    AirportWCL::LinkStatusEvent link = {};
+    memcpy(link.bssid, joinBSSID, sizeof(link.bssid));
+    link.up = 1;
+    link.reason = 255;
+    wclPost(AirportWCL::LinkStatus, &link, sizeof(link), true);
+    updateWCLLinkQuality(true);
 }
 
 void AirportItlwmSkywalkInterface::clearWCLPMKSA()
@@ -1070,6 +1111,7 @@ void AirportItlwmSkywalkInterface::wclPostLinkQuality()
         instance->setProperty("ItlwmWCLLqmPeriodicPosts", wclLqmPeriodicPosts, 32);
         instance->setProperty("ItlwmWCLLqmBeaconPosts", wclLqmBeaconPosts, 32);
         instance->setProperty("ItlwmWCLLqmLastRssi", uint64_t(uint32_t(rssi.aggregate_rssi)), 32);
+        wclFastRoamPublish(instance);
     }
 #endif
 }
@@ -1185,6 +1227,14 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             auto beacon = static_cast<ieee80211_beacon_event *>(data);
             if (!beacon)
                 break;
+            if (AirportWCL::beaconWantsRoamAdopt(portAuthorized, joinPending, ic->ic_state == IEEE80211_S_RUN,
+                    beacon->node ? beacon->node->ni_bssid : nullptr, ic->ic_bss ? ic->ic_bss->ni_bssid : nullptr,
+                    joinBSSID)) {
+                if (instance && instance->getWorkQueue() && instance->getWorkQueue()->inGate())
+                    adoptRoamedBss();
+                else if (_fCommandGate)
+                    _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(19));
+            }
             // Retain the actual associated beacon, including its advancing TSF.
             // WCL polls BEACON_INFO to distinguish fresh reception from a stale BSS.
             if (assocNotified && (joinPending || portAuthorized) &&

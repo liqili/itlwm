@@ -709,5 +709,23 @@ inline bool decodeJoin(const void *buffer, size_t length, JoinRequest &out) {
     return true;
 }
 
+// After an FT roam net80211 is on another AP of the network macOS joined; macOS still names the first one
+// (joinBSSID) and leaves the network once its link quality stays unknown. A beacon of the AP net80211 is
+// associated to, when that isn't joinBSSID, means the roam has to be adopted. The beacon's node is the scan
+// table's while ic_bss is a copy of it (ieee80211_node_join_bss), so this compares BSSIDs: a pointer compare
+// never matched and the X1C8 lost the network 55 s after its first completed roam (2026-12-15 08:23).
+inline bool beaconWantsRoamAdopt(bool portAuthorized, bool joinPending, bool run, const uint8_t *beaconBssid,
+                                 const uint8_t *bssBssid, const uint8_t *joinBssid) {
+    return portAuthorized && !joinPending && run && beaconBssid && bssBssid &&
+        !memcmp(beaconBssid, bssBssid, 6) && memcmp(beaconBssid, joinBssid, 6);
+}
+
+// Whether the AP net80211 roamed to can be reported to macOS as the joined one now.
+inline bool canAdoptRoamedBss(bool stopping, bool joinPending, bool portAuthorized, bool linkIndicated, bool run,
+                              bool portValid, const uint8_t *bssBssid, const uint8_t *joinBssid) {
+    return !stopping && !joinPending && portAuthorized && linkIndicated && run && bssBssid && portValid &&
+        memcmp(bssBssid, joinBssid, 6);
+}
+
 }
 #endif

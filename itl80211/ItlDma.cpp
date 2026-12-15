@@ -170,7 +170,11 @@ void ItlDmaArena::deallocate(ItlDmaBuffer &buffer)
         panic("AirportItlwm: invalid DMA pool release");
     }
     auto &block = blocks[buffer.block];
+#ifdef AIRPORT_VTD
+    if (recyclingDeferred || retiring) {
+#else
     if (recyclingDeferred) {
+#endif
         block.runs[buffer.page] |= Retired;
     } else {
         for (uint32_t n = 0; n < buffer.pages; n++)
@@ -187,6 +191,19 @@ void ItlDmaArena::deferRecycling()
     recyclingDeferred = true;
     IOSimpleLockUnlock(lock);
 }
+
+#ifdef AIRPORT_VTD
+// Retire only what is freed until retireFrees(false): one TX queue the firmware may still point at after a
+// failed SCD_QUEUE_CFG. deferRecycling() retired every later free until the card stopped instead, so after one
+// such failure each queue the driver replaced (about 1.1 MiB with its packet maps) leaked, and the 32 MiB pool
+// ran out within a few reconnects: no aggregation, then no TX queue at all (X1C8, 2026-12-15).
+void ItlDmaArena::retireFrees(bool on)
+{
+    IOSimpleLockLock(lock);
+    retiring = on;
+    IOSimpleLockUnlock(lock);
+}
+#endif
 
 void ItlDmaArena::reclaim()
 {

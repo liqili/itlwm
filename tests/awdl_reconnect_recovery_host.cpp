@@ -154,6 +154,8 @@ static void pauseFirmware() {
 static int systq, restarts;
 static void task_add(int, int *) { ++restarts; events.push_back("restart"); }
 static void itlFwNoteRestart(unsigned) {}   // crash counter, off in the driver unless -itlfwcrashrec
+static void ieee80211_fr_trace(ieee80211com *, int, int, int) {}   // fast-roaming trail (ieee80211_fastroam.c)
+static void ieee80211_fr_note(ieee80211com *, int) {}
 // handle, off in the driver unless -itlschedhandle: never added here, so never removed.
 static bool awdlSchedHandleAdded = false, awdlSchedHandleOff = false; static int awdlSchedHandleGen = -1;
 static uint32_t awdlSchedHandleRemoves, awdlSchedHandleErr;

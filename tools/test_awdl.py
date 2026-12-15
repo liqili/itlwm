@@ -53,6 +53,9 @@ subprocess.run(["python3", str(root / "tests/enterprise_v2_differential.py")], c
 subprocess.run(["python3", str(root / "tests/enterprise_v2_join_sim.py")], check=True)
 # 802.11r key hierarchy against an independent re-implementation of hostapd's derivation.
 subprocess.run(["python3", str(root / "tests/fastroam_reference.py")], check=True)
+# The driver's ieee80211_fastroam.c through a modelled FT roam (clean, card failure, overtaken, refused).
+subprocess.run(["python3", str(root / "tests/fastroam_roam_sim.py")], check=True)
+subprocess.run(["python3", str(root / "tests/itl_dma_arena.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_lid_wake.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=True)

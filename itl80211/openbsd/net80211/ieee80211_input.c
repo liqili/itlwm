@@ -3061,7 +3061,7 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
     reason = LE_READ_2(frm);
 
     XYLog("Deauth received, reason %d\n", reason);
-    ic->ic_deauth_reason = reason;
+    if (ieee80211_fr_from_old_ap(ic, wh)) return; ic->ic_deauth_reason = reason;
     if (ic->ic_event_handler) {
         (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
     }
@@ -3075,7 +3075,7 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
                         (ic->ic_flags & IEEE80211_F_DISABLE_BG_AUTO_CONNECT) == 0;
             int stay_auth = ((ic->ic_userflags & IEEE80211_F_STAYAUTH) &&
                              ic->ic_state >= IEEE80211_S_AUTH);
-            if (!(roamscan || stay_auth))
+            if (!(roamscan || stay_auth || ieee80211_fr_left(ic)))
                 ieee80211_new_state(ic, IEEE80211_S_AUTH,
                                     IEEE80211_FC0_SUBTYPE_DEAUTH);
         }
@@ -3126,7 +3126,7 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
     
     reason = LE_READ_2(frm);
     
-    XYLog("Disassoc received, reason %d\n", reason);
+    XYLog("Disassoc received, reason %d\n", reason); if (ieee80211_fr_from_old_ap(ic, wh)) return;
     
     ic->ic_stats.is_rx_disassoc++;
     switch (ic->ic_opmode) {

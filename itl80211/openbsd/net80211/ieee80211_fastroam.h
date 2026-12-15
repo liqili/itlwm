@@ -57,6 +57,25 @@ void	ieee80211_fr_beacon(struct ieee80211com *, struct ieee80211_node *);
 void	ieee80211_fr_join_reset(struct ieee80211com *);
 void	ieee80211_fr_set_msk(struct ieee80211com *, const u_int8_t *, size_t);
 size_t	ieee80211_fr_describe(char *, size_t);
+/* From the iwx state task: each state change (and its error) during an FT roam, for ItlwmFastRoam. */
+void	ieee80211_fr_trace(struct ieee80211com *, int, int, int);
+/* From node.c and the iwx state task: a step of the AP switch, for the same trail. */
+void	ieee80211_fr_note(struct ieee80211com *, int);
+/* From node.c once the switch to the new AP waits on the old node: forces it if that never comes. */
+void	ieee80211_fr_switch_armed(struct ieee80211com *);
+/* From ieee80211_newstate: nonzero to leave the link up for this transition (an FT roam's own steps). */
+int	ieee80211_fr_keep_link(struct ieee80211com *, int);
+/* From ieee80211_end_scan: nonzero while an FT roam it just started is on (no deauth to the old AP). */
+int	ieee80211_fr_roaming(struct ieee80211com *);
+/* From ieee80211_recv_deauth/disassoc: nonzero to drop a frame the AP being left sent during an FT roam. */
+int	ieee80211_fr_from_old_ap(struct ieee80211com *, const struct ieee80211_frame *);
+/*
+ * From ieee80211_recv_deauth, after the deauth event reached macOS: nonzero when macOS has left the
+ * network in answer (leaveWCLNetwork cleared the wanted SSID, the keys and the PSK and went to SCAN).
+ * net80211's own RUN -> AUTH must not follow it: it would rejoin the same AP without security, be
+ * refused (status 45 on the X1C8) and hold off the next scan for about 15 s.
+ */
+#define ieee80211_fr_left(ic)	((ic)->ic_opmode == IEEE80211_M_STA && (ic)->ic_des_esslen == 0)
 
 #else	/* Ventura: the expressions the hooked lines had before */
 
@@ -82,6 +101,13 @@ size_t	ieee80211_fr_describe(char *, size_t);
 #define ieee80211_fr_end_scan(ic, selbs, curbs, bgscan)	(selbs)
 #define ieee80211_fr_action(ic, m, ni)			do {} while (0)
 #define ieee80211_fr_beacon(ic, ni)			do {} while (0)
+#define ieee80211_fr_trace(ic, ostate, nstate, err)	do {} while (0)
+#define ieee80211_fr_note(ic, code)			do {} while (0)
+#define ieee80211_fr_switch_armed(ic)			do {} while (0)
+#define ieee80211_fr_keep_link(ic, nstate)		0
+#define ieee80211_fr_left(ic)				0
+#define ieee80211_fr_roaming(ic)			0
+#define ieee80211_fr_from_old_ap(ic, wh)		0
 
 #endif	/* USE_APPLE_SUPPLICANT */
 

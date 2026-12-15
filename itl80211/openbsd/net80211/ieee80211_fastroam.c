@@ -123,7 +123,31 @@ static struct {
 	uint32_t ftBlocked, rmBeaconReports, rmLinkReports, rmNeighborRequests, rmNeighborReports;
 	uint32_t btmRequests, btmAccepted, btmRejected;
 	uint8_t lastBtmStatus;
+	/* Where a roam stops (hardware diagnosis): FT auth frames sent, FT auth responses seen and
+	 * ignored (with the reason bits of the last one), reassociation requests sent, and aborts
+	 * (where: 1 choose, 2 rsn, 3 fallback, 4 reassoc refused, 5 initial failed, 6 scan; and the
+	 * phase it was in). */
+	uint32_t ftAuthSent, ftAuthRx, ftAuthIgnored, ftReassocSent, ftAborts;
+	uint8_t lastIgnore, lastAbort, lastAbortPhase, lastAbortState;
 } fr_stats;
+
+/* The last FT roam's card state changes, oldest first: from << 4 | to, 0x80 when the change failed. */
+static uint8_t fr_trail[12];
+static uint8_t fr_trail_n;
+
+/* Ends a roam attempt in progress, counting where it ended. */
+static void
+fr_abort(uint8_t where)
+{
+	if (fr_session.phase != Session::Idle) {
+		fr_stats.ftAborts++;
+		fr_stats.lastAbort = where;
+		fr_stats.lastAbortPhase = (uint8_t)fr_session.phase;
+		fr_stats.lastAbortState = fr_trail_n ? fr_trail[fr_trail_n - 1] : 0xff;
+		XYLog("%s: FT roam ended at %u in phase %d\n", __FUNCTION__, where, (int)fr_session.phase);
+	}
+	fr_session.abortRoam();
+}
 
 static void
 fr_load_config(void)
@@ -220,7 +244,7 @@ ieee80211_fr_choose(struct ieee80211com *ic, struct ieee80211_node *ni)
 	 * reassociation starts over with an initial mobility domain association. */
 	if (fr_session.phase != Session::Idle &&
 	    (fr_session.phase != Session::AuthSent || !fr_session.roamingTo(ni->ni_bssid)))
-		fr_session.abortRoam();
+		fr_abort(1);
 	const bool roaming = fr_session.roamingTo(ni->ni_bssid);
 	Mde mde;
 	unsigned ftAkms = 0;
@@ -292,9 +316,11 @@ ieee80211_fr_add_rsn(u_int8_t *frm, struct ieee80211com *ic, struct ieee80211_no
 	const RsnParams rsn = fr_rsn_params(ic, ni);
 	if (fr_session.roamingTo(ni->ni_bssid)) {
 		const size_t n = fr_session.reassocElements(fr_crypto, rsn, frm);
-		if (n)
+		if (n) {
+			fr_stats.ftReassocSent++;
 			return frm + n;
-		fr_session.abortRoam();
+		}
+		fr_abort(2);
 	}
 	frm += writeRsne(frm, rsn, nullptr);
 	return frm + writeMde(frm, fr_session.mde);
@@ -375,6 +401,9 @@ ieee80211_fr_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni)
 	memcpy(frm, elements, n);
 	mbuf_pkthdr_setlen(m, 6 + n);
 	mbuf_setlen(m, 6 + n);
+	fr_stats.ftAuthSent++;
+	XYLog("%s: FT authentication request to ..:%02x:%02x, %zu bytes of elements\n", __FUNCTION__,
+	    ni->ni_bssid[4], ni->ni_bssid[5], n);
 	return m;
 }
 
@@ -382,7 +411,7 @@ ieee80211_fr_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni)
 static void
 fr_roam_fallback(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
-	fr_session.abortRoam();
+	fr_abort(3);
 	IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_AUTH, IEEE80211_AUTH_OPEN_REQUEST);
 }
 
@@ -391,12 +420,21 @@ ieee80211_fr_recv_auth(struct ieee80211com *ic, const struct ieee80211_frame *wh
     const u_int8_t *frm, int length, struct ieee80211_node *ni, u_int16_t seq, u_int16_t status)
 {
 	struct ieee80211_node *bss = ic->ic_bss;
-	if (ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_AUTH || bss == NULL ||
-	    seq != IEEE80211_AUTH_OPEN_RESPONSE || fr_session.phase != Session::AuthSent ||
-	    !fr_session.roamingTo(bss->ni_bssid) ||
-	    !IEEE80211_ADDR_EQ(wh->i_addr2, bss->ni_bssid) ||
-	    !IEEE80211_ADDR_EQ(wh->i_addr3, bss->ni_bssid))
+	fr_stats.ftAuthRx++;
+	const uint8_t ignore =
+	    (ic->ic_opmode != IEEE80211_M_STA ? 0x01 : 0) | (ic->ic_state != IEEE80211_S_AUTH ? 0x02 : 0) |
+	    (bss == NULL ? 0x04 : 0) | (seq != IEEE80211_AUTH_OPEN_RESPONSE ? 0x08 : 0) |
+	    (fr_session.phase != Session::AuthSent ? 0x10 : 0) |
+	    (bss && !fr_session.roamingTo(bss->ni_bssid) ? 0x20 : 0) |
+	    (bss && !IEEE80211_ADDR_EQ(wh->i_addr2, bss->ni_bssid) ? 0x40 : 0) |
+	    (bss && !IEEE80211_ADDR_EQ(wh->i_addr3, bss->ni_bssid) ? 0x80 : 0);
+	XYLog("%s: FT authentication response, status %u, state %d, phase %d, ignore 0x%02x\n",
+	    __FUNCTION__, status, ic->ic_state, (int)fr_session.phase, ignore);
+	if (ignore) {
+		fr_stats.ftAuthIgnored++;
+		fr_stats.lastIgnore = ignore;
 		return 0;
+	}
 	ic->ic_deauth_reason = IEEE80211_REASON_UNSPECIFIED;
 	ic->ic_assoc_status = 0xffff;
 	if (status != IEEE80211_STATUS_SUCCESS || length < 0 ||
@@ -448,7 +486,7 @@ ieee80211_fr_assoc_resp(struct ieee80211com *ic, struct ieee80211_node *ni,
 		XYLog("%s: FT reassociation response from %s refused\n", __FUNCTION__,
 		    ether_sprintf(ni->ni_bssid));
 		fr_stats.ftReassocFailed++;
-		fr_session.abortRoam();
+		fr_abort(4);
 		fr_block(ic, ni->ni_bssid);
 	} else if (fr_session.phase == Session::Idle && fr_session.onInitialAssocResponse(frm, length)) {
 		return 0;
@@ -456,7 +494,7 @@ ieee80211_fr_assoc_resp(struct ieee80211com *ic, struct ieee80211_node *ni,
 		XYLog("%s: %s gave no usable MDE/FTE, FT off for it\n", __FUNCTION__,
 		    ether_sprintf(ni->ni_bssid));
 		fr_stats.ftInitialFailed++;
-		fr_session.abortRoam();
+		fr_abort(5);
 		fr_block(ic, ni->ni_bssid);
 	}
 	IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
@@ -663,7 +701,7 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 {
 	/* A roam that never left (or a scan from SCAN state) ends the old FT attempt. */
 	if (fr_session.phase != Session::Idle)
-		fr_session.abortRoam();
+		fr_abort(6);
 	if (!bgscan)
 		return selbs;
 	struct ieee80211_node *curbs = *curbsp;
@@ -699,6 +737,7 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 		arc4random_buf(snonce, sizeof(snonce));
 		fr_session.beginRoam(selbs->ni_bssid, curbs->ni_bssid, snonce);
 		fr_stats.ftRoams++;
+		fr_trail_n = 0;
 		XYLog("%s: FT roam %s -> %s\n", __FUNCTION__, ether_sprintf(curbs->ni_bssid),
 		    ether_sprintf(selbs->ni_bssid));
 	}
@@ -823,15 +862,134 @@ ieee80211_fr_set_msk(struct ieee80211com *ic, const u_int8_t *msk, size_t length
 	fr_msk64_seen = true;
 }
 
+void
+ieee80211_fr_trace(struct ieee80211com *ic, int ostate, int nstate, int err)
+{
+	if (fr_session.phase == Session::Idle || fr_trail_n >= sizeof(fr_trail))
+		return;
+	fr_trail[fr_trail_n++] = (uint8_t)(((ostate & 7) << 4) | (nstate & 7) | (err ? 0x80 : 0));
+	XYLog("%s: FT roam phase %d, state %d -> %d, error %d\n", __FUNCTION__, (int)fr_session.phase,
+	    ostate, nstate, err);
+}
+
+/* A step of the AP switch before the card sees it, in the same trail (state bytes stay below 0x50):
+ * 0x5N switch armed with the old node's reference count N (capped at 14; 0 means nothing is left
+ * to release it), 0x5f deauth not sent, 0x60 switch ran, 0x61-0x63 switch gave up (background scan
+ * already over, new AP gone, old AP gone), 0x64 switch forced by fr_switch_timeout, 0x65 link kept up for the roam, 0x66 deauth or disassoc from the old AP dropped, 0x70 card task
+ * finished after a reset or shutdown. */
+void
+ieee80211_fr_note(struct ieee80211com *ic, int code)
+{
+	if (fr_session.phase == Session::Idle || fr_trail_n >= sizeof(fr_trail))
+		return;
+	fr_trail[fr_trail_n++] = (uint8_t)code;
+	XYLog("%s: FT roam phase %d, step 0x%02x\n", __FUNCTION__, (int)fr_session.phase, code);
+}
+
+/*
+ * net80211 switches to the new AP from the old node's unref callback: once the deauth and every data
+ * frame still holding ic_bss have completed. On the X1C8 (AX201) ic_bss held 14 or more references
+ * when the switch was armed and the callback never ran (trail 5e), so the station stayed on the AP it
+ * had just deauthenticated, with data blocked, until a full rescan. Newer OpenBSD has the driver say
+ * when Tx has stopped instead; here, for an FT roam only, the switch is forced after kFrSwitchMs.
+ * join_bss copies the new AP into ic_bss (node_cleanup frees the argument); the fields are cleared
+ * afterwards as ieee80211_release_node does after the callback.
+ */
+void	ieee80211_node_switch_bss(struct ieee80211com *, struct ieee80211_node *);	/* node.c */
+static const int kFrSwitchMs = 100;
+static CTimeout *fr_switch_to;
+
+static void
+fr_switch_timeout(void *arg)
+{
+	struct ieee80211com *ic = (struct ieee80211com *)arg;
+	int s = splnet();
+	struct ieee80211_node *ni = ic->ic_bss;
+	if (fr_session.phase != Session::Idle && ni != NULL && ni->ni_unref_cb == ieee80211_node_switch_bss) {
+		ieee80211_fr_note(ic, 0x64);
+		ni->ni_unref_cb = NULL;
+		ieee80211_node_switch_bss(ic, ni);
+		ni->ni_unref_arg = NULL;
+		ni->ni_unref_arg_size = 0;
+	}
+	splx(s);
+}
+
+void
+ieee80211_fr_switch_armed(struct ieee80211com *ic)
+{
+	const u_int refs = ic->ic_bss->ni_refcnt;
+	ieee80211_fr_note(ic, 0x50 | (refs > 14 ? 14 : refs));
+	if (fr_session.phase == Session::Idle)
+		return;
+	if (fr_switch_to == NULL)
+		timeout_set(&fr_switch_to, fr_switch_timeout, ic);
+	timeout_add_msec(&fr_switch_to, refs ? kFrSwitchMs : 5);   /* nothing left to send: switch now */
+}
+
+/*
+ * ieee80211_newstate reports the link down on every transition. On Tahoe and Sequoia that reaches
+ * macOS's WCL controller as a LinkStatus down, and it answers at once by leaving the network: on the
+ * X1C8 a SCAN arrived 2 ms after the FT authentication went out, so the target AP's answer was never
+ * waited for. An FT roam keeps the link up through its own steps (RUN -> AUTH -> ASSOC and the
+ * ASSOC -> RUN after the reassociation); anything else, a failed roam's SCAN included, reports it.
+ * Data stays blocked meanwhile: there is no pairwise key for the new AP until the reassociation.
+ */
+static bool fr_link_held;
+
+int
+ieee80211_fr_keep_link(struct ieee80211com *ic, int nstate)
+{
+	const bool roamStep = fr_session.phase != Session::Idle &&
+	    (nstate == IEEE80211_S_AUTH || nstate == IEEE80211_S_ASSOC);
+	if (ic->ic_opmode != IEEE80211_M_STA || ic->ic_if.if_link_state != LINK_STATE_UP ||
+	    !(roamStep || (fr_link_held && nstate == IEEE80211_S_RUN))) {
+		fr_link_held = false;
+		return 0;
+	}
+	if (!fr_link_held)
+		ieee80211_fr_note(ic, 0x65);
+	fr_link_held = nstate != IEEE80211_S_RUN;
+	return 1;
+}
+
+/*
+ * net80211's AP switch deauthenticates from the old AP first. FT doesn't (the new AP's distribution
+ * system ends the old association), and on the X1C8 the old AP answered every frame after it with a
+ * deauthentication (reason 7, class 3 frame from a station it no longer knew). That reached macOS, which
+ * left the network in the middle of the roam (2026-12-15 08:22). The AP being left is therefore not
+ * told, and what it still sends while the roam runs is dropped (step 0x66).
+ */
+int
+ieee80211_fr_roaming(struct ieee80211com *ic)
+{
+	return ic->ic_opmode == IEEE80211_M_STA && fr_session.phase != Session::Idle;
+}
+
+int
+ieee80211_fr_from_old_ap(struct ieee80211com *ic, const struct ieee80211_frame *wh)
+{
+	if (!ieee80211_fr_roaming(ic) || !IEEE80211_ADDR_EQ(wh->i_addr2, fr_session.current) ||
+	    fr_session.roamingTo(wh->i_addr2))
+		return 0;
+	ieee80211_fr_note(ic, 0x66);
+	return 1;
+}
+
 size_t
 ieee80211_fr_describe(char *buf, size_t size)
 {
 	fr_load_config();
+	char trail[3 * sizeof(fr_trail) + 1] = "-";
+	for (uint8_t i = 0; i < fr_trail_n; i++)
+		snprintf(trail + 3 * i, sizeof(trail) - 3 * i, "%02x%s", fr_trail[i], i + 1 < fr_trail_n ? "," : "");
 	int n = snprintf(buf, size,
 	    "ft=%d rrm=%d wnm=%d ft8021x=%d session=%s akm=%u mdid=%02x%02x r0=%d phase=%d "
 	    "initial=%u initialFailed=%u roams=%u roamsDone=%u authFailed=%u reassocFailed=%u blocked=%u "
 	    "beaconReports=%u linkReports=%u nrRequests=%u nrReports=%u neighbors=%zu "
-	    "btmRequests=%u btmAccepted=%u btmRejected=%u lastBtmStatus=%u",
+	    "btmRequests=%u btmAccepted=%u btmRejected=%u lastBtmStatus=%u "
+	    "authSent=%u authRx=%u authIgnored=%u lastIgnore=0x%02x reassocSent=%u aborts=%u "
+	    "lastAbort=%u lastAbortPhase=%u lastAbortState=0x%02x trail=%s",
 	    fr_cfg.ft, fr_cfg.rrm, fr_cfg.wnm, fr_msk64_seen || fr_cfg.ft8021xForced,
 	    fr_session.active ? "on" : "off", fr_session.akm, fr_session.mde.mdid[0], fr_session.mde.mdid[1],
 	    fr_session.haveR0, fr_session.phase,
@@ -839,7 +997,10 @@ ieee80211_fr_describe(char *buf, size_t size)
 	    fr_stats.ftAuthFailed, fr_stats.ftReassocFailed, fr_stats.ftBlocked,
 	    fr_stats.rmBeaconReports, fr_stats.rmLinkReports, fr_stats.rmNeighborRequests,
 	    fr_stats.rmNeighborReports, fr_neighbor_count, fr_stats.btmRequests, fr_stats.btmAccepted,
-	    fr_stats.btmRejected, fr_stats.lastBtmStatus);
+	    fr_stats.btmRejected, fr_stats.lastBtmStatus,
+	    fr_stats.ftAuthSent, fr_stats.ftAuthRx, fr_stats.ftAuthIgnored, fr_stats.lastIgnore,
+	    fr_stats.ftReassocSent, fr_stats.ftAborts, fr_stats.lastAbort, fr_stats.lastAbortPhase,
+	    fr_stats.lastAbortState, trail);
 	return n < 0 ? 0 : (size_t)n;
 }
 
