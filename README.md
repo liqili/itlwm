@@ -31,29 +31,27 @@ Mac to move) help it pick where to go. Tahoe, Sequoia and Sonoma builds only.
 Tested on a ThinkPad X1 Carbon Gen 8 (AX201) on Tahoe with FT-PSK access points: 9 roams across 3 access
 points, no drops, about 160 ms each. FT-802.1X (enterprise networks) is host-tested only.
 
-**It is off by default.** To turn it on:
+**It is on by default**, the same way AirDrop's tested flags are: nothing to add to `boot-args`. Each part only
+acts when the access points advertise it; on any other network nothing changes.
 
-1. In OpenCore's `config.plist`, under `NVRAM` → `Add` → `7C436110-AB2A-4BBB-A880-FE41995C9F82` →
-   `boot-args`, add `-itlfastroam` (all three parts) or only the ones you want:
+To check that it is working, join the network and run:
 
-   | Flag | Turns on |
-   | --- | --- |
-   | `-itlfastroam` | 802.11r, 802.11k and 802.11v |
-   | `-itlft` | 802.11r only |
-   | `-itlrrm` | 802.11k only |
-   | `-itlwnm` | 802.11v only |
-   | `-itlft8021x` | With 802.11r, use FT-802.1X from the first enterprise join (for testing) |
+```bash
+ioreg -l -w0 | grep -o '"ItlwmFastRoam" = "[^"]*"'
+```
 
-2. Reboot and join the network. Each part only acts when the access points advertise it; on any other
-   network nothing changes.
-3. Check that it is working:
+`ft=1 rrm=1 wnm=1` means all three parts are on. `session=on initial=1` means the join used FT. `roamsDone`
+counts the FT roams that finished, and `trail=` shows the steps of the last roam.
 
-   ```bash
-   ioreg -l -w0 | grep -o '"ItlwmFastRoam" = "[^"]*"'
-   ```
+To change it, add flags to `boot-args` (OpenCore `config.plist`: `NVRAM` → `Add` →
+`7C436110-AB2A-4BBB-A880-FE41995C9F82` → `boot-args`) and reboot:
 
-   `ft=1` means 802.11r is on. `session=on initial=1` means the join used FT. `roamsDone` counts the FT roams
-   that finished, and `trail=` shows the steps of the last roam.
+| Flag | Effect |
+| --- | --- |
+| `-itlfastroamoff` | Turn fast roaming off completely |
+| `-itlnoft`, `-itlnorrm`, `-itlnownm` | Turn off 802.11r, 802.11k or 802.11v only |
+| `-itlft8021x` | Experimental: also use 802.11r on enterprise (802.1X) networks |
+| `-itlfastroamnodefaults` | The old rule: off unless `-itlfastroam` (or `-itlft`, `-itlrrm`, `-itlwnm`) is set |
 
 The access points need 802.11r with the same mobility domain on every one, FT over the air (not over the DS),
 and for PSK networks "generate PMK locally" (OpenWrt: `ieee80211r '1'`, `mobility_domain`, `ft_over_ds '0'`,

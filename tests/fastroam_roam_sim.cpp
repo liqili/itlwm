@@ -154,7 +154,15 @@ static const char *ether_sprintf(const uint8_t *a)
     return b[i];
 }
 static int ieee80211_chan2ieee(ieee80211com *, const ieee80211_channel *c) { return c ? c->num : 0; }
-static bool PE_parse_boot_argn(const char *name, void *, int) { return !strcmp(name, "-itlfastroam"); }
+// boot-args: none, so the roams run on the defaults. bootArgs() below checks each flag's rule.
+static const char *const *gBootArgs;
+static bool PE_parse_boot_argn(const char *name, void *, int)
+{
+    for (const char *const *a = gBootArgs; a && *a; ++a)
+        if (!strcmp(*a, name))
+            return true;
+    return false;
+}
 
 // crypto/sha2.h, crypto/cmac.h, crypto/key_wrap.h on CommonCrypto
 typedef CC_SHA256_CTX SHA2_CTX;
@@ -1228,11 +1236,50 @@ static void deauthNoRoam()
     cleanup(w);
 }
 
+// fr_load_config's rule (docs/BOOT-FLAGS.md, as AirDrop's flags): the tested set on by default, each
+// part's own flag still read, -itlno<part> and -itlfastroamoff off, -itlfastroamnodefaults the old rule.
+static void bootArgs()
+{
+    struct Case { std::vector<const char *> args; bool ft, rrm, wnm, ft8021x, forced; const char *rule; };
+    const Case cases[] = {
+        {{}, true, true, true, false, false, "defaults"},
+        {{"-itlfastroam"}, true, true, true, false, false, "defaults"},
+        {{"-itlft", "-itlrrm", "-itlwnm"}, true, true, true, false, false, "defaults"},
+        {{"-itlft8021x"}, true, true, true, true, false, "defaults"},
+        {{"-itlnoft", "-itlft8021x"}, false, true, true, false, false, "defaults"},
+        {{"-itlnoft", "-itlft"}, false, true, true, false, false, "defaults"},
+        {{"-itlnorrm"}, true, false, true, false, false, "defaults"},
+        {{"-itlnownm", "-itlwnm"}, true, true, false, false, false, "defaults"},
+        {{"-itlfastroamoff"}, false, false, false, false, false, "off"},
+        {{"-itlfastroamoff", "-itlfastroam", "-itlft8021x"}, false, false, false, false, false, "off"},
+        {{"-itlfastroamnodefaults"}, false, false, false, false, false, "nodefaults"},
+        {{"-itlfastroamnodefaults", "-itlfastroam"}, true, true, true, true, false, "nodefaults"},
+        {{"-itlfastroamnodefaults", "-itlft"}, true, false, false, true, false, "nodefaults"},
+        {{"-itlfastroamnodefaults", "-itlft", "-itlft8021x"}, true, false, false, true, true, "nodefaults"},
+        {{"-itlfastroamnodefaults", "-itlft8021x"}, false, false, false, false, false, "nodefaults"},
+        {{"-itlfastroamnodefaults", "-itlrrm", "-itlnorrm"}, false, false, false, false, false, "nodefaults"},
+    };
+    for (const Case &c : cases) {
+        std::vector<const char *> args = c.args;
+        args.push_back(nullptr);
+        gBootArgs = args.data();
+        fr_cfg = {};
+        fr_load_config();
+        assert(fr_cfg.ft == c.ft && fr_cfg.rrm == c.rrm && fr_cfg.wnm == c.wnm);
+        assert(fr_cfg.ft8021x == c.ft8021x && fr_cfg.ft8021xForced == c.forced);
+        assert(!strcmp(fr_cfg.rule, c.rule));
+    }
+    gBootArgs = nullptr;
+    fr_cfg = {};
+    printf("  boot-args: %zu combinations follow the default/off/nodefaults rule\n", sizeof(cases) / sizeof(cases[0]));
+}
+
 int main(int argc, char **argv)
 {
     gVerbose = argc > 1 && !strcmp(argv[1], "-v");
     for (int i = 0; i < 32; ++i) kPsk[i] = uint8_t(0xa5 ^ (i * 13));
     printf("fastroam_roam_sim: the driver's ieee80211_fastroam.c through a modelled roam\n");
+    bootArgs();
     clean(false);
     clean(true);
     cardFailsAuth();

@@ -4,9 +4,9 @@
  * describes the behaviour; ieee80211_fastroam.h lists the hooks and where they sit.
  *
  * Not built for Ventura (Apple's supplicant; tools/build.py leaves this file out of V1 targets).
- * Experimental and off by default: -itlfastroam turns on all three parts, -itlft, -itlrrm and -itlwnm
- * one each. Without them every hook takes the path the line had before. -itlft8021x uses FT-802.1X
- * before the driver has seen macOS hand over a 64-byte MSK.
+ * The parts tested on hardware (FT-PSK, 802.11k, 802.11v) are on by default, with the same rule as
+ * AirDrop's flags (docs/BOOT-FLAGS.md); see fr_load_config. FT-802.1X stays off unless -itlft8021x
+ * is set. With a part off, every hook takes the path the line had before.
  *
  * One station interface: the state below is the associated BSS's.
  */
@@ -94,7 +94,10 @@ static const Crypto fr_crypto = { fr_kdf, fr_sha256, fr_cmac, fr_unwrap };
 /* ---------------------------------------------------------------- state */
 
 static struct {
-	bool loaded, ft, rrm, wnm, ft8021xForced;
+	bool loaded, ft, rrm, wnm;
+	bool ft8021x;		/* FT-802.1X, once macOS has handed over a 64-byte MSK */
+	bool ft8021xForced;	/* -itlfastroamnodefaults -itlft8021x: FT-802.1X from the first join */
+	const char *rule;	/* "defaults", "nodefaults" or "off", for ItlwmFastRoam */
 } fr_cfg;
 
 static Session fr_session;
@@ -149,17 +152,38 @@ fr_abort(uint8_t where)
 	fr_session.abortRoam();
 }
 
+static bool
+fr_flag(const char *name)
+{
+	int dummy = 0;
+	return PE_parse_boot_argn(name, &dummy, sizeof(dummy));
+}
+
+/*
+ * The same rule as AirDrop's flags (docs/BOOT-FLAGS.md):
+ * - the tested set (802.11r with FT-PSK, 802.11k, 802.11v) is on without any flag; -itlfastroam,
+ *   -itlft, -itlrrm and -itlwnm are still read and change nothing;
+ * - -itlnoft, -itlnorrm, -itlnownm turn one part off, and win over the part's own flag;
+ * - -itlfastroamoff turns all of it off and wins over every other flag;
+ * - -itlfastroamnodefaults goes back to the old rule: only the flags that are set count, and
+ *   -itlft8021x again means FT-802.1X from the first enterprise join;
+ * - experimental: FT-802.1X has not met a real access point and needs -itlft8021x (with 802.11r on).
+ */
 static void
 fr_load_config(void)
 {
 	if (fr_cfg.loaded)
 		return;
-	int dummy = 0;
-	const bool all = PE_parse_boot_argn("-itlfastroam", &dummy, sizeof(dummy));
-	fr_cfg.ft = all || PE_parse_boot_argn("-itlft", &dummy, sizeof(dummy));
-	fr_cfg.rrm = all || PE_parse_boot_argn("-itlrrm", &dummy, sizeof(dummy));
-	fr_cfg.wnm = all || PE_parse_boot_argn("-itlwnm", &dummy, sizeof(dummy));
-	fr_cfg.ft8021xForced = PE_parse_boot_argn("-itlft8021x", &dummy, sizeof(dummy));
+	const bool off = fr_flag("-itlfastroamoff");
+	const bool defaults = !fr_flag("-itlfastroamnodefaults");
+	const bool all = defaults || fr_flag("-itlfastroam");
+	fr_cfg.ft = !off && !fr_flag("-itlnoft") && (all || fr_flag("-itlft"));
+	fr_cfg.rrm = !off && !fr_flag("-itlnorrm") && (all || fr_flag("-itlrrm"));
+	fr_cfg.wnm = !off && !fr_flag("-itlnownm") && (all || fr_flag("-itlwnm"));
+	const bool ft8021xFlag = fr_flag("-itlft8021x");
+	fr_cfg.ft8021x = fr_cfg.ft && (defaults ? ft8021xFlag : true);
+	fr_cfg.ft8021xForced = fr_cfg.ft && !defaults && ft8021xFlag;
+	fr_cfg.rule = off ? "off" : defaults ? "defaults" : "nodefaults";
 	fr_cfg.loaded = true;
 }
 
@@ -262,7 +286,7 @@ ieee80211_fr_choose(struct ieee80211com *ic, struct ieee80211_node *ni)
 		akm = IEEE80211_AKM_FT_PSK;
 	else if ((ftAkms & 1) && !(ic->ic_flags & IEEE80211_F_PSK) &&
 	    (ni->ni_rsnakms & (IEEE80211_AKM_8021X | IEEE80211_AKM_SHA256_8021X)) &&
-	    (fr_msk64_seen || fr_cfg.ft8021xForced))
+	    fr_cfg.ft8021x && (fr_msk64_seen || fr_cfg.ft8021xForced))
 		akm = IEEE80211_AKM_FT_8021X;
 	if (!akm) {
 		if (fr_session.active)
@@ -984,13 +1008,14 @@ ieee80211_fr_describe(char *buf, size_t size)
 	for (uint8_t i = 0; i < fr_trail_n; i++)
 		snprintf(trail + 3 * i, sizeof(trail) - 3 * i, "%02x%s", fr_trail[i], i + 1 < fr_trail_n ? "," : "");
 	int n = snprintf(buf, size,
-	    "ft=%d rrm=%d wnm=%d ft8021x=%d session=%s akm=%u mdid=%02x%02x r0=%d phase=%d "
+	    "ft=%d rrm=%d wnm=%d ft8021x=%d rule=%s session=%s akm=%u mdid=%02x%02x r0=%d phase=%d "
 	    "initial=%u initialFailed=%u roams=%u roamsDone=%u authFailed=%u reassocFailed=%u blocked=%u "
 	    "beaconReports=%u linkReports=%u nrRequests=%u nrReports=%u neighbors=%zu "
 	    "btmRequests=%u btmAccepted=%u btmRejected=%u lastBtmStatus=%u "
 	    "authSent=%u authRx=%u authIgnored=%u lastIgnore=0x%02x reassocSent=%u aborts=%u "
 	    "lastAbort=%u lastAbortPhase=%u lastAbortState=0x%02x trail=%s",
-	    fr_cfg.ft, fr_cfg.rrm, fr_cfg.wnm, fr_msk64_seen || fr_cfg.ft8021xForced,
+	    fr_cfg.ft, fr_cfg.rrm, fr_cfg.wnm, fr_cfg.ft8021x && (fr_msk64_seen || fr_cfg.ft8021xForced),
+	    fr_cfg.rule ? fr_cfg.rule : "unread",
 	    fr_session.active ? "on" : "off", fr_session.akm, fr_session.mde.mdid[0], fr_session.mde.mdid[1],
 	    fr_session.haveR0, fr_session.phase,
 	    fr_stats.ftInitial, fr_stats.ftInitialFailed, fr_stats.ftRoams, fr_stats.ftRoamsDone,

@@ -1,8 +1,8 @@
 # Fast roaming: 802.11r, 802.11k and 802.11v
 
 Tested on a ThinkPad X1 Carbon Gen 8 (AX201) on Tahoe with FT-PSK access points (9 roams across 3 access
-points, no drops); FT-802.1X is host-tested only. Tahoe, Sequoia and Sonoma builds only. **Off by default**: turn it on with `-itlfastroam` in `boot-args` (or one part at a time, see
-[Boot flags](#boot-flags)).
+points, no drops); FT-802.1X is host-tested only. Tahoe, Sequoia and Sonoma **On by default** for FT-PSK, 802.11k and 802.11v, the parts tested on hardware; FT-802.1X needs `-itlft8021x`.
+Turn parts off with the flags in [Boot flags](#boot-flags).
 
 ## Why AirportItlwm can do this
 
@@ -31,8 +31,8 @@ If the target refuses FT authentication, the driver falls back to open authentic
 association there. If an access point's association or reassociation response doesn't check out (no
 FTE, wrong MIC), FT is turned off for that access point until macOS asks for another join.
 
-FT-802.1X needs the 64-byte MSK. The driver uses it once it has seen macOS hand one over (or with
-`-itlft8021x`); until then an 802.1X association stays plain 802.1X/SHA256-802.1X.
+FT-802.1X is experimental and needs `-itlft8021x`. It also needs the 64-byte MSK: the driver uses it once it
+has seen macOS hand one over; until then an 802.1X association stays plain 802.1X/SHA256-802.1X.
 
 **802.11k, radio measurement (`-itlrrm`).** Only with access points that advertise it, the association
 request carries the RM Enabled Capabilities element (link measurement, neighbor report, beacon
@@ -55,13 +55,18 @@ normal roam, using 802.11r when the target supports it.
 
 ## Boot flags
 
+The same rule as AirDrop's flags ([BOOT-FLAGS](BOOT-FLAGS.md)): without any flag, 802.11r (FT-PSK), 802.11k and
+802.11v are on.
+
 | Flag | Effect |
 | --- | --- |
-| `-itlfastroam` | 802.11r, 802.11k and 802.11v together |
-| `-itlft` | 802.11r only |
-| `-itlrrm` | 802.11k only |
-| `-itlwnm` | 802.11v only |
-| `-itlft8021x` | With 802.11r: use FT-802.1X from the first enterprise join, before the driver has seen macOS hand over a 64-byte MSK. For testing |
+| `-itlnoft` | 802.11r off |
+| `-itlnorrm` | 802.11k off |
+| `-itlnownm` | 802.11v off |
+| `-itlfastroamoff` | All of it off; wins over every other flag here |
+| `-itlft8021x` | Experimental: FT-802.1X on enterprise networks, once macOS has handed over a 64-byte MSK |
+| `-itlfastroamnodefaults` | The old rule: everything off unless set. Then `-itlfastroam` turns on all three parts, `-itlft`, `-itlrrm` and `-itlwnm` one each, and `-itlft8021x` means FT-802.1X from the first enterprise join |
+| `-itlfastroam`, `-itlft`, `-itlrrm`, `-itlwnm` | Still read; with the defaults they change nothing |
 
 `ItlwmFastRoam` in the I/O Registry shows what's on and what happened:
 
@@ -69,7 +74,7 @@ normal roam, using 802.11r when the target supports it.
 ioreg -l -w0 | grep -o '"ItlwmFastRoam" = "[^"]*"'
 ```
 
-The fields are: which parts are on; the FT session (`on`/`off`, AKM, mobility domain ID, whether
+The fields are: which parts are on and which rule chose them (`rule=defaults`, `nodefaults` or `off`); the FT session (`on`/`off`, AKM, mobility domain ID, whether
 PMK-R0 exists, roam phase); initial FT associations and failures; FT roams started and done; FT
 authentication and reassociation failures; access points FT was turned off for; beacon and link
 measurement reports sent; neighbor report requests and answers and the neighbors known; BSS transition
@@ -97,7 +102,9 @@ supplicant, compiles exactly as before: there every hook is the expression the l
   (`wpa_derive_pmk_r0`, `wpa_derive_pmk_r1`, `wpa_pmk_r1_to_ptk`) compared against the C++ one.
 - `tests/enterprise_v2_differential.py`: every join request the previous build accepted is handled
   identically; the only change is that FT-PSK join requests, which were refused, now join as WPA2-PSK
-  (net80211 then picks FT-PSK only with `-itlft`).
+  (net80211 then picks FT-PSK when the access point offers it and 802.11r is on).
+- `tests/fastroam_roam_sim.py`: the driver's `ieee80211_fastroam.c` through modelled FT roams on the default
+  flags, and every boot-flag rule above.
 
 ## Testing with OpenWrt
 
@@ -122,7 +129,7 @@ Transition, set the Mobility Domain, FT protocol "FT over the Air", and "Generat
 802.11k/802.11v options are under Advanced Settings (needs the full `wpad` package, not `wpad-basic`).
 For FT-802.1X, list every access point in `r0kh`/`r1kh` instead of generating locally.
 
-Then, with `-itlfastroam`:
+Then, with the default flags (add `-itlft8021x` for an FT-802.1X network):
 
 1. Join the network. `ItlwmFastRoam` should show `session=on` and `initial=1`; `logread` on the access
    point shows the association with `FT` AKM.
