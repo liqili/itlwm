@@ -21,6 +21,41 @@ kext to build, AX201 and Ventura notes: [docs/AIRDROP.md](docs/AIRDROP.md).
 On Ventura, if AirDrop doesn't work after a cold boot, turn Wi-Fi off and on in the menu bar. That fixed it once on
 the X1 Carbon, with no kext or config change.
 
+## Enterprise Wi-Fi (802.1X, WPA2/WPA3-Enterprise)
+
+AirportItlwm joins enterprise networks, the ones that ask for a username and password or a certificate
+(eduroam, office and school networks). EAP itself runs in macOS's own `eapolclient`, as on a real Mac, so the
+methods are macOS's: PEAP, EAP-TTLS, EAP-TLS and the others. On Sonoma and later the driver then runs the
+4-way handshake with the key macOS hands it; on Ventura and older, macOS runs it.
+
+| Network | Tahoe, Sequoia | Sonoma 14.4+ | Ventura and older |
+| --- | --- | --- | --- |
+| WPA2-Enterprise (802.1X) | Yes | Yes | Yes (Apple's supplicant) |
+| WPA3-Enterprise (SHA256-802.1X, PMF required) | Yes | Not yet | Not yet |
+| WPA3-Enterprise 192-bit (Suite-B: GCMP-256, SHA-384) | Yes, host-tested only | No | No |
+
+Tested on hardware: a WPA3-Enterprise network (FT-802.1X and SHA256-802.1X, protected management frames
+required) on a ThinkPad X1 Carbon Gen 8 (AX201) with Tahoe. The rest of the table hasn't met a real access
+point with this build yet; please report what you find.
+
+**No flags are needed.** Protected management frames, which WPA3-Enterprise requires, are used on enterprise
+networks with or without `-itlwmwpa3`. To join:
+
+- **Username and password** (PEAP, EAP-TTLS): pick the network in the Wi-Fi menu, type the username and
+  password, and accept the server's certificate when macOS shows it, as on any Mac.
+- **Certificate** (EAP-TLS) or anything your IT department hands out: install their configuration profile
+  (`.mobileconfig`) in System Settings → Privacy & Security → Profiles, then pick the network.
+
+If a join fails, macOS's own log shows the EAP side:
+
+```bash
+log show --last 5m --predicate 'process == "eapolclient" OR process == "airportd"' | grep -i -E 'eap|8021x|assoc'
+```
+
+An EAP failure there (wrong password, untrusted certificate, the server refusing the method) is between macOS
+and the network's RADIUS server, not the driver. How each macOS version's path works and the test plan:
+[docs/WPA2-ENTERPRISE-PLAN.md](docs/WPA2-ENTERPRISE-PLAN.md).
+
 ## Fast roaming (802.11r FT, 802.11k, 802.11v)
 
 AirportItlwm can move between access points of the same network with 802.11r Fast BSS Transition: the keys
@@ -60,7 +95,12 @@ and for PSK networks "generate PMK locally" (OpenWrt: `ieee80211r '1'`, `mobilit
 
 ## Download
 
-[![Download from https://github.com/OpenIntelWireless/itlwm/releases](https://img.shields.io/github/v/release/OpenIntelWireless/itlwm?label=Download)](https://github.com/OpenIntelWireless/itlwm/releases)
+[![Download v2.4.0](https://img.shields.io/github/v/release/liqili/itlwm?label=Download)](https://github.com/liqili/itlwm/releases/tag/v2.4.0)
+
+Download the zip for your macOS version from the [v2.4.0 release](https://github.com/liqili/itlwm/releases/tag/v2.4.0)
+(all releases: [liqili/itlwm/releases](https://github.com/liqili/itlwm/releases)). Each zip holds the kext for
+one macOS version; the Tahoe, Sequoia, Sonoma 14.4 and Ventura zips also hold BTLEAdvFixup.kext for AirDrop.
+The `v2.4.0-alpha` prerelease is rebuilt from every change to master and is for testing.
 
 ## Questions and Issues
 
