@@ -614,6 +614,35 @@ inline bool validCipherKey(uint32_t cipher, uint32_t length, uint16_t flags,
     return false;
 }
 
+// WPA3-Enterprise 192-bit (plan G10): the PMK is the first 48 bytes of the MSK (IEEE 802.11-2020
+// 12.7.1.3), so a Suite-B join takes a 48-byte PMK/PMKSA, or an MSK of 48-64 bytes (first 48 read).
+inline bool validSuiteBKey(uint32_t cipher, uint32_t length, uint32_t rscLength) {
+    if (rscLength > 8) return false;
+    if (cipher == 6 || cipher == 7) return length == 48;
+    if (cipher == 9) return length >= 48 && length <= 64;
+    return false;
+}
+
+// Whether an RSN element lists AKM suite 00-0F-AC:type.
+inline bool rsnHasAkm(const uint8_t *ie, size_t length, uint8_t type) {
+    if (!ie || length < 10 || ie[0] != 48 || size_t(ie[1]) + 2 != length) return false;
+    size_t offset = 8;  // element ID, length, version, group data cipher
+    const size_t pairwise = size_t(ie[offset]) | size_t(ie[offset + 1]) << 8;
+    offset += 2 + 4 * pairwise;
+    if (offset + 2 > length) return false;
+    const size_t akms = size_t(ie[offset]) | size_t(ie[offset + 1]) << 8;
+    offset += 2;
+    if (offset + 4 * akms > length) return false;
+    for (size_t i = 0; i < akms; ++i, offset += 4)
+        if (ie[offset] == 0x00 && ie[offset + 1] == 0x0f && ie[offset + 2] == 0xac && ie[offset + 3] == type)
+            return true;
+    return false;
+}
+
+// AKM 12, 802.1X Suite-B with SHA-384: WPA3-Enterprise 192-bit mode.
+static const uint8_t kAkmSuiteB192 = 12;
+static const size_t kSuiteBPmkLength = 48;
+
 inline bool validRSNOverride(const uint8_t *ie, size_t length) {
     if (!ie || length > 257) return false;
     if (!length) return true;
@@ -668,10 +697,23 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
         }
         return LegacyAuth::PersonalSAE;
     }
-    if (j.upperAuth & enterprise)
-        return (!j.keyLength || (j.keyLength == 32 && (j.keyCipher == 6 || j.keyCipher == 7))) ?
-            LegacyAuth::Enterprise : LegacyAuth::Invalid;
+    if (j.upperAuth & enterprise) {
+        if (!j.keyLength || (j.keyLength == 32 && (j.keyCipher == 6 || j.keyCipher == 7)))
+            return LegacyAuth::Enterprise;
+        // A 192-bit network's cached PMK is 48 bytes (plan G10).
+        if (j.keyLength == 48 && (j.keyCipher == 6 || j.keyCipher == 7) &&
+            rsnHasAkm(j.rsn, j.rsnLength, kAkmSuiteB192))
+            return LegacyAuth::Enterprise;
+        return LegacyAuth::Invalid;
+    }
     return LegacyAuth::Invalid;
+}
+
+// An enterprise join to a WPA3-Enterprise 192-bit network: macOS has no auth type for it, so it is
+// recognised by AKM 12 in the RSN element the join carries (plan G10).
+inline bool suiteBJoin(const JoinRequest &j) {
+    return classifyLegacyAuth(j) == LegacyAuth::Enterprise &&
+        rsnHasAkm(j.rsn, j.rsnLength, kAkmSuiteB192);
 }
 
 // net80211's capabilities for the next association: protected management frames (PMF, 802.11w)

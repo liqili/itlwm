@@ -1098,7 +1098,7 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
         !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid))
         fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
     
-    if (ic->ic_flags & IEEE80211_F_RSNON) {
+    IEEE80211_SUITEB_MATCH(ic, ni, fail) if (ic->ic_flags & IEEE80211_F_RSNON) {
         /*
          * If at least one RSN IE field from the AP's RSN IE fails
          * to overlap with any value the STA supports, the STA shall
@@ -1644,7 +1644,7 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
     struct ieee80211_node *ni = ic->ic_bss;
     struct ieee80211_pmk *pmk;
     
-    /* filter out unsupported protocol versions */
+    IEEE80211_SUITEB_CHOOSE(ic, ni)    /* filter out unsupported protocol versions */
     ni->ni_rsnprotos &= ic->ic_rsnprotos;
     /* prefer RSN (aka WPA2) over WPA */
     if (ni->ni_rsnprotos & IEEE80211_PROTO_RSN)

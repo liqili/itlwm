@@ -1008,7 +1008,7 @@ u_int8_t *
 ieee80211_add_rsn_body(u_int8_t *frm, struct ieee80211com *ic,
     const struct ieee80211_node *ni, int wpa)
 {
-	const u_int8_t *oui = wpa ? MICROSOFT_OUI : IEEE80211_OUI;
+	IEEE80211_SUITEB_ADD_RSN(frm, ic, ni, wpa) const u_int8_t *oui = wpa ? MICROSOFT_OUI : IEEE80211_OUI;
 	u_int8_t *pcount;
     u_int16_t count, rsncaps;
 

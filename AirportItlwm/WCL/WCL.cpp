@@ -672,10 +672,15 @@ IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
     // The trace keeps the cipher and length, never the key (plan G8).
     if (key)
         itlWCLTrace('k', key->key_cipher_type, key->key_len, 0);
-    if (!key || !AirportWCL::validCipherKey(key->key_cipher_type, key->key_len,
-            key->key_flags, key->key_index, key->key_rsc_len))
+    if (!key)
         return kIOReturnBadArgument;
     auto ic = fHalService->get80211Controller();
+    // A 192-bit join takes a 48-byte PMK into its own slot (plan G10).
+    if (ic->ic_wcl_suiteb)
+        return installWCLSuiteBKey(key);
+    if (!AirportWCL::validCipherKey(key->key_cipher_type, key->key_len,
+            key->key_flags, key->key_index, key->key_rsc_len))
+        return kIOReturnBadArgument;
     auto ni = ic->ic_bss;
     if (!ic->ic_wcl_enterprise || !ni || ic->ic_state != IEEE80211_S_RUN)
         return kIOReturnNotReady;
@@ -700,6 +705,26 @@ IOReturn AirportItlwmSkywalkInterface::installWCLKey(apple80211_key *key)
         return result;
     }
     return kIOReturnUnsupported;
+}
+
+IOReturn AirportItlwmSkywalkInterface::installWCLSuiteBKey(apple80211_key *key)
+{
+    if (!AirportWCL::validSuiteBKey(key->key_cipher_type, key->key_len, key->key_rsc_len))
+        return kIOReturnBadArgument;
+    auto ic = fHalService->get80211Controller();
+    auto ni = ic->ic_bss;
+    if (!ic->ic_wcl_enterprise || !ni || ic->ic_state != IEEE80211_S_RUN)
+        return kIOReturnNotReady;
+    if (ni->ni_rsnakms != IEEE80211_AKM_8021X_SUITEB_192)
+        return kIOReturnBadArgument;
+    uint8_t any = 0;
+    for (auto byte : key->key_ea.octet) any |= byte;
+    if (any && !IEEE80211_ADDR_EQ(key->key_ea.octet, ni->ni_bssid))
+        return kIOReturnBadArgument;
+    // key[32] is followed by pad[30] in struct apple80211_key, so the first 48 bytes are present.
+    static_assert(__offsetof(apple80211_key, key) + 48 <= sizeof(apple80211_key), "Suite-B PMK");
+    return ieee80211_suiteb_install_pmk(ic, ni, key->key, AirportWCL::kSuiteBPmkLength) == 0 ?
+        kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn AirportItlwmSkywalkInterface::accessWCLRSN(apple80211_rsn_ie_data *data, bool write)
@@ -739,6 +764,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bool personal = auth == AirportWCL::LegacyAuth::Personal;
     bool sae = auth == AirportWCL::LegacyAuth::PersonalSAE;
     bool enterprise = auth == AirportWCL::LegacyAuth::Enterprise;
+    bool suiteB = AirportWCL::suiteBJoin(join);   // WPA3-Enterprise 192-bit (plan G10)
     bool supported = auth != AirportWCL::LegacyAuth::Invalid;
     ieee80211com *ic = fHalService->get80211Controller();
     // Applying a private MAC restarts firmware asynchronously. WCL can issue
@@ -766,12 +792,14 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     clearWCLPMKSA();
     ic->ic_flags &= ~(IEEE80211_F_AUTO_JOIN | IEEE80211_F_PSK);
     ic->ic_wcl_enterprise = enterprise;
+    ieee80211_suiteb_configure(ic, 0);
     // PMF for enterprise joins: a WPA3-Enterprise AP requires it (plan G9). Off for every other
     // join unless -itlwmwpa3 keeps it on, as before.
     ic->ic_caps = AirportWCL::joinCapabilities(ic->ic_caps, IEEE80211_C_MFP, ic->ic_wpa3, enterprise);
     // The auth bits macOS sends for an enterprise network, and whether PMF is on (plan G9).
     if (enterprise)
-        itlWCLTrace('E', join.upperAuth, (ic->ic_caps & IEEE80211_C_MFP) ? 1 : 0, join.rsnLength);
+        itlWCLTrace('E', join.upperAuth, ((ic->ic_caps & IEEE80211_C_MFP) ? 1 : 0) | (suiteB ? 2 : 0),
+                    join.rsnLength);
 
     /* SAE uses the WPA path with AKM SAE and a password token instead of a PSK. */
     if (personal || sae || enterprise) {
@@ -817,6 +845,9 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             explicit_bzero(&join, sizeof(join));
             return kIOReturnBadArgument;
         }
+        // 192-bit: AKM 12, GCMP-256 and BIP-GMAC-256 replace what setwpaparms set (plan G10).
+        if (suiteB)
+            ieee80211_suiteb_configure(ic, 1);
         if (sae) {
             /* Derive the token from the raw SAE password; net80211 derives the PWE per peer. */
             /* Fail cleanly on invalid passphrase/SSID or a join racing the flag. */
@@ -843,7 +874,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
                 memcpy(ic->ic_psk, join.key, sizeof(ic->ic_psk));
             }
             ic->ic_flags |= IEEE80211_F_PSK;
-        } else if (join.keyLength == IEEE80211_PMK_LEN) {
+        } else if (!suiteB && join.keyLength == IEEE80211_PMK_LEN) {
             // A cached PMK rides along with an enterprise join. The association hasn't picked
             // the AKM yet and ieee80211_pmksa_find matches it exactly, so cache it under both
             // 802.1X AKMs (plan G3); before, an AP offering SHA256-802.1X never found it.
@@ -892,6 +923,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         ic->ic_wcl_join_requested = false;
         clearWCLPMKSA();
         ic->ic_wcl_enterprise = false;
+        ieee80211_suiteb_configure(ic, 0);   // plan G10
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
         return kIOReturnError;
     }
@@ -936,6 +968,7 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
         ic->ic_wcl_join_requested = false;
         clearWCLPMKSA();
         ic->ic_wcl_enterprise = false;
+        ieee80211_suiteb_configure(ic, 0);   // plan G10
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
     }
 }
@@ -975,6 +1008,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
     clearWCLPMKSA();
     ic->ic_wcl_enterprise = false;
+    ieee80211_suiteb_configure(ic, 0);   // plan G10
     ic->ic_caps = AirportWCL::joinCapabilities(ic->ic_caps, IEEE80211_C_MFP, ic->ic_wpa3, false);
     ic->ic_flags &= ~(IEEE80211_F_PSK | IEEE80211_F_DESBSSID);
     ic->ic_des_esslen = 0;
@@ -1155,6 +1189,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 ic->ic_wcl_join_requested = false;
                 clearWCLPMKSA();
                 ic->ic_wcl_enterprise = false;
+                ieee80211_suiteb_configure(ic, 0);   // plan G10
                 explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
             }
             // An address application is requested by WCL itself, not a new

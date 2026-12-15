@@ -488,6 +488,7 @@ private:
     IOReturn startWCLScan(apple80211ScanRequest *);
     void clearWCLPMKSA();
     IOReturn installWCLKey(apple80211_key *);
+    IOReturn installWCLSuiteBKey(apple80211_key *);
     IOReturn accessWCLRSN(apple80211_rsn_ie_data *, bool);
     IOReturn beginWCLJoin(apple80211AssocCandidates *);
     IOReturn startWCLJoin(AirportWCL::JoinRequest &);

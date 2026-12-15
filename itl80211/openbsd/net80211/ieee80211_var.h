@@ -450,6 +450,7 @@ struct ieee80211com {
 #ifdef AIRPORT_WCL
     bool ic_wcl_mac_reconfig;
     bool ic_wcl_enterprise;
+    bool ic_wcl_suiteb;     /* a WPA3-Enterprise 192-bit join (plan G10) */
     bool ic_wcl_join_requested;
     bool ic_wcl_scan_requested;
     bool ic_wcl_scan_active;
@@ -798,5 +799,7 @@ struct ieee80211_ess *ieee80211_get_ess(struct ieee80211com *, const char *, int
 void ieee80211_begin_cache_bgscan(struct _ifnet *);
 
 extern	int ieee80211_cache_size;
+
+#include <net80211/ieee80211_suiteb.h>
 
 #endif /* _NET80211_IEEE80211_VAR_H_ */
