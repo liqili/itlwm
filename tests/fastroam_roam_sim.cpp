@@ -1039,6 +1039,7 @@ static void clean(bool btm)
         assert(num("btmRequests") == 1 && (w.ic.ic_flags & IEEE80211_F_BGSCAN));
         endScan(true);
         assert(num("btmAccepted") == 1 && num("lastBtmStatus") == 0);
+        assert(num("weakScans") == 0);                   // the 802.11v answer chose; the weak-signal rule kept out
     } else
         bgscanEnds(w);
     assert(num("roams") == 1 && w.switchArmed && w.ap[0].deauths == 0);   // FT: no deauth to the old AP
@@ -1312,6 +1313,14 @@ static void weakSignalRoams()
     assert(macosHappy() && w.ap[1].ftAuths == 1 && w.ap[1].assocs == 0 && field("trail") == "51,60,42,65,23");
     assert(!beaconArmsBgscan(w));                         // B is strong: no more scans
     show("weak signal, no 802.11v -> FT roam", w);
+    // The X1C8 at 08:43:46: a scan B's weak signal started ends with B good again. choose_bss offers only
+    // A, the BSSID macOS named; going back there (out of range on the walk) lost the link. Stay on B.
+    setRssi(w, 1, 50);
+    setRssi(w, 0, 65);
+    bgscanEnds(w);
+    assert(num("roams") == 1 && num("weakScans") == 1 && !w.switchArmed && w.ic.ic_bgscan_fail == 1);
+    assert(IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[1].bssid) && w.ic.ic_state == IEEE80211_S_RUN);
+    show("signal back during the scan: no return to the named AP", w);
     // Walking back: B weak, A only 4 dB stronger. A is the BSSID macOS named, but that is no reason to
     // go back; under the 8 dB margin the station stays (and the next scan waits longer).
     setRssi(w, 1, 20);
@@ -1320,10 +1329,10 @@ static void weakSignalRoams()
     bgscanFires(w);
     endScan(true);
     assert(num("weakScans") == 2 && num("weakRoams") == 1 && num("roams") == 1 && !w.switchArmed);
-    assert(w.ic.ic_bgscan_fail == 1 && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[1].bssid));
+    assert(w.ic.ic_bgscan_fail == 2 && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[1].bssid));
     // A clearly stronger: back to A by FT, the same R0.
     setRssi(w, 0, 60);
-    assert(beaconArmsBgscan(w) && w.ic.ic_bgscan_timeout->msec == 1000);   // one scan found nothing
+    assert(beaconArmsBgscan(w) && w.ic.ic_bgscan_timeout->msec == 1500);   // two scans found nothing
     bgscanFires(w);
     endScan(true);
     switchBss();

@@ -37,9 +37,11 @@ sent an 802.11v request; on a walk where none came, it held on to the old access
 lost the link. Now, while the link is an FT session, a weak signal (under about -73 dBm on 5 GHz, -66 dBm on
 2.4 GHz, net80211's threshold) starts the roam scan as well. After it the driver moves, by FT, to the
 strongest access point of the same mobility domain if it is at least 8 dB stronger than the current one and
-at least -75 dBm; otherwise it stays, never going back just because macOS named that BSSID. Scans that find
-nothing better come at most about 10 s apart. `weakScans` and `weakRoams` in `ItlwmFastRoam` count them;
-`-itlnoweakroam` turns this off (roams then only on 802.11v requests). Not yet walked on hardware.
+at least -75 dBm; otherwise it stays. It never goes back to an access point just because macOS named its
+BSSID (if the signal is good again when the scan ends, it stays too). Scans that find nothing better come at
+most about 10 s apart. `weakScans` and `weakRoams` in `ItlwmFastRoam` count them; `-itlnoweakroam` turns this
+off (roams then only on 802.11v requests). First X1C8 walk (Tahoe): 3 weak-signal FT roams, with no 802.11v
+requests from the access points.
 
 FT-802.1X is experimental and needs `-itlft8021x`. It also needs the 64-byte MSK: the driver uses it once it
 has seen macOS hand one over; until then an 802.1X association stays plain 802.1X/SHA256-802.1X.

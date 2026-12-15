@@ -733,6 +733,7 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 		return selbs;
 	struct ieee80211_node *curbs = *curbsp;
 	const bool roamscan = (ic->ic_flags & IEEE80211_F_DISABLE_BG_AUTO_CONNECT) == 0;
+	const bool btmScan = fr_btm_pending;	/* the 802.11v block below clears it */
 
 	if (fr_btm_pending && roamscan && curbs != NULL) {
 		static Bss list[48];
@@ -754,37 +755,43 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 	}
 
 	/*
-	 * A scan weak signal started on a macOS join (fr_weak_arm). The join named its BSSID, so
-	 * ieee80211_node_choose_bss offers only that AP: the target is chosen here, among the FT neighbours
-	 * of this mobility domain, or the station stays (selbs = curbs: no switch, and the next scan waits
-	 * longer). Never the joined BSSID just because macOS named it.
+	 * A roam scan without an 802.11v request on a macOS join. The join named its BSSID, so
+	 * ieee80211_node_choose_bss offers only that AP, and after an FT roam that is the AP the station
+	 * left: never go back to it just because macOS named it (X1C8 2026-12-16 08:43: the signal recovered
+	 * during the scan, the named AP was out of range, three FT authentications went unanswered and the
+	 * link dropped). On weak signal the target is chosen here among the FT neighbours of this mobility
+	 * domain; otherwise, or with none better, the station stays (selbs = curbs: no switch, and the next
+	 * scan waits longer).
 	 */
-	if (!fr_btm_pending && roamscan && curbs != NULL && fr_cfg.weakRoam &&
-	    (ic->ic_flags & IEEE80211_F_DESBSSID) && fr_ft_node(ic, ic->ic_bss) &&
-	    !(*ic->ic_node_checkrssi)(ic, curbs)) {
-		static Bss list[48];
-		static struct ieee80211_node *nodes[48];
-		const size_t all = fr_collect(ic, list, nodes, 48, true);
-		size_t count = 0;
-		for (size_t i = 0; i < all; i++) {
-			Mde mde;
-			struct ieee80211_node *ni = nodes[i];
-			if (ni == curbs || !fr_node_mde(ni, mde) ||
-			    !fr_session.canRoamTo(mde, ni->ni_essid, ni->ni_esslen) ||
-			    !(rsneFtAkms(ni->ni_rsnie) & (fr_session.akm == kAkmFt8021x ? 1u : 2u)) ||
-			    (fr_blocked && IEEE80211_ADDR_EQ(fr_blocked_bssid, ni->ni_bssid)))
-				continue;
-			list[count] = list[i];
-			nodes[count++] = ni;
+	if (!btmScan && roamscan && curbs != NULL && (ic->ic_flags & IEEE80211_F_DESBSSID) &&
+	    fr_ft_node(ic, ic->ic_bss)) {
+		if (!fr_cfg.weakRoam || (*ic->ic_node_checkrssi)(ic, curbs)) {
+			selbs = curbs;
+		} else {
+			static Bss list[48];
+			static struct ieee80211_node *nodes[48];
+			const size_t all = fr_collect(ic, list, nodes, 48, true);
+			size_t count = 0;
+			for (size_t i = 0; i < all; i++) {
+				Mde mde;
+				struct ieee80211_node *ni = nodes[i];
+				if (ni == curbs || !fr_node_mde(ni, mde) ||
+				    !fr_session.canRoamTo(mde, ni->ni_essid, ni->ni_esslen) ||
+				    !(rsneFtAkms(ni->ni_rsnie) & (fr_session.akm == kAkmFt8021x ? 1u : 2u)) ||
+				    (fr_blocked && IEEE80211_ADDR_EQ(fr_blocked_bssid, ni->ni_bssid)))
+					continue;
+				list[count] = list[i];
+				nodes[count++] = ni;
+			}
+			const int currentRssi = curbs->ni_rssi > 100 ? 0 : (int)curbs->ni_rssi - 100;
+			const int t = chooseWeakRoamTarget(list, count, curbs->ni_bssid, currentRssi);
+			fr_stats.weakScans++;
+			XYLog("%s: weak signal %d dBm, %zu FT neighbours heard, %s\n", __FUNCTION__, currentRssi, count,
+			    t >= 0 ? ether_sprintf(nodes[t]->ni_bssid) : "staying");
+			selbs = t >= 0 ? nodes[t] : curbs;
+			if (t >= 0)
+				fr_stats.weakRoams++;
 		}
-		const int currentRssi = curbs->ni_rssi > 100 ? 0 : (int)curbs->ni_rssi - 100;
-		const int t = chooseWeakRoamTarget(list, count, curbs->ni_bssid, currentRssi);
-		fr_stats.weakScans++;
-		XYLog("%s: weak signal %d dBm, %zu FT neighbours heard, %s\n", __FUNCTION__, currentRssi, count,
-		    t >= 0 ? ether_sprintf(nodes[t]->ni_bssid) : "staying");
-		selbs = t >= 0 ? nodes[t] : curbs;
-		if (t >= 0)
-			fr_stats.weakRoams++;
 	}
 
 	/* An FT roam inside the mobility domain. */
