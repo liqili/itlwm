@@ -6,7 +6,9 @@ startWCLJoin block that turns the auth bits into WPA protos/AKMs/ciphers -- is c
 the base commit and from the working tree, and run over every 16-bit upperAuth value with each kind
 of key WCL hands over. A request the base did not classify as Enterprise must come out identical
 (personal, SAE, open, WEP and refused joins run the same code). The only differences allowed are
-requests with the FT-802.1X / WPA3-Enterprise bits (7, 14, 15), which the base refused.
+requests with the FT-802.1X / WPA3-Enterprise bits (7, 14, 15), which the base refused, now
+Enterprise; and requests with the FT-PSK bit (4, 802.11r: docs/FAST-ROAMING.md), which the base
+refused too, now Personal.
 
 The personal key handling after that block (PSK, passphrase, SAE token) is compared as source text.
 """
@@ -47,6 +49,7 @@ HARNESS = r"""
 #define APPLE80211_AUTHTYPE_WPA_PSK (1u << 1)
 #define APPLE80211_AUTHTYPE_WPA2 (1u << 2)
 #define APPLE80211_AUTHTYPE_WPA2_PSK (1u << 3)
+#define APPLE80211_AUTHTYPE_FT_PSK (1u << 4)
 #define APPLE80211_AUTHTYPE_FT_8021X (1u << 7)
 #define APPLE80211_AUTHTYPE_SHA256_PSK (1u << 10)
 #define APPLE80211_AUTHTYPE_SHA256_8021X (1u << 11)
@@ -135,9 +138,10 @@ with tempfile.TemporaryDirectory(prefix="enterprise-v2-diff-") as d:
     new = build(d, new_hpp, new_cpp, "v2")
 
 assert len(base) == len(new)
-ENTERPRISE = 5   # LegacyAuth::Enterprise
+PERSONAL, ENTERPRISE = 3, 5   # LegacyAuth::Personal, LegacyAuth::Enterprise
 NEW_BITS = (1 << 7) | (1 << 14) | (1 << 15)
-same = changed = 0
+FT_PSK = 1 << 4
+same = changed = ft_psk = 0
 non_enterprise = 0
 for b, n in zip(base, new):
     upper = int(b.split()[0], 16)
@@ -150,10 +154,14 @@ for b, n in zip(base, new):
     changed += 1
     new_auth = int(n.split("auth=")[1].split()[0])
     # Only requests the base refused, carrying a new enterprise bit, may change -- and only to Enterprise.
+    if base_auth == 0 and new_auth == PERSONAL and upper & FT_PSK:
+        ft_psk += 1   # FT-PSK, refused by the base: joined as WPA2-PSK, FT chosen in net80211
+        assert "protos=2 " in n or "protos=3 " in n, f"FT-PSK without RSN: {n}"
+        continue
     assert upper & NEW_BITS, f"changed without a new bit: {b} -> {n}"
     assert base_auth == 0 and new_auth == ENTERPRISE, f"unexpected change: {b} -> {n}"
 
 personal_rows = sum(1 for b in base if " auth=3 " in b or " auth=4 " in b)
 print(f"enterprise_v2_differential: {len(base)} join requests; {same} identical "
       f"({personal_rows} personal/SAE, all identical); {changed} changed, all FT/WPA3-Enterprise "
-      f"requests the base refused, now Enterprise")
+      f"requests the base refused, now Enterprise ({ft_psk} of them FT-PSK requests, now Personal)")

@@ -63,7 +63,11 @@ enum ieee80211_akm {
 	IEEE80211_AKM_SHA256_8021X	= 0x00000004,	/* 11w */
 	IEEE80211_AKM_SHA256_PSK	= 0x00000008,	/* 11w */
 	IEEE80211_AKM_SAE		= 0x00000010,	/* WPA3-Personal */
-	IEEE80211_AKM_8021X_SUITEB_192	= 0x00000020	/* WPA3-Enterprise 192-bit, WCL only (G10) */
+	IEEE80211_AKM_8021X_SUITEB_192	= 0x00000020,	/* WPA3-Enterprise 192-bit, WCL only (G10) */
+	/* 802.11r. Only ieee80211_fastroam.c chooses them: the RSN parser and the WPA
+	 * ioctls never set them, so no other association can end up with one. */
+	IEEE80211_AKM_FT_8021X		= 0x00000040,
+	IEEE80211_AKM_FT_PSK		= 0x00000080
 };
 
 #define IEEE80211_TKIP_HDRLEN	8
@@ -95,13 +99,20 @@ static __inline int
 ieee80211_is_8021x_akm(enum ieee80211_akm akm)
 {
 	return akm == IEEE80211_AKM_8021X ||
+#ifndef USE_APPLE_SUPPLICANT
+	    akm == IEEE80211_AKM_FT_8021X ||
+#endif
 	    akm == IEEE80211_AKM_SHA256_8021X;
 }
 
+/* Also "key descriptor version 3": the FT AKMs use AES-CMAC for the EAPOL-Key MIC. */
 static __inline int
 ieee80211_is_sha256_akm(enum ieee80211_akm akm)
 {
 	return akm == IEEE80211_AKM_SHA256_8021X ||
+#ifndef USE_APPLE_SUPPLICANT
+	    akm == IEEE80211_AKM_FT_8021X || akm == IEEE80211_AKM_FT_PSK ||
+#endif
 	    akm == IEEE80211_AKM_SHA256_PSK || akm == IEEE80211_AKM_SAE;
 }
 

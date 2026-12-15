@@ -1586,7 +1586,7 @@ ieee80211_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni,
 	 * then a confirm.  Nothing here runs unless the -itlwmwpa3 boot
 	 * argument turned WPA3 on for this interface.
 	 */
-	if (ieee80211_node_allow_wpa3(ic, ni) && status == IEEE80211_STATUS_SUCCESS) {
+	if (ieee80211_fr_auth_wanted(ic, ni, seq)) return ieee80211_fr_get_auth(ic, ni); if (ieee80211_node_allow_wpa3(ic, ni) && status == IEEE80211_STATUS_SUCCESS) {
 		if (!ic->ic_sae_pwe_valid ||
 		    (ic->ic_xflags & IEEE80211_F_SAE_PWE) == 0 ||
 		    !ieee80211_sae_auth_current(ic, ni))
@@ -1767,7 +1767,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
-        + 9
+        + 9 + ieee80211_fr_assoc_extra(ic, ni)
 	);
 	if (m == NULL)
 		return NULL;
@@ -1781,10 +1781,10 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		capinfo |= IEEE80211_CAPINFO_SHORT_PREAMBLE;
 	if (ic->ic_caps & IEEE80211_C_SHSLOT)
 		capinfo |= IEEE80211_CAPINFO_SHORT_SLOTTIME;
-	LE_WRITE_2(frm, capinfo); frm += 2;
+	capinfo |= ieee80211_fr_capinfo(ic, ni); LE_WRITE_2(frm, capinfo); frm += 2;
 	LE_WRITE_2(frm, ic->ic_lintval); frm += 2;
 	if (type == IEEE80211_FC0_SUBTYPE_REASSOC_REQ) {
-		IEEE80211_ADDR_COPY(frm, ic->ic_bss->ni_bssid);
+		IEEE80211_ADDR_COPY(frm, ieee80211_fr_current_ap(ic));
 		frm += IEEE80211_ADDR_LEN;
 	}
 	frm = ieee80211_add_ssid(frm, ni->ni_essid, ni->ni_esslen);
@@ -1800,7 +1800,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		}
 		else
 #endif
-		frm = ieee80211_add_rsn(frm, ic, ni);
+		frm = ieee80211_fr_add_rsn(frm, ic, ni);
 	}
 	/*
 	 * SAE-capable APs expect the RSNXE right after the RSN IE.  We only
@@ -1839,7 +1839,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
      * Hotspot mode rejects association requests that omit this IE ("Non-Apple device
      * joining when in hidden mode, rejecting association").
      */
-    {
+    frm = ieee80211_fr_add_caps(frm, ic, ni); {
         static const u_int8_t apple_device_ie[9] = {
             IEEE80211_ELEMID_VENDOR, 7, 0x00, 0x17, 0xf2, 0x0a, 0x00, 0x01, 0x04
         };

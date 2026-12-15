@@ -366,7 +366,7 @@ Overall: **go**. Nothing needs the firmware; the first version runs GCMP-256 and
 - Tests: `tests/suiteb_crypto.cpp` (NIST GCM, IEEE 802.11 GCMP-256/GCMP-128 MPDUs and BIP-GMAC-256/128 vectors,
   RFC 4231 HMAC-SHA-384, PTK/PMKID/Message 2 MIC against Python's hmac, frame and KDE parsing, RSN body);
   `tests/wcl_suiteb.cpp` (AKM-12 detection, malformed elements, PMK lengths, classification);
-  `tests/suiteb_differential.py` (every touched shared file equals 1115ee4 once the G10 lines are undone; each hook
+  `tests/suiteb_differential.py` (every touched shared file equals 286840b (1115ee4 plus fast roaming) once the G10 lines are undone; each hook
   is token-identical without WCL; WCL hooks guarded; the parse helpers give the old answer for all 2048 selectors
   with Suite-B off; 319 032 WCL join requests classify as before except a 48-byte PMK on an AKM-12 network).
   `enterprise_pmf.py`, `enterprise_v2_differential.py` and `enterprise_v2_join_sim.py` run on the pre-G10 source

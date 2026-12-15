@@ -1208,9 +1208,9 @@ ieee80211_node_switch_bss(struct ieee80211com *ic, struct ieee80211_node *ni)
     struct ieee80211_node *curbs, *selbs;
     
     splassert(IPL_NET);
-    
+    ieee80211_fr_note(ic, 0x60);
     if ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0) {
-        free(sba);
+        ieee80211_fr_note(ic, 0x61); free(sba);
         return;
     }
     
@@ -1218,7 +1218,7 @@ ieee80211_node_switch_bss(struct ieee80211com *ic, struct ieee80211_node *ni)
     
     selbs = ieee80211_find_node(ic, sba->sel_macaddr);
     if (selbs == NULL) {
-        free(sba);
+        ieee80211_fr_note(ic, 0x62); free(sba);
         ic->ic_flags &= ~IEEE80211_F_BGSCAN;
         ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
         return;
@@ -1226,7 +1226,7 @@ ieee80211_node_switch_bss(struct ieee80211com *ic, struct ieee80211_node *ni)
     
     curbs = ieee80211_find_node(ic, sba->cur_macaddr);
     if (curbs == NULL) {
-        free(sba);
+        ieee80211_fr_note(ic, 0x63); free(sba);
         ic->ic_flags &= ~IEEE80211_F_BGSCAN;
         ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
         return;
@@ -1547,7 +1547,7 @@ ieee80211_end_scan(struct _ifnet *ifp)
     if (!bgscan && ic->ic_opmode == IEEE80211_M_STA)
         ieee80211_switch_ess(ic);
     
-    selbs = ieee80211_node_choose_bss(ic, bgscan, &curbs);
+    selbs = ieee80211_fr_end_scan(ic, ieee80211_node_choose_bss(ic, bgscan, &curbs), &curbs, bgscan);
     if (bgscan) {
         struct ieee80211_node_switch_bss_arg *arg;
         
@@ -1606,10 +1606,10 @@ ieee80211_end_scan(struct _ifnet *ifp)
          */
         ieee80211_stop_ampdu_tx(ic, ic->ic_bss,
                                 IEEE80211_FC0_SUBTYPE_DEAUTH);
-        if (IEEE80211_SEND_MGMT(ic, ic->ic_bss,
+        if (!ieee80211_fr_roaming(ic) && IEEE80211_SEND_MGMT(ic, ic->ic_bss,
                                 IEEE80211_FC0_SUBTYPE_DEAUTH,
                                 IEEE80211_REASON_AUTH_LEAVE) != 0) {
-            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+            ieee80211_fr_note(ic, 0x5f); ic->ic_flags &= ~IEEE80211_F_BGSCAN;
             free(arg);
             return;
         }
@@ -1625,7 +1625,7 @@ ieee80211_end_scan(struct _ifnet *ifp)
         IEEE80211_ADDR_COPY(arg->sel_macaddr, selbs->ni_macaddr);
         ic->ic_bss->ni_unref_arg = arg;
         ic->ic_bss->ni_unref_arg_size = sizeof(*arg);
-        ic->ic_bss->ni_unref_cb = ieee80211_node_switch_bss;
+        ic->ic_bss->ni_unref_cb = ieee80211_node_switch_bss; ieee80211_fr_switch_armed(ic);
         /* F_BGSCAN flag gets cleared in ieee80211_node_join_bss(). */
         return;
     } else if (selbs == NULL)
@@ -1653,7 +1653,7 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
         ni->ni_rsnprotos = IEEE80211_PROTO_WPA;
     
     /* filter out unsupported AKMPs */
-    ni->ni_rsnakms &= ic->ic_rsnakms;
+    ni->ni_rsnakms &= ic->ic_rsnakms; if (ieee80211_fr_choose(ic, ni)) goto fr_chosen;
     /*
      * Prefer SAE when both ends support it: WPA3-Personal requires MFP and,
      * for the H2E method we implement, a precomputed password token.
@@ -1688,7 +1688,7 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
         }
     }
     
-    /* filter out unsupported pairwise ciphers */
+    fr_chosen: /* filter out unsupported pairwise ciphers */
     ni->ni_rsnciphers &= ic->ic_rsnciphers;
     /* prefer CCMP over TKIP */
     if (ni->ni_rsnciphers & IEEE80211_CIPHER_CCMP)

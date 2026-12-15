@@ -27,7 +27,7 @@ import tempfile
 from g10_strip import REPLACEMENTS, strip
 
 root = Path(__file__).resolve().parents[1]
-BASE = sys.argv[1] if len(sys.argv) > 1 else "1115ee4"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "286840b"
 NET = "itl80211/openbsd/net80211/"
 
 

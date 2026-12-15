@@ -269,7 +269,7 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
     
     if (ieee80211_is_8021x_akm((enum ieee80211_akm)ni->ni_rsnakms)) {
         /* retrieve the PMK for this (AP,PMKID) */
-        pmk = ieee80211_pmksa_find(ic, ni,
+        pmk = ieee80211_fr_pmksa_find(ic, ni,
                                    (pmkid != NULL) ? &pmkid[6] : NULL);
         if (pmk == NULL) {
             DPRINTF(("no PMK available for %s\n",
@@ -294,7 +294,7 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
     arc4random_buf(ic->ic_nonce, EAPOL_KEY_NONCE_LEN);
     
     /* TPTK = CalcPTK(PMK, ANonce, SNonce) */
-    ieee80211_derive_ptk((enum ieee80211_akm)ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
+    ieee80211_fr_derive_ptk(ic, ni, ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
                          ic->ic_myaddr, ni->ni_nonce, ic->ic_nonce, &tptk);
     
     /* We are now expecting a new pairwise key. */
@@ -434,7 +434,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
         return;
     }
     /* TPTK = CalcPTK(PMK, ANonce, SNonce) */
-    ieee80211_derive_ptk((enum ieee80211_akm)ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
+    ieee80211_fr_derive_ptk(ic, ni, ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
                          ic->ic_myaddr, key->nonce, ic->ic_nonce, &tptk);
     
     info = BE_READ_2(key->info);
@@ -549,8 +549,8 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
      * Check that first WPA/RSN IE is identical to the one received in
      * the beacon or probe response frame.
      */
-    if (ni->ni_rsnie == NULL || rsnie1[1] != ni->ni_rsnie[1] ||
-        memcmp(rsnie1, ni->ni_rsnie, 2 + rsnie1[1]) != 0) {
+    if (ieee80211_fr_rsnie_mismatch(ic, ni, rsnie1, ni->ni_rsnie == NULL || rsnie1[1] != ni->ni_rsnie[1] ||
+        memcmp(rsnie1, ni->ni_rsnie, 2 + rsnie1[1]) != 0)) {
         reason = IEEE80211_REASON_RSN_DIFFERENT_IE;
         goto deauth;
     }

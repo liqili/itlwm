@@ -33,6 +33,9 @@ public:
     bool allocate(uint32_t size, uint32_t alignment, ItlDmaBuffer &buffer);
     void deallocate(ItlDmaBuffer &buffer);
     void deferRecycling();
+#ifdef AIRPORT_VTD
+    void retireFrees(bool on);
+#endif
     void reclaim();
     void destroy();
 
@@ -66,6 +69,9 @@ private:
     uint32_t failures;
     bool opened;
     bool recyclingDeferred;
+#ifdef AIRPORT_VTD
+    bool retiring;
+#endif
 };
 
 #endif

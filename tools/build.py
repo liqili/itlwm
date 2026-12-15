@@ -58,7 +58,8 @@ TARGETS={
 V2_ONLY=['AirportItlwm/AirportItlwmV2.cpp','AirportItlwm/AirportItlwmEthernetInterface.cpp','AirportItlwm/AirportItlwmSkywalkInterface.cpp',
          'AirportItlwm/IOPCIEDeviceWrapper.cpp','AirportItlwm/WCL/WCL.cpp',
          # WPA3-Enterprise 192-bit (plan G10): WCL only, empty elsewhere; kept out of V1 so Ventura's kext is unchanged.
-         'itl80211/openbsd/net80211/ieee80211_suiteb.c']
+         'itl80211/openbsd/net80211/ieee80211_suiteb.c',
+         'itl80211/openbsd/net80211/ieee80211_fastroam.c']   # 802.11r/k/v: not with Apple's supplicant (Ventura)
 V1_ONLY=['AirportItlwm/AirportItlwm.cpp','AirportItlwm/AirportItlwmInterface.cpp','AirportItlwm/AirportSTAIOCTL.cpp',
          'AirportItlwm/AirportVirtualIOCTL.cpp','AirportItlwm/AirportAWDL.cpp',
          'AirportItlwm/AirportAWDLLegacy.cpp']   # AirDrop on Ventura; empty on the older V1 targets

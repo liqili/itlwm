@@ -538,6 +538,7 @@ private:
     // Publishes the BSSID that was captured while the network was still being
     // scanned, for a join request that did not name one.
     void publishEarlyBssid();
+    void adoptRoamedBss();
     uint8_t earlyBssid[6] = {};
     bool earlyBssidPending = false;
     // The name of a network that hides it, learned from a directed scan that
