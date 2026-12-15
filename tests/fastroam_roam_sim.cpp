@@ -10,9 +10,10 @@
 // is a model, not those files. The access points derive their keys on their own (FastRoam.hpp's
 // derivations on CommonCrypto) and check every MIC and name the station sends.
 //
-// Scenarios: a clean roam (RSSI and 802.11v), the card failing the RUN -> AUTH change (the firmware
-// restart path), a SCAN request overtaking the pending AUTH change, an AP that never answers the FT
-// authentication, and a rejected reassociation. Each checks the counters and the state trail that the
+// Scenarios: a clean roam (RSSI and 802.11v), a roam started by weak signal on a join that named its
+// BSSID (as every macOS join does) and staying put when nothing is better, the card failing the
+// RUN -> AUTH change (the firmware restart path), a SCAN request overtaking the pending AUTH change, an
+// AP that never answers the FT authentication, and a rejected reassociation. Each checks the counters and the state trail that the
 // hardware build publishes, so a trail read from the X1C8 can be matched against them.
 //
 // Built by tests/fastroam_roam_sim.py (stub kernel headers, ASan/UBSan).
@@ -79,7 +80,9 @@ enum { RSNA_SUPP_INITIALIZE, RSNA_SUPP_PTKSTART, RSNA_SUPP_PTKNEGOTIATING, RNSA_
 enum : unsigned {
     IEEE80211_F_RSNON = 1 << 0, IEEE80211_F_PSK = 1 << 1, IEEE80211_F_BGSCAN = 1 << 2,
     IEEE80211_F_DISABLE_BG_AUTO_CONNECT = 1 << 3, IEEE80211_F_MFPR = 1 << 4, IEEE80211_F_PBAR = 1 << 5,
+    IEEE80211_F_DESBSSID = 1 << 6,
 };
+enum { IEEE80211_BGSCAN_FAIL_MAX = 360 };
 enum : unsigned { IEEE80211_F_TX_MGMT_ONLY = 1 << 0 };
 enum : unsigned { IEEE80211_C_MFP = 1 << 0 };
 enum : unsigned {
@@ -141,6 +144,11 @@ struct ieee80211com {
     int (*ic_set_key)(ieee80211com *, ieee80211_node *, ieee80211_key *);
     void (*ic_delete_key)(ieee80211com *, ieee80211_node *, ieee80211_key *);
     int (*ic_newstate)(ieee80211com *, ieee80211_state, int);
+    uint8_t ic_des_bssid[6];
+    int ic_bgscan_fail;
+    int (*ic_node_checkrssi)(ieee80211com *, const ieee80211_node *);
+    int (*ic_bgscan_start)(ieee80211com *);
+    struct CTimeout *ic_bgscan_timeout;
 };
 #define RB_FOREACH(x, name, head) \
     for (size_t rb_i = 0; rb_i < (*(head))->size() && (((x) = (**(head))[rb_i]), true); ++rb_i)
@@ -267,6 +275,7 @@ static void ieee80211_new_state(ieee80211com *ic, ieee80211_state nstate, int mg
 
 // sys/timeout.h: a timeout only records that it is pending; fireTimeout() runs it.
 struct CTimeout { void (*fn)(void *); void *arg; bool pending; int msec; };
+static int timeout_pending(CTimeout **t) { return *t && (*t)->pending; }
 static void timeout_set(CTimeout **t, void (*fn)(void *), void *arg) { if (!*t) *t = new CTimeout(); **t = {fn, arg, false, 0}; }
 static int timeout_add_msec(CTimeout **t, int msec) { (*t)->pending = true; (*t)->msec = msec; return 1; }
 static int splnet() { return 0; }
@@ -357,6 +366,10 @@ static ieee80211_node *findNode(const uint8_t *mac)
     return nullptr;
 }
 static int setKey(ieee80211com *, ieee80211_node *, ieee80211_key *) { return 0; }
+// ieee80211_node_checkrssi on iwx (ic_max_rssi 67, 5 GHz ratio 40%): at least -73 dBm is strong enough.
+static int checkRssi(ieee80211com *, const ieee80211_node *ni) { return ni->ni_rssi * 100 / 67 >= 40; }
+static int bgscanStart(ieee80211com *) { return 0; }
+static void bgscanTimeout(void *arg) { ieee80211_begin_bgscan(&((ieee80211com *)arg)->ic_if); }
 static void deleteKey(ieee80211com *, ieee80211_node *, ieee80211_key *k) { memset(k, 0, sizeof(*k)); }
 
 static void stationRxAuth(SimAp &ap, uint16_t alg, uint16_t seq, uint16_t status, const uint8_t *ies, size_t n);
@@ -745,7 +758,8 @@ static void switchBss()
 
 void ieee80211_node_switch_bss(ieee80211com *, ieee80211_node *) { switchBss(); }
 
-// ieee80211_end_scan (node.c): the strongest BSS of the network is chosen.
+// ieee80211_end_scan (node.c): the strongest BSS of the network is chosen; on a join that named its
+// BSSID (IEEE80211_F_DESBSSID, every macOS join) ieee80211_match_bss lets only that one through.
 static void endScan(bool bgscan)
 {
     ieee80211com *ic = &W->ic;
@@ -753,6 +767,8 @@ static void endScan(bool bgscan)
     ieee80211_node *selbs = nullptr, *curbs = nullptr;
     for (ieee80211_node *n : W->tree) {
         if (bgscan && IEEE80211_ADDR_EQ(n->ni_macaddr, ic->ic_bss->ni_macaddr)) curbs = n;
+        if ((ic->ic_flags & IEEE80211_F_DESBSSID) && !IEEE80211_ADDR_EQ(n->ni_bssid, ic->ic_des_bssid))
+            continue;
         if (!selbs || n->ni_rssi > selbs->ni_rssi) selbs = n;
     }
     selbs = ieee80211_fr_end_scan(ic, selbs, &curbs, bgscan);
@@ -760,7 +776,12 @@ static void endScan(bool bgscan)
         ic->ic_flags &= ~IEEE80211_F_DISABLE_BG_AUTO_CONNECT;
         if (!roamscan) { ic->ic_flags &= ~IEEE80211_F_BGSCAN; return; }
         if (!selbs || !curbs) { ic->ic_flags &= ~IEEE80211_F_BGSCAN; return; }
-        if (selbs == curbs) { ic->ic_flags &= ~IEEE80211_F_BGSCAN; return; }
+        if (selbs == curbs) {                            // nothing better: the next scan waits longer
+            if (ic->ic_bgscan_fail < IEEE80211_BGSCAN_FAIL_MAX) ic->ic_bgscan_fail++;
+            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+            return;
+        }
+        ic->ic_bgscan_fail = 0;
         if (!ieee80211_fr_roaming(ic))                   // an FT roam leaves the old AP untold
             IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
         ic->ic_xflags |= IEEE80211_F_TX_MGMT_ONLY;
@@ -926,6 +947,9 @@ static void setup(World &w)
     ic.ic_set_key = setKey;
     ic.ic_delete_key = deleteKey;
     ic.ic_newstate = iwxNewstate;
+    ic.ic_node_checkrssi = checkRssi;
+    ic.ic_bgscan_start = bgscanStart;
+    timeout_set(&ic.ic_bgscan_timeout, bgscanTimeout, &ic);
     ic.ic_state = IEEE80211_S_SCAN;
     w.nsNstate = IEEE80211_S_SCAN;
     makeAp(w.ap[0], "A", 1, 36, 60);
@@ -939,15 +963,40 @@ static void setup(World &w)
     assert(num("nrRequests") == 1);
     w.ic.ic_des_esslen = kSsidLength;                    // macOS joined the network ...
     IEEE80211_ADDR_COPY(w.joinBssid, w.ap[0].bssid);     // ... on A
+    IEEE80211_ADDR_COPY(w.ic.ic_des_bssid, w.ap[0].bssid);   // and named A (WCL.cpp startWCLJoin)
+    w.ic.ic_flags |= IEEE80211_F_DESBSSID;
     w.macJoined = true;
     assert(macosHappy());
     w.sent.clear();
 }
 
+// An AP's signal as the scan table and, while it is ic_bss, every frame from it record it (input.c).
+static void setRssi(World &w, int ap, uint8_t rssi)
+{
+    w.ap[ap].node->ni_rssi = rssi;
+    if (IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[ap].bssid)) w.ic.ic_bss->ni_rssi = rssi;
+}
 static void moveAway(World &w)
 {
-    w.ap[0].node->ni_rssi = 20;                          // walking: A weak, B strong
-    w.ap[1].node->ni_rssi = 70;
+    setRssi(w, 0, 20);                                   // walking: A weak (-80 dBm), B strong (-30)
+    setRssi(w, 1, 70);
+}
+// A beacon from ic_bss (ieee80211_recv_probe_resp -> ieee80211_fr_beacon). On a join that named its
+// BSSID, ieee80211_input.c never arms the background scan timeout; fastroam.c does when ic_bss is weak.
+// Returns whether this beacon armed it (the timeout is cleared first, as input.c does on good signal).
+static bool beaconArmsBgscan(World &w)
+{
+    ieee80211com *ic = &w.ic;
+    ic->ic_bgscan_timeout->pending = false;
+    ieee80211_fr_beacon(ic, ic->ic_bss);
+    return ic->ic_bgscan_timeout->pending;
+}
+// The armed timeout runs: ieee80211_begin_bgscan.
+static void bgscanFires(World &w)
+{
+    assert(w.ic.ic_bgscan_timeout && w.ic.ic_bgscan_timeout->pending);
+    fireTimeout(w.ic.ic_bgscan_timeout);
+    assert(w.ic.ic_flags & IEEE80211_F_BGSCAN);
 }
 // A background scan that ends now (the driver's bgscan done -> ieee80211_end_scan).
 static void bgscanEnds(World &w)
@@ -960,6 +1009,8 @@ static void cleanup(World &w)
 {
     for (ieee80211_node *n : w.tree) delete n;
     w.tree.clear();
+    delete w.ic.ic_bgscan_timeout;
+    w.ic.ic_bgscan_timeout = nullptr;
 }
 static void show(const char *name, World &w)
 {
@@ -1017,7 +1068,8 @@ static void clean(bool btm)
     assert(!memcmp(w.ic.ic_bss->ni_pairwise_key.k_key, w.ap[1].ptk + 32, 16));
     show(btm ? "802.11v request -> FT roam" : "RSSI bgscan -> FT roam", w);
     // And back to A later: the second roam uses the same R0 (no new initial association).
-    w.ap[0].node->ni_rssi = 80;
+    setRssi(w, 0, 80);
+    setRssi(w, 1, 20);
     bgscanEnds(w);
     switchBss();
     drain();
@@ -1041,12 +1093,13 @@ static void cardFailsAuth()
     assert(num("authSent") == 0 && num("aborts") == 0 && num("phase") == 1);   // still pending, as on hardware
     show("card fails RUN->AUTH (before the next scan)", w);
     // The restart's scan ends: the stale roam is ended (6, phase 1), and the rejoin is an FT initial
-    // association to the strongest AP, with open authentication and a full 4-way handshake.
+    // association, with open authentication and a full 4-way handshake, to the AP macOS named (A: the
+    // join's BSSID still holds, so ieee80211_match_bss passes no other).
     endScan(false);
     drain();
     assert(num("aborts") == 1 && num("lastAbort") == 6 && num("lastAbortPhase") == 1);
     assert(field("trail") == "51,60,c2,01" && num("lastAbortState") == 0x01);
-    assert(w.ic.ic_state == IEEE80211_S_RUN && w.linkUp && w.ap[1].openAuths == 1 && w.ap[1].assocs == 1);
+    assert(w.ic.ic_state == IEEE80211_S_RUN && w.linkUp && w.ap[0].openAuths == 2 && w.ap[0].assocs == 2);
     show("card fails RUN->AUTH (after the rescan)", w);
     cleanup(w);
 }
@@ -1236,11 +1289,122 @@ static void deauthNoRoam()
     cleanup(w);
 }
 
+// The X1C8 walk at 23:40 (v2.4.0): RSSI fell from -54 to -83 dBm, the APs sent no 802.11v request,
+// and the link died by beacon loss with roams=0. The join named A's BSSID, and input.c armed the
+// background scan only without one. Now a weak A starts the scan and the FT neighbour is chosen.
+static void weakSignalRoams()
+{
+    World w;
+    setup(w);
+    moveAway(w);
+    fr_cfg.weakRoam = false;                             // v2.4.0 (or -itlnoweakroam): the walk at 23:40
+    assert(!beaconArmsBgscan(w));
+    fr_cfg.weakRoam = true;
+    assert(beaconArmsBgscan(w) && w.ic.ic_bgscan_timeout->msec == 500);
+    bgscanFires(w);
+    endScan(true);
+    assert(num("weakScans") == 1 && num("weakRoams") == 1 && num("roams") == 1 && num("btmRequests") == 0);
+    assert(w.switchArmed && w.ap[0].deauths == 0);
+    switchBss();
+    drain();
+    beacon(w.ap[1]);
+    assert(num("roamsDone") == 1 && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[1].bssid));
+    assert(macosHappy() && w.ap[1].ftAuths == 1 && w.ap[1].assocs == 0 && field("trail") == "51,60,42,65,23");
+    assert(!beaconArmsBgscan(w));                         // B is strong: no more scans
+    show("weak signal, no 802.11v -> FT roam", w);
+    // Walking back: B weak, A only 4 dB stronger. A is the BSSID macOS named, but that is no reason to
+    // go back; under the 8 dB margin the station stays (and the next scan waits longer).
+    setRssi(w, 1, 20);
+    setRssi(w, 0, 24);
+    assert(beaconArmsBgscan(w));
+    bgscanFires(w);
+    endScan(true);
+    assert(num("weakScans") == 2 && num("weakRoams") == 1 && num("roams") == 1 && !w.switchArmed);
+    assert(w.ic.ic_bgscan_fail == 1 && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[1].bssid));
+    // A clearly stronger: back to A by FT, the same R0.
+    setRssi(w, 0, 60);
+    assert(beaconArmsBgscan(w) && w.ic.ic_bgscan_timeout->msec == 1000);   // one scan found nothing
+    bgscanFires(w);
+    endScan(true);
+    switchBss();
+    drain();
+    beacon(w.ap[0]);
+    assert(num("weakRoams") == 2 && num("roamsDone") == 2 && w.ic.ic_bgscan_fail == 0 && macosHappy());
+    assert(w.ap[0].ftAuths == 1 && w.ap[0].assocs == 1);
+    show("... and back when the first AP is 8 dB better", w);
+    cleanup(w);
+}
+
+// Weak, and no other AP is better: the station stays, and the scans back off to at most about 10 s
+// apart (net80211 alone lets them grow to 3 minutes, too slow for a walk).
+static void weakNothingBetter()
+{
+    World w;
+    setup(w);
+    setRssi(w, 0, 20);                                   // A -80 dBm
+    setRssi(w, 1, 15);                                   // B -85 dBm, under the -75 floor too
+    for (int scan = 1; scan <= 3; ++scan) {
+        assert(beaconArmsBgscan(w) && w.ic.ic_bgscan_timeout->msec == 500 * scan);
+        bgscanFires(w);
+        endScan(true);
+        assert(num("weakScans") == unsigned(scan) && num("weakRoams") == 0 && num("roams") == 0);
+        assert(!w.switchArmed && w.ic.ic_bgscan_fail == scan && w.ic.ic_state == IEEE80211_S_RUN);
+    }
+    w.ic.ic_bgscan_fail = 300;
+    assert(beaconArmsBgscan(w) && w.ic.ic_bgscan_fail == 10 && w.ic.ic_bgscan_timeout->msec == 5500);
+    // -itlnoweakroam: never started here.
+    fr_cfg.weakRoam = false;
+    assert(!beaconArmsBgscan(w));
+    fr_cfg.weakRoam = true;
+    // No BSSID named (not a macOS join): input.c arms it as before, fastroam.c leaves it alone.
+    w.ic.ic_flags &= ~IEEE80211_F_DESBSSID;
+    assert(!beaconArmsBgscan(w));
+    w.ic.ic_flags |= IEEE80211_F_DESBSSID;
+    // Not an FT session (a plain PSK join): left alone too.
+    w.ic.ic_bss->ni_rsnakms = IEEE80211_AKM_PSK;
+    assert(!beaconArmsBgscan(w));
+    show("weak, nothing better: stays, scans <= ~10 s apart", w);
+    cleanup(w);
+}
+
+// chooseWeakRoamTarget on its own: the margin, the floor, the current AP never chosen.
+static void weakTargetRule()
+{
+    Bss b[3];
+    const uint8_t cur[6] = {1, 1, 1, 1, 1, 1};
+    memcpy(b[0].bssid, cur, 6); b[0].rssi = -40;
+    b[1].bssid[0] = 2; b[1].rssi = -71;
+    b[2].bssid[0] = 3; b[2].rssi = -74;
+    assert(chooseWeakRoamTarget(b, 3, cur, -80) == 1);   // -71 is 9 dB better
+    assert(chooseWeakRoamTarget(b, 3, cur, -78) == -1);  // -71 is only 7 dB better
+    b[1].rssi = -60;
+    assert(chooseWeakRoamTarget(b, 3, cur, -78) == 1);
+    b[1].rssi = -77; b[2].rssi = -76;
+    assert(chooseWeakRoamTarget(b, 3, cur, -95) == -1);  // 18 dB better but under -75
+    assert(chooseWeakRoamTarget(b, 1, cur, -95) == -1);
+    printf("  weak-signal target: 8 dB margin, -75 dBm floor, never the current AP\n");
+}
+
 // fr_load_config's rule (docs/BOOT-FLAGS.md, as AirDrop's flags): the tested set on by default, each
 // part's own flag still read, -itlno<part> and -itlfastroamoff off, -itlfastroamnodefaults the old rule.
 static void bootArgs()
 {
     struct Case { std::vector<const char *> args; bool ft, rrm, wnm, ft8021x, forced; const char *rule; };
+    // -itlnoweakroam turns off the weak-signal scan only; it follows FT otherwise.
+    struct Weak { std::vector<const char *> args; bool weakRoam; };
+    const Weak weak[] = {
+        {{}, true}, {{"-itlnoweakroam"}, false}, {{"-itlnoft"}, false}, {{"-itlfastroamoff"}, false},
+        {{"-itlfastroamnodefaults"}, false}, {{"-itlfastroamnodefaults", "-itlft"}, true},
+        {{"-itlfastroamnodefaults", "-itlft", "-itlnoweakroam"}, false},
+    };
+    for (const Weak &c : weak) {
+        std::vector<const char *> args = c.args;
+        args.push_back(nullptr);
+        gBootArgs = args.data();
+        fr_cfg = {};
+        fr_load_config();
+        assert(fr_cfg.weakRoam == c.weakRoam);
+    }
     const Case cases[] = {
         {{}, true, true, true, false, false, "defaults"},
         {{"-itlfastroam"}, true, true, true, false, false, "defaults"},
@@ -1292,6 +1456,9 @@ int main(int argc, char **argv)
     oldApDeauths();
     staysJoinedAfterRoam();
     deauthNoRoam();
+    weakTargetRule();
+    weakSignalRoams();
+    weakNothingBetter();
     printf("fastroam_roam_sim: ok\n");
     return 0;
 }

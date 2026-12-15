@@ -97,6 +97,7 @@ static struct {
 	bool loaded, ft, rrm, wnm;
 	bool ft8021x;		/* FT-802.1X, once macOS has handed over a 64-byte MSK */
 	bool ft8021xForced;	/* -itlfastroamnodefaults -itlft8021x: FT-802.1X from the first join */
+	bool weakRoam;		/* FT roam on weak signal, not only on an 802.11v request (-itlnoweakroam off) */
 	const char *rule;	/* "defaults", "nodefaults" or "off", for ItlwmFastRoam */
 } fr_cfg;
 
@@ -125,6 +126,7 @@ static struct {
 	uint32_t ftInitial, ftInitialFailed, ftRoams, ftRoamsDone, ftAuthFailed, ftReassocFailed;
 	uint32_t ftBlocked, rmBeaconReports, rmLinkReports, rmNeighborRequests, rmNeighborReports;
 	uint32_t btmRequests, btmAccepted, btmRejected;
+	uint32_t weakScans, weakRoams;	/* roam scans weak signal started, and the FT roams they chose */
 	uint8_t lastBtmStatus;
 	/* Where a roam stops (hardware diagnosis): FT auth frames sent, FT auth responses seen and
 	 * ignored (with the reason bits of the last one), reassociation requests sent, and aborts
@@ -183,6 +185,7 @@ fr_load_config(void)
 	const bool ft8021xFlag = fr_flag("-itlft8021x");
 	fr_cfg.ft8021x = fr_cfg.ft && (defaults ? ft8021xFlag : true);
 	fr_cfg.ft8021xForced = fr_cfg.ft && !defaults && ft8021xFlag;
+	fr_cfg.weakRoam = fr_cfg.ft && !fr_flag("-itlnoweakroam");
 	fr_cfg.rule = off ? "off" : defaults ? "defaults" : "nodefaults";
 	fr_cfg.loaded = true;
 }
@@ -750,6 +753,40 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 		fr_btm_pending = false;
 	}
 
+	/*
+	 * A scan weak signal started on a macOS join (fr_weak_arm). The join named its BSSID, so
+	 * ieee80211_node_choose_bss offers only that AP: the target is chosen here, among the FT neighbours
+	 * of this mobility domain, or the station stays (selbs = curbs: no switch, and the next scan waits
+	 * longer). Never the joined BSSID just because macOS named it.
+	 */
+	if (!fr_btm_pending && roamscan && curbs != NULL && fr_cfg.weakRoam &&
+	    (ic->ic_flags & IEEE80211_F_DESBSSID) && fr_ft_node(ic, ic->ic_bss) &&
+	    !(*ic->ic_node_checkrssi)(ic, curbs)) {
+		static Bss list[48];
+		static struct ieee80211_node *nodes[48];
+		const size_t all = fr_collect(ic, list, nodes, 48, true);
+		size_t count = 0;
+		for (size_t i = 0; i < all; i++) {
+			Mde mde;
+			struct ieee80211_node *ni = nodes[i];
+			if (ni == curbs || !fr_node_mde(ni, mde) ||
+			    !fr_session.canRoamTo(mde, ni->ni_essid, ni->ni_esslen) ||
+			    !(rsneFtAkms(ni->ni_rsnie) & (fr_session.akm == kAkmFt8021x ? 1u : 2u)) ||
+			    (fr_blocked && IEEE80211_ADDR_EQ(fr_blocked_bssid, ni->ni_bssid)))
+				continue;
+			list[count] = list[i];
+			nodes[count++] = ni;
+		}
+		const int currentRssi = curbs->ni_rssi > 100 ? 0 : (int)curbs->ni_rssi - 100;
+		const int t = chooseWeakRoamTarget(list, count, curbs->ni_bssid, currentRssi);
+		fr_stats.weakScans++;
+		XYLog("%s: weak signal %d dBm, %zu FT neighbours heard, %s\n", __FUNCTION__, currentRssi, count,
+		    t >= 0 ? ether_sprintf(nodes[t]->ni_bssid) : "staying");
+		selbs = t >= 0 ? nodes[t] : curbs;
+		if (t >= 0)
+			fr_stats.weakRoams++;
+	}
+
 	/* An FT roam inside the mobility domain. */
 	Mde mde;
 	if (roamscan && selbs != NULL && curbs != NULL && selbs != curbs && fr_ft_node(ic, ic->ic_bss) &&
@@ -766,6 +803,29 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 		    ether_sprintf(selbs->ni_bssid));
 	}
 	return selbs;
+}
+
+/* Scans that find nothing better back off 500 ms more each time; this keeps a walk within about 10 s. */
+#define FR_WEAK_ROAM_FAIL_CAP	10
+
+/*
+ * A beacon from a weak ic_bss: start the background roam scan that ieee80211_input.c leaves off once
+ * the join named a BSSID. macOS joins always do (WCL sets IEEE80211_F_DESBSSID), so without this the
+ * station roamed only when the AP sent an 802.11v request (X1C8, 2026-12-15 23:40: -83 dBm, no roam,
+ * beacon loss). The same timeout input.c arms for other joins, and cancels on any frame once the
+ * signal is good again.
+ */
+static void
+fr_weak_arm(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+	if (!fr_cfg.weakRoam || ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN ||
+	    ni != ic->ic_bss || !(ic->ic_flags & IEEE80211_F_DESBSSID) || ic->ic_bgscan_start == NULL ||
+	    (ic->ic_flags & IEEE80211_F_BGSCAN) || fr_session.phase != Session::Idle || !fr_ft_node(ic, ni) ||
+	    timeout_pending(&ic->ic_bgscan_timeout) || (*ic->ic_node_checkrssi)(ic, ni))
+		return;
+	if (ic->ic_bgscan_fail > FR_WEAK_ROAM_FAIL_CAP)
+		ic->ic_bgscan_fail = FR_WEAK_ROAM_FAIL_CAP;
+	timeout_add_msec(&ic->ic_bgscan_timeout, 500 * (ic->ic_bgscan_fail + 1));
 }
 
 /* ---------------------------------------------------------------- action frames */
@@ -844,8 +904,9 @@ ieee80211_fr_action(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni
 void
 ieee80211_fr_beacon(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
-	/* Ask for the neighbour report once the link is up. */
 	fr_load_config();
+	fr_weak_arm(ic, ni);
+	/* Ask for the neighbour report once the link is up. */
 	if (fr_nr_sent || ic->ic_state != IEEE80211_S_RUN || ni != ic->ic_bss || !ni->ni_port_valid)
 		return;
 	size_t length;
@@ -1008,13 +1069,13 @@ ieee80211_fr_describe(char *buf, size_t size)
 	for (uint8_t i = 0; i < fr_trail_n; i++)
 		snprintf(trail + 3 * i, sizeof(trail) - 3 * i, "%02x%s", fr_trail[i], i + 1 < fr_trail_n ? "," : "");
 	int n = snprintf(buf, size,
-	    "ft=%d rrm=%d wnm=%d ft8021x=%d rule=%s session=%s akm=%u mdid=%02x%02x r0=%d phase=%d "
+	    "ft=%d rrm=%d wnm=%d weakroam=%d ft8021x=%d rule=%s session=%s akm=%u mdid=%02x%02x r0=%d phase=%d "
 	    "initial=%u initialFailed=%u roams=%u roamsDone=%u authFailed=%u reassocFailed=%u blocked=%u "
 	    "beaconReports=%u linkReports=%u nrRequests=%u nrReports=%u neighbors=%zu "
-	    "btmRequests=%u btmAccepted=%u btmRejected=%u lastBtmStatus=%u "
+	    "btmRequests=%u btmAccepted=%u btmRejected=%u lastBtmStatus=%u weakScans=%u weakRoams=%u "
 	    "authSent=%u authRx=%u authIgnored=%u lastIgnore=0x%02x reassocSent=%u aborts=%u "
 	    "lastAbort=%u lastAbortPhase=%u lastAbortState=0x%02x trail=%s",
-	    fr_cfg.ft, fr_cfg.rrm, fr_cfg.wnm, fr_cfg.ft8021x && (fr_msk64_seen || fr_cfg.ft8021xForced),
+	    fr_cfg.ft, fr_cfg.rrm, fr_cfg.wnm, fr_cfg.weakRoam, fr_cfg.ft8021x && (fr_msk64_seen || fr_cfg.ft8021xForced),
 	    fr_cfg.rule ? fr_cfg.rule : "unread",
 	    fr_session.active ? "on" : "off", fr_session.akm, fr_session.mde.mdid[0], fr_session.mde.mdid[1],
 	    fr_session.haveR0, fr_session.phase,
@@ -1022,7 +1083,7 @@ ieee80211_fr_describe(char *buf, size_t size)
 	    fr_stats.ftAuthFailed, fr_stats.ftReassocFailed, fr_stats.ftBlocked,
 	    fr_stats.rmBeaconReports, fr_stats.rmLinkReports, fr_stats.rmNeighborRequests,
 	    fr_stats.rmNeighborReports, fr_neighbor_count, fr_stats.btmRequests, fr_stats.btmAccepted,
-	    fr_stats.btmRejected, fr_stats.lastBtmStatus,
+	    fr_stats.btmRejected, fr_stats.lastBtmStatus, fr_stats.weakScans, fr_stats.weakRoams,
 	    fr_stats.ftAuthSent, fr_stats.ftAuthRx, fr_stats.ftAuthIgnored, fr_stats.lastIgnore,
 	    fr_stats.ftReassocSent, fr_stats.ftAborts, fr_stats.lastAbort, fr_stats.lastAbortPhase,
 	    fr_stats.lastAbortState, trail);
