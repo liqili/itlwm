@@ -6,7 +6,8 @@ name: Release
 #   - push a tag that starts with v, e.g. `git tag v2.4.1 && git push origin v2.4.1`
 #   - Actions -> Release -> Run workflow, and type a tag (created on the chosen branch's tip if it doesn't exist yet)
 #
-# Each zip holds one kext for one macOS version: load only the one that matches the Mac. Tahoe, Sequoia and Sonoma
+# Each zip holds the kext for one macOS version (load only the one that matches the Mac); Tahoe, Sequoia, Sonoma 14.4
+# and Ventura also carry BTLEAdvFixup.kext, AirDrop's Bluetooth side, built against Lilu's SDK. Tahoe, Sequoia and Sonoma
 # carry AirDrop and WPA2/WPA3-Enterprise; the older ones are upstream's targets. Every kext carries all cards'
 # firmware. main.yml's alpha prerelease on every master push is unchanged.
 #
@@ -36,6 +37,8 @@ concurrency:
 
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  # BTLEAdvFixup builds against the Lilu SDK, which only Lilu's DEBUG release carries (as in airdrop-branch.yml).
+  LILU_VERSION: '1.7.2'
 
 jobs:
 
@@ -57,11 +60,11 @@ jobs:
       fail-fast: true
       matrix:
         include:
-        - { target: tahoe,      name: Tahoe,      kext: AirportItlwm }  # macOS 26
-        - { target: sequoia,    name: Sequoia,    kext: AirportItlwm }  # macOS 15
-        - { target: sonoma,     name: Sonoma14.4, kext: AirportItlwm }  # macOS 14.4 and later
+        - { target: tahoe,      name: Tahoe,      kext: AirportItlwm, btleadv: true }  # macOS 26
+        - { target: sequoia,    name: Sequoia,    kext: AirportItlwm, btleadv: true }  # macOS 15
+        - { target: sonoma,     name: Sonoma14.4, kext: AirportItlwm, btleadv: true }  # macOS 14.4 and later
         - { target: sonoma14.0, name: Sonoma14.0, kext: AirportItlwm }  # macOS 14.0 to 14.3
-        - { target: ventura,    name: Ventura,    kext: AirportItlwm }  # macOS 13
+        - { target: ventura,    name: Ventura,    kext: AirportItlwm, btleadv: true }  # macOS 13
         - { target: monterey,   name: Monterey,   kext: AirportItlwm }  # macOS 12
         - { target: bigsur,     name: BigSur,     kext: AirportItlwm }  # macOS 11
         - { target: catalina,   name: Catalina,   kext: AirportItlwm }  # macOS 10.15
@@ -77,13 +80,34 @@ jobs:
     - name: Build
       run: python3 tools/build.py --target "${{ matrix.target }}" --out "build/${{ matrix.target }}"
 
+    - name: Install the Lilu SDK
+      if: matrix.btleadv
+      run: |
+        # tools/build_btleadv.py wants one folder holding MacKernelSDK and the DEBUG Lilu.kext.
+        mkdir -p build/btleadv-tree
+        ln -s "$PWD/MacKernelSDK" build/btleadv-tree/MacKernelSDK
+        curl -fsSL -o build/Lilu-DEBUG.zip \
+          "https://github.com/acidanthera/Lilu/releases/download/${LILU_VERSION}/Lilu-${LILU_VERSION}-DEBUG.zip"
+        unzip -q build/Lilu-DEBUG.zip -d build/btleadv-tree
+        test -f build/btleadv-tree/Lilu.kext/Contents/Resources/Library/plugin_start.cpp || {
+          echo "Lilu ${LILU_VERSION} DEBUG has no SDK in Contents/Resources"; exit 1; }
+
+    - name: Build BTLEAdvFixup.kext (AirDrop's Bluetooth side)
+      if: matrix.btleadv
+      run: |
+        python3 tools/build_btleadv.py --target "${{ matrix.target }}" --out "build/btleadv-${{ matrix.target }}" \
+          --tree build/btleadv-tree
+        cp -R "build/btleadv-${{ matrix.target }}/BTLEAdvFixup.kext" "build/${{ matrix.target }}/"
+
     - name: Zip
       run: |
         kext="build/${{ matrix.target }}/${{ matrix.kext }}.kext"
         test -d "$kext"
         mkdir -p dist
         zip_name="${{ matrix.kext }}-${{ matrix.name }}-${TAG}.zip"
-        (cd "build/${{ matrix.target }}" && zip -qry "$GITHUB_WORKSPACE/dist/$zip_name" "${{ matrix.kext }}.kext")
+        kexts=("${{ matrix.kext }}.kext")
+        [ -d "build/${{ matrix.target }}/BTLEAdvFixup.kext" ] && kexts+=(BTLEAdvFixup.kext)
+        (cd "build/${{ matrix.target }}" && zip -qry "$GITHUB_WORKSPACE/dist/$zip_name" "${kexts[@]}")
         (cd dist && shasum -a 256 "$zip_name" > "$zip_name.sha256")
 
     - uses: actions/upload-artifact@v4
@@ -128,7 +152,10 @@ jobs:
           echo "| 10.13 High Sierra | \`AirportItlwm-HighSierra-${TAG}.zip\` |"
           echo "| Any, with HeliPort | \`itlwm-HeliPort-${TAG}.zip\` |"
           echo
-          echo "Boot flags: docs/BOOT-FLAGS.md. Fast roaming (off by default): docs/FAST-ROAMING.md."
+          echo "The Tahoe, Sequoia, Sonoma 14.4 and Ventura zips also hold BTLEAdvFixup.kext, AirDrop's Bluetooth side:"
+          echo "load it after Lilu and add \`-btleadv\` to boot-args (docs/AIRDROP.md). Leave it out if you don't want AirDrop."
+          echo
+          echo "Boot flags: docs/BOOT-FLAGS.md. Fast roaming (on by default, -itlfastroamoff turns it off): docs/FAST-ROAMING.md."
           echo
           # The previous release tag, skipping main.yml's rolling alpha/beta ones.
           prev="$(git describe --tags --abbrev=0 --exclude '*alpha*' --exclude '*beta*' "${GITHUB_SHA}^" 2>/dev/null || true)"
