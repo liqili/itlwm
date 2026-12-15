@@ -31,6 +31,18 @@ If the target refuses FT authentication, the driver falls back to open authentic
 association there. If an access point's association or reassociation response doesn't check out (no
 FTE, wrong MIC), FT is turned off for that access point until macOS asks for another join.
 
+**When it roams.** macOS names the access point's BSSID in every join, and net80211 only starts its own
+roam scan when no BSSID was named, so in the first release (v2.4.0) a Mac roamed only when the access point
+sent an 802.11v request; on a walk where none came, it held on to the old access point down to -83 dBm and
+lost the link. Now, while the link is an FT session, a weak signal (under about -73 dBm on 5 GHz, -66 dBm on
+2.4 GHz, net80211's threshold) starts the roam scan as well. After it the driver moves, by FT, to the
+strongest access point of the same mobility domain if it is at least 8 dB stronger than the current one and
+at least -75 dBm; otherwise it stays. It never goes back to an access point just because macOS named its
+BSSID (if the signal is good again when the scan ends, it stays too). Scans that find nothing better come at
+most about 10 s apart. `weakScans` and `weakRoams` in `ItlwmFastRoam` count them; `-itlnoweakroam` turns this
+off (roams then only on 802.11v requests). First X1C8 walk (Tahoe): 3 weak-signal FT roams, with no 802.11v
+requests from the access points.
+
 FT-802.1X is experimental and needs `-itlft8021x`. It also needs the 64-byte MSK: the driver uses it once it
 has seen macOS hand one over; until then an 802.1X association stays plain 802.1X/SHA256-802.1X.
 
@@ -63,6 +75,7 @@ The same rule as AirDrop's flags ([BOOT-FLAGS](BOOT-FLAGS.md)): without any flag
 | `-itlnoft` | 802.11r off |
 | `-itlnorrm` | 802.11k off |
 | `-itlnownm` | 802.11v off |
+| `-itlnoweakroam` | No roam scan on weak signal: roam only when the access point asks (802.11v) |
 | `-itlfastroamoff` | All of it off; wins over every other flag here |
 | `-itlft8021x` | Experimental: FT-802.1X on enterprise networks, once macOS has handed over a 64-byte MSK |
 | `-itlfastroamnodefaults` | The old rule: everything off unless set. Then `-itlfastroam` turns on all three parts, `-itlft`, `-itlrrm` and `-itlwnm` one each, and `-itlft8021x` means FT-802.1X from the first enterprise join |
@@ -74,11 +87,12 @@ The same rule as AirDrop's flags ([BOOT-FLAGS](BOOT-FLAGS.md)): without any flag
 ioreg -l -w0 | grep -o '"ItlwmFastRoam" = "[^"]*"'
 ```
 
-The fields are: which parts are on and which rule chose them (`rule=defaults`, `nodefaults` or `off`); the FT session (`on`/`off`, AKM, mobility domain ID, whether
+The fields are: which parts are on (`weakroam=1`: roams on weak signal too) and which rule chose them (`rule=defaults`, `nodefaults` or `off`); the FT session (`on`/`off`, AKM, mobility domain ID, whether
 PMK-R0 exists, roam phase); initial FT associations and failures; FT roams started and done; FT
 authentication and reassociation failures; access points FT was turned off for; beacon and link
 measurement reports sent; neighbor report requests and answers and the neighbors known; BSS transition
-requests, accepted and rejected, and the last status sent. It is refreshed with every scan.
+requests, accepted and rejected, and the last status sent; roam scans weak signal started (`weakScans`) and
+the roams they chose (`weakRoams`). It is refreshed with every scan.
 
 ## How it hooks into net80211
 
@@ -133,7 +147,7 @@ Then, with the default flags (add `-itlft8021x` for an FT-802.1X network):
 
 1. Join the network. `ItlwmFastRoam` should show `session=on` and `initial=1`; `logread` on the access
    point shows the association with `FT` AKM.
-2. Walk away from the first access point, or lower its transmit power, until net80211 roams. `roamsDone`
+2. Walk away from the first access point, or lower its transmit power, until the driver roams (`weakRoams`). `roamsDone`
    counts up, the kernel log has `FT roam to … done`, and hostapd logs `FT authentication`.
 3. 802.11v: `ubus call hostapd.wlan0 bss_transition_request '{"addr":"<the Mac's MAC>",
    "disassociation_imminent":false,"neighbors":["<neighbor report hex of the other AP>"],

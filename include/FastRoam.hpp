@@ -1012,6 +1012,25 @@ inline int chooseBtmTarget(const BtmRequest &r, const Bss *bss, size_t count, co
     return best;
 }
 
+// The roam target after a background scan that weak signal started (no 802.11v request): the
+// strongest of the given BSSs (the caller passes only FT neighbours it can roam to) that is at least
+// minRssi and `margin` dB stronger than the current AP, or -1 to stay. The margin keeps the station
+// from moving between two APs heard about equally.
+inline int chooseWeakRoamTarget(const Bss *bss, size_t count, const uint8_t current[6], int currentRssi,
+                                int margin = 8, int minRssi = -75)
+{
+    int best = -1, bestRssi = -128;
+    const int floor = currentRssi + margin > minRssi ? currentRssi + margin : minRssi;
+    for (size_t i = 0; i < count; ++i) {
+        const Bss &b = bss[i];
+        if (!memcmp(b.bssid, current, 6) || b.rssi < floor || b.rssi <= bestRssi)
+            continue;
+        best = int(i);
+        bestRssi = b.rssi;
+    }
+    return best;
+}
+
 // The BSS Transition Management Response (category first).
 inline size_t writeBtmResponse(uint8_t token, uint8_t status, const uint8_t *target, uint8_t *out)
 {
