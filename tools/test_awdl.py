@@ -7,7 +7,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_reported_country", "awdl_capabilities", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_build_guard", "awdl_rx_fuzz", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_enterprise_v2", "eapol_msg1_stash", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "native_scan"):
+    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_reported_country", "awdl_capabilities", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_slots", "awdl_amsdu", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_election", "awdl_build_guard", "awdl_rx_fuzz", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_enterprise_v2", "eapol_msg1_stash", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "native_scan", "fastroam"):
         output = Path(directory) / name
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
@@ -53,6 +53,11 @@ subprocess.run(["python3", str(root / "tests/enterprise_v2_differential.py")], c
 subprocess.run(["python3", str(root / "tests/enterprise_v2_join_sim.py")], check=True)
 # WPA3-Enterprise: PMF on enterprise joins only (plan G9).
 subprocess.run(["python3", str(root / "tests/enterprise_pmf.py")], check=True)
+# 802.11r key hierarchy against an independent re-implementation of hostapd's derivation.
+subprocess.run(["python3", str(root / "tests/fastroam_reference.py")], check=True)
+# The driver's ieee80211_fastroam.c through a modelled FT roam (clean, card failure, overtaken, refused).
+subprocess.run(["python3", str(root / "tests/fastroam_roam_sim.py")], check=True)
+subprocess.run(["python3", str(root / "tests/itl_dma_arena.py")], check=True)
 subprocess.run(["python3", str(root / "tests/wcl_lid_wake.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=True)

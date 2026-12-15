@@ -2076,7 +2076,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                 updateprot = 1;
             }
         }
-        if (updateprot && ic->ic_updateprot != NULL)
+        ieee80211_fr_beacon(ic, ic->ic_bss); if (updateprot && ic->ic_updateprot != NULL)
             ic->ic_updateprot(ic);
 
         /*
@@ -2204,7 +2204,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
 #endif
                 ) {
                 ni->ni_rsnprotos = IEEE80211_PROTO_RSN;
-                ni->ni_rsnakms = rsn.rsn_akms;
+                ni->ni_rsnakms = ieee80211_fr_beacon_akms(ic, ni, rsn.rsn_akms);
                 ni->ni_rsnciphers = rsn.rsn_ciphers;
                 ni->ni_rsngroupcipher = rsn.rsn_groupcipher;
                 ni->ni_rsngroupmgmtcipher =
@@ -2428,7 +2428,7 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     DPRINTF(("auth %d seq %d from %s\n", algo, seq,
              ether_sprintf((u_int8_t *)wh->i_addr2)));
     
-    if (algo == IEEE80211_AUTH_ALG_SAE) {
+    if (algo == IEEE80211_AUTH_ALG_FT && ieee80211_fr_recv_auth(ic, wh, frm, (int)(mbuf_len(m) - sizeof(*wh) - 6), ni, seq, status)) return; if (algo == IEEE80211_AUTH_ALG_SAE) {
         ieee80211_auth_sae(ic, wh, frm, mbuf_len(m) - sizeof(*wh) - 6,
             ni, rxi, seq, status);
         return;
@@ -3033,7 +3033,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     } else if (ic->ic_flags & IEEE80211_F_WEPON)
         ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
     
-    ieee80211_new_state(ic, IEEE80211_S_RUN,
+    if (ieee80211_fr_assoc_resp(ic, ni, (const u_int8_t *)&wh[1] + 6, efrm) < 0) return; ieee80211_new_state(ic, IEEE80211_S_RUN,
                         IEEE80211_FC0_SUBTYPE_ASSOC_RESP);
 }
 
@@ -3061,7 +3061,7 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
     reason = LE_READ_2(frm);
 
     XYLog("Deauth received, reason %d\n", reason);
-    ic->ic_deauth_reason = reason;
+    if (ieee80211_fr_from_old_ap(ic, wh)) return; ic->ic_deauth_reason = reason;
     if (ic->ic_event_handler) {
         (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
     }
@@ -3075,7 +3075,7 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
                         (ic->ic_flags & IEEE80211_F_DISABLE_BG_AUTO_CONNECT) == 0;
             int stay_auth = ((ic->ic_userflags & IEEE80211_F_STAYAUTH) &&
                              ic->ic_state >= IEEE80211_S_AUTH);
-            if (!(roamscan || stay_auth))
+            if (!(roamscan || stay_auth || ieee80211_fr_left(ic)))
                 ieee80211_new_state(ic, IEEE80211_S_AUTH,
                                     IEEE80211_FC0_SUBTYPE_DEAUTH);
         }
@@ -3126,7 +3126,7 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
     
     reason = LE_READ_2(frm);
     
-    XYLog("Disassoc received, reason %d\n", reason);
+    XYLog("Disassoc received, reason %d\n", reason); if (ieee80211_fr_from_old_ap(ic, wh)) return;
     
     ic->ic_stats.is_rx_disassoc++;
     switch (ic->ic_opmode) {
@@ -3651,7 +3651,7 @@ ieee80211_recv_action(struct ieee80211com *ic, mbuf_t m,
             }
             break;
         default:
-            DPRINTF(("action frame category %d not handled\n", frm[0]));
+            ieee80211_fr_action(ic, m, ni); DPRINTF(("action frame category %d not handled\n", frm[0]));
             break;
     }
 }

@@ -236,4 +236,6 @@ static inline void ieee80211_eapol_msg1_stash(struct ieee80211com *,
 	    const struct ieee80211_eapol_key *, struct ieee80211_node *) {}
 #endif
 
+#include <net80211/ieee80211_fastroam.h>
+
 #endif /* _NET80211_IEEE80211_PROTO_H_ */

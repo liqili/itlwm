@@ -635,9 +635,11 @@ inline LegacyAuth classifyLegacyAuth(const JoinRequest &j) {
             return LegacyAuth::Wep;
         return LegacyAuth::Invalid;
     }
-    const uint32_t personal = (1u << 1) | (1u << 3) | (1u << 10);
+    // WPA-PSK, WPA2-PSK, FT-PSK (4; net80211 picks FT when the AP's RSNE and MDE offer it,
+    // docs/FAST-ROAMING.md), SHA256-PSK.
+    const uint32_t personal = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 10);
     // WPA, WPA2, SHA256-802.1X; plus FT-802.1X (7), WPA3-Enterprise (14) and its FT variant (15),
-    // which startWCLJoin joins as WPA2 802.1X/SHA256-802.1X: net80211 has no FT (plan G4).
+    // which startWCLJoin joins as WPA2 802.1X/SHA256-802.1X (plan G4); FT-802.1X is chosen in net80211.
     const uint32_t enterprise = (1u << 0) | (1u << 2) | (1u << 7) | (1u << 11) | (1u << 14) |
                                 (1u << 15);
     const uint32_t sae = 1u << 12;
@@ -716,6 +718,24 @@ inline bool decodeJoin(const void *buffer, size_t length, JoinRequest &out) {
     out.rsnLength = rsnLength;
     memcpy(out.rsn, p + 0xd6, rsnLength);
     return true;
+}
+
+// After an FT roam net80211 is on another AP of the network macOS joined; macOS still names the first one
+// (joinBSSID) and leaves the network once its link quality stays unknown. A beacon of the AP net80211 is
+// associated to, when that isn't joinBSSID, means the roam has to be adopted. The beacon's node is the scan
+// table's while ic_bss is a copy of it (ieee80211_node_join_bss), so this compares BSSIDs: a pointer compare
+// never matched and the X1C8 lost the network 55 s after its first completed roam (2026-12-15 08:23).
+inline bool beaconWantsRoamAdopt(bool portAuthorized, bool joinPending, bool run, const uint8_t *beaconBssid,
+                                 const uint8_t *bssBssid, const uint8_t *joinBssid) {
+    return portAuthorized && !joinPending && run && beaconBssid && bssBssid &&
+        !memcmp(beaconBssid, bssBssid, 6) && memcmp(beaconBssid, joinBssid, 6);
+}
+
+// Whether the AP net80211 roamed to can be reported to macOS as the joined one now.
+inline bool canAdoptRoamedBss(bool stopping, bool joinPending, bool portAuthorized, bool linkIndicated, bool run,
+                              bool portValid, const uint8_t *bssBssid, const uint8_t *joinBssid) {
+    return !stopping && !joinPending && portAuthorized && linkIndicated && run && bssBssid && portValid &&
+        memcmp(bssBssid, joinBssid, 6);
 }
 
 }

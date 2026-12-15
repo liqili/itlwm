@@ -21,6 +21,9 @@
 /* End PBXAggregateTarget section */
 
 /* Begin PBXBuildFile section */
+		0742C2AF1EC6576EA682F668 /* ieee80211_fastroam.c in Sources */ = {isa = PBXBuildFile; fileRef = D783B8B4A985F2B3709DBD64 /* ieee80211_fastroam.c */; };
+		9DFB23D8BDDF95EB4CAFB58B /* ieee80211_fastroam.c in Sources */ = {isa = PBXBuildFile; fileRef = D783B8B4A985F2B3709DBD64 /* ieee80211_fastroam.c */; };
+		CECC65477F1C14BB396F8076 /* ieee80211_fastroam.c in Sources */ = {isa = PBXBuildFile; fileRef = D783B8B4A985F2B3709DBD64 /* ieee80211_fastroam.c */; };
 		3412EE76351D8E1482AE7739 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
 		1C600D45F57CB6EFD6B7F7A1 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
 		95A5E824D731C8E6CEB5DC95 /* AWDLBuildGuard.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8AED4E98906BA4232900D4BD /* AWDLBuildGuard.cpp */; };
@@ -1284,6 +1287,7 @@
 		F8C2EC3B24080319007A9422 /* ieee80211_crypto_bip.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = ieee80211_crypto_bip.c; sourceTree = "<group>"; };
 		F8C2EC3C24080319007A9422 /* ieee80211_crypto_tkip.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = ieee80211_crypto_tkip.c; sourceTree = "<group>"; };
 		F8C2EC3D24080319007A9422 /* ieee80211_crypto_ccmp.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = ieee80211_crypto_ccmp.c; sourceTree = "<group>"; };
+		D783B8B4A985F2B3709DBD64 /* ieee80211_fastroam.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = ieee80211_fastroam.c; sourceTree = "<group>"; };
 		F8C2EC3E24080319007A9422 /* ieee80211_pae_input.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = ieee80211_pae_input.c; sourceTree = "<group>"; };
 		F8C2EC3F24080319007A9422 /* ieee80211_radiotap.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ieee80211_radiotap.h; sourceTree = "<group>"; };
 		F8C2EC4024080319007A9422 /* ieee80211_amrr.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = ieee80211_amrr.c; sourceTree = "<group>"; };
@@ -1758,6 +1762,7 @@
 				F8C2EC3D24080319007A9422 /* ieee80211_crypto_ccmp.c */,
 				F8C2EC462408031A007A9422 /* ieee80211_crypto_wep.c */,
 				F8C2EC3E24080319007A9422 /* ieee80211_pae_input.c */,
+				D783B8B4A985F2B3709DBD64 /* ieee80211_fastroam.c */,
 				F8C2EC3F24080319007A9422 /* ieee80211_radiotap.h */,
 				F8C2EC4024080319007A9422 /* ieee80211_amrr.c */,
 				F8C2EC4124080319007A9422 /* ieee80211_proto.h */,
@@ -2551,6 +2556,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				CECC65477F1C14BB396F8076 /* ieee80211_fastroam.c in Sources */,
 				3412EE76351D8E1482AE7739 /* AWDLBuildGuard.cpp in Sources */,
 				C791783D9BD1439AB0A7F81D /* ItlDma.cpp in Sources */,
 				6CFA89501AF0308789B3FEB7 /* i31.c in Sources */,
@@ -3152,6 +3158,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				9DFB23D8BDDF95EB4CAFB58B /* ieee80211_fastroam.c in Sources */,
 				68DA413CC0BB6B93E4D0CA4F /* AWDLBuildGuard.cpp in Sources */,
 				4D452243BB785931948541C2 /* ItlDma.cpp in Sources */,
 				EAF0BC8412954D2936FB2027 /* i31.c in Sources */,
@@ -3237,6 +3244,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				0742C2AF1EC6576EA682F668 /* ieee80211_fastroam.c in Sources */,
 				8701CD666E6492F4B22F0B90 /* AWDLBuildGuard.cpp in Sources */,
 				DCEDB8EF9689E7EA4FA945F4 /* ItlDma.cpp in Sources */,
 				51C49802BC1F66A84B792CA3 /* i31.c in Sources */,

@@ -10,7 +10,8 @@
    - every personal, SAE, open and WEP join gets exactly the capabilities it had before, also right
      after an enterprise join; with -itlwmwpa3 nothing changes at all;
    - a WPA3-Enterprise 192-bit AP (AKM 12, GCMP-256, BIP-GMAC-256) is still refused: not supported.
-2. startWCLJoin and leaveWCLNetwork differ from the v2 commit (BASE) only by the G9 lines.
+2. startWCLJoin and leaveWCLNetwork differ from BASE only by the G9 lines. BASE is the fast-roaming
+   tip (cdc08a2): the v2 commit (5e07ed0) plus 802.11r/k/v, which reached master alongside G9.
 """
 from pathlib import Path
 import subprocess
@@ -18,7 +19,7 @@ import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-BASE = sys.argv[1] if len(sys.argv) > 1 else "5e07ed0"
+BASE = sys.argv[1] if len(sys.argv) > 1 else "cdc08a2"
 node = (root / "itl80211/openbsd/net80211/ieee80211_node.c").read_text()
 wcl = (root / "AirportItlwm/WCL/WCL.cpp").read_text()
 
@@ -87,6 +88,8 @@ struct ieee80211_node { uint32_t ni_rsnprotos, ni_rsnakms, ni_rsnciphers, ni_rsn
 struct ieee80211com { uint32_t ic_caps, ic_flags, ic_rsnprotos, ic_rsnakms, ic_rsnciphers; int ic_wpa3;
     int ic_sae_pt_valid; ieee80211_node *ic_bss; };
 static ieee80211_pmk *ieee80211_pmksa_find(ieee80211com *, ieee80211_node *, const uint8_t *) { return nullptr; }
+// 802.11r (docs/FAST-ROAMING.md) is off by default: its hook never picks an FT AKM, so the RSN choice runs on.
+static int ieee80211_fr_choose(ieee80211com *, ieee80211_node *) { return 0; }
 int ieee80211_node_allow_wpa3(struct ieee80211com *ic, const struct ieee80211_node *ni)
 ''' + allow_wpa3 + r'''
 static int rsnCheck(ieee80211com *ic, ieee80211_node *ni) {

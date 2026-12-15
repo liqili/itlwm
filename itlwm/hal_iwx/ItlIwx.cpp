@@ -4895,7 +4895,7 @@ fail:
         awdlLog("queue allocation failure stage %s error %d\n", failureStage, err);
 #ifdef AIRPORT_VTD
     if (submitted)
-        sc->sc_dmat->deferRecycling();
+        sc->sc_dmat->retireFrees(true);
 #endif
     iwx_free_resp(sc, &hcmd);
 #ifndef AIRPORT_VTD
@@ -4903,7 +4903,7 @@ fail:
 #endif
     iwx_free_tx_ring(sc, ring);
 #ifdef AIRPORT_VTD
-    delete ring;
+    delete ring; if (submitted) sc->sc_dmat->retireFrees(false);
 #endif
     return err;
 }
@@ -23164,7 +23164,7 @@ iwx_newstate_task(void *psc)
     
 out:
     if (generation == sc->sc_generation && (sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
-        if (err)
+        ieee80211_fr_trace(ic, ostate, nstate, err); if (err)
             { itlFwNoteRestart(3); task_add(systq, &sc->init_task); }
         else {
             sc->sc_newstate(ic, nstate, arg);
@@ -23179,7 +23179,7 @@ out:
                     (void)that->awdlCoexListener(sc, true);
             }
         }
-    }
+    } else ieee80211_fr_note(ic, 0x70);
     //    refcnt_rele_wake(&sc->task_refs);
     splx(s);
 }
