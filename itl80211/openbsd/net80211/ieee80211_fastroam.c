@@ -218,6 +218,47 @@ fr_ft_node(struct ieee80211com *ic, const struct ieee80211_node *ni)
 	return ni == ic->ic_bss && fr_session.active && fr_is_ft_akm(ni->ni_rsnakms);
 }
 
+/*
+ * The FT AKMs (rsneFtAkms: 1 FT-802.1X, 2 FT-PSK) this station can use with the AP: RSN with CCMP, a
+ * Mobility Domain element, FT not given up for it, and no SAE preferred instead. 0: none.
+ */
+static unsigned
+fr_usable_ft_akms(struct ieee80211com *ic, const struct ieee80211_node *ni, Mde &mde)
+{
+	if (!fr_cfg.ft || ic->ic_opmode != IEEE80211_M_STA ||
+	    !(ni->ni_rsnprotos & ic->ic_rsnprotos & IEEE80211_PROTO_RSN) || ni->ni_rsnie == NULL ||
+	    !fr_node_mde(ni, mde) || !(ni->ni_rsnciphers & IEEE80211_CIPHER_CCMP) ||
+	    ni->ni_rsngroupcipher != IEEE80211_CIPHER_CCMP ||
+	    (fr_blocked && IEEE80211_ADDR_EQ(fr_blocked_bssid, ni->ni_bssid)) ||
+	    (ic->ic_wpa3 && (ni->ni_rsnakms & ic->ic_rsnakms & IEEE80211_AKM_SAE)))
+		return 0;
+	return rsneFtAkms(ni->ni_rsnie);
+}
+
+/*
+ * The current association can move to this AP by FT: the only kind of roam started here. Without FT
+ * the station would have to leave its AP first, the link would go down, and macOS (WCL) would leave the
+ * network. ieee80211_match_bss can't answer this: on WCL it passes nothing once the join is over, and
+ * before that only the BSSID macOS named. What it checks for an RSN network is here instead, and
+ * canRoamTo compares the SSID and the mobility domain.
+ */
+static bool
+fr_can_roam_to(struct ieee80211com *ic, const struct ieee80211_node *ni)
+{
+	const bool dot1x = fr_session.akm == kAkmFt8021x;
+	const u_int32_t plain = dot1x ? (IEEE80211_AKM_8021X | IEEE80211_AKM_SHA256_8021X) :
+	    (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK);
+	Mde mde;
+	if (!fr_ft_node(ic, ic->ic_bss) || !(fr_usable_ft_akms(ic, ni, mde) & (dot1x ? 1u : 2u)) ||
+	    !(ni->ni_rsnakms & ic->ic_rsnakms & plain) ||
+	    !fr_session.canRoamTo(mde, ni->ni_essid, ni->ni_esslen))
+		return false;
+	/* Management frame protection: neither side may require what the other lacks. */
+	if (!(ic->ic_caps & IEEE80211_C_MFP))
+		return !(ni->ni_rsncaps & IEEE80211_RSNCAP_MFPR);
+	return !(ic->ic_flags & IEEE80211_F_MFPR) || (ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC);
+}
+
 /* The station's RSNE parameters, as ieee80211_add_rsn_body writes them. */
 static RsnParams
 fr_rsn_params(struct ieee80211com *ic, const struct ieee80211_node *ni)
@@ -274,15 +315,8 @@ ieee80211_fr_choose(struct ieee80211com *ic, struct ieee80211_node *ni)
 		fr_abort(1);
 	const bool roaming = fr_session.roamingTo(ni->ni_bssid);
 	Mde mde;
-	unsigned ftAkms = 0;
+	const unsigned ftAkms = fr_usable_ft_akms(ic, ni, mde);
 	u_int32_t akm = 0;
-	if (fr_cfg.ft && ic->ic_opmode == IEEE80211_M_STA &&
-	    ni->ni_rsnprotos == IEEE80211_PROTO_RSN && fr_node_mde(ni, mde) &&
-	    (ni->ni_rsnciphers & IEEE80211_CIPHER_CCMP) &&
-	    ni->ni_rsngroupcipher == IEEE80211_CIPHER_CCMP &&
-	    !(fr_blocked && IEEE80211_ADDR_EQ(fr_blocked_bssid, ni->ni_bssid)) &&
-	    !(ic->ic_wpa3 && (ni->ni_rsnakms & IEEE80211_AKM_SAE)))
-		ftAkms = rsneFtAkms(ni->ni_rsnie);
 	/* ni_rsnakms already holds what both ends support (PSK or 802.1X, the WCL join's choice). */
 	if ((ftAkms & 2) && (ic->ic_flags & IEEE80211_F_PSK) &&
 	    (ni->ni_rsnakms & (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK)))
@@ -327,12 +361,13 @@ fr_rrm_for(struct ieee80211com *ic, const struct ieee80211_node *ni)
 	return fr_cfg.rrm && ic->ic_opmode == IEEE80211_M_STA && apHasRm(ies, length);
 }
 
+/* BSS transitions are done by FT only (fr_can_roam_to), so only an FT association offers them. */
 static bool
 fr_wnm_for(struct ieee80211com *ic, const struct ieee80211_node *ni)
 {
 	size_t length;
 	const uint8_t *ies = fr_ies(ni, &length);
-	return fr_cfg.wnm && ic->ic_opmode == IEEE80211_M_STA && apHasBtm(ies, length);
+	return fr_cfg.wnm && fr_ft_node(ic, ni) && ic->ic_opmode == IEEE80211_M_STA && apHasBtm(ies, length);
 }
 
 u_int8_t *
@@ -485,6 +520,36 @@ ieee80211_fr_recv_auth(struct ieee80211com *ic, const struct ieee80211_frame *wh
 
 /* ---------------------------------------------------------------- association response */
 
+/* The target won't take this FT roam: stay away from it until the next join, and scan. */
+static void
+fr_reassoc_refused(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+	fr_stats.ftReassocFailed++;
+	fr_abort(4);
+	fr_block(ic, ni->ni_bssid);
+	IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
+	ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+}
+
+/*
+ * A (re)association response with an error status. net80211 only counts it and waits for the
+ * management timeout (5 s). An FT roam holds the link up meanwhile, so macOS would see a working
+ * network that passes no data; end the roam now, so the link goes down and the rejoin starts.
+ */
+void
+ieee80211_fr_assoc_refused(struct ieee80211com *ic, const struct ieee80211_frame *wh,
+    struct ieee80211_node *ni, u_int16_t status)
+{
+	/* In STA mode net80211 credits every management frame to ic_bss: only the target's count. */
+	if (ic->ic_state != IEEE80211_S_ASSOC || !fr_ft_node(ic, ni) ||
+	    fr_session.phase != Session::ReassocSent || !fr_session.roamingTo(ni->ni_bssid) ||
+	    !IEEE80211_ADDR_EQ(wh->i_addr2, ni->ni_bssid) || !IEEE80211_ADDR_EQ(wh->i_addr3, ni->ni_bssid))
+		return;
+	XYLog("%s: %s refused the FT reassociation, status %u\n", __FUNCTION__,
+	    ether_sprintf(ni->ni_bssid), status);
+	fr_reassoc_refused(ic, ni);
+}
+
 int
 ieee80211_fr_assoc_resp(struct ieee80211com *ic, struct ieee80211_node *ni,
     const u_int8_t *frm, const u_int8_t *efrm)
@@ -512,9 +577,8 @@ ieee80211_fr_assoc_resp(struct ieee80211com *ic, struct ieee80211_node *ni,
 		}
 		XYLog("%s: FT reassociation response from %s refused\n", __FUNCTION__,
 		    ether_sprintf(ni->ni_bssid));
-		fr_stats.ftReassocFailed++;
-		fr_abort(4);
-		fr_block(ic, ni->ni_bssid);
+		fr_reassoc_refused(ic, ni);
+		return -1;
 	} else if (fr_session.phase == Session::Idle && fr_session.onInitialAssocResponse(frm, length)) {
 		return 0;
 	} else {
@@ -722,6 +786,29 @@ fr_collect(struct ieee80211com *ic, Bss *out, struct ieee80211_node **nodes, siz
 	return n;
 }
 
+static int
+fr_rssi(const struct ieee80211_node *ni)
+{
+	return ni->ni_rssi > 100 ? 0 : (int)ni->ni_rssi - 100;
+}
+
+/* The APs of the current network that the station can roam to by FT, without the current one. */
+static size_t
+fr_roam_targets(struct ieee80211com *ic, const struct ieee80211_node *curbs, Bss *list,
+    struct ieee80211_node **nodes, size_t max)
+{
+	const size_t all = fr_collect(ic, list, nodes, max, true);
+	size_t count = 0;
+	for (size_t i = 0; i < all; i++) {
+		struct ieee80211_node *ni = nodes[i];
+		if (ni == curbs || !fr_can_roam_to(ic, ni))
+			continue;
+		list[count] = list[i];
+		nodes[count++] = ni;
+	}
+	return count;
+}
+
 struct ieee80211_node *
 ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
     struct ieee80211_node **curbsp, int bgscan)
@@ -738,9 +825,9 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 	if (fr_btm_pending && roamscan && curbs != NULL) {
 		static Bss list[48];
 		static struct ieee80211_node *nodes[48];
-		const size_t count = fr_collect(ic, list, nodes, 48, true);
-		const int t = chooseBtmTarget(fr_btm, list, count, curbs->ni_bssid);
-		struct ieee80211_node *target = t >= 0 ? nodes[t] : (selbs != curbs ? selbs : NULL);
+		const size_t count = fr_roam_targets(ic, curbs, list, nodes, 48);
+		const int t = chooseBtmTarget(fr_btm, list, count, curbs->ni_bssid, fr_rssi(curbs));
+		struct ieee80211_node *target = t >= 0 ? nodes[t] : NULL;
 		uint8_t frame[16];
 		const uint8_t status = target ? kBtmAccept : kBtmRejectNoCandidate;
 		const size_t n = writeBtmResponse(fr_btm.token, status, target ? target->ni_bssid : NULL, frame);
@@ -749,8 +836,10 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 		if (target) {
 			fr_stats.btmAccepted++;
 			selbs = target;
-		} else
+		} else {
 			fr_stats.btmRejected++;
+			selbs = curbs;	/* told the AP "no": stay */
+		}
 		fr_btm_pending = false;
 	}
 
@@ -770,20 +859,8 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 		} else {
 			static Bss list[48];
 			static struct ieee80211_node *nodes[48];
-			const size_t all = fr_collect(ic, list, nodes, 48, true);
-			size_t count = 0;
-			for (size_t i = 0; i < all; i++) {
-				Mde mde;
-				struct ieee80211_node *ni = nodes[i];
-				if (ni == curbs || !fr_node_mde(ni, mde) ||
-				    !fr_session.canRoamTo(mde, ni->ni_essid, ni->ni_esslen) ||
-				    !(rsneFtAkms(ni->ni_rsnie) & (fr_session.akm == kAkmFt8021x ? 1u : 2u)) ||
-				    (fr_blocked && IEEE80211_ADDR_EQ(fr_blocked_bssid, ni->ni_bssid)))
-					continue;
-				list[count] = list[i];
-				nodes[count++] = ni;
-			}
-			const int currentRssi = curbs->ni_rssi > 100 ? 0 : (int)curbs->ni_rssi - 100;
+			const size_t count = fr_roam_targets(ic, curbs, list, nodes, 48);
+			const int currentRssi = fr_rssi(curbs);
 			const int t = chooseWeakRoamTarget(list, count, curbs->ni_bssid, currentRssi);
 			fr_stats.weakScans++;
 			XYLog("%s: weak signal %d dBm, %zu FT neighbours heard, %s\n", __FUNCTION__, currentRssi, count,
@@ -795,12 +872,7 @@ ieee80211_fr_end_scan(struct ieee80211com *ic, struct ieee80211_node *selbs,
 	}
 
 	/* An FT roam inside the mobility domain. */
-	Mde mde;
-	if (roamscan && selbs != NULL && curbs != NULL && selbs != curbs && fr_ft_node(ic, ic->ic_bss) &&
-	    fr_node_mde(selbs, mde) &&
-	    fr_session.canRoamTo(mde, selbs->ni_essid, selbs->ni_esslen) &&
-	    (rsneFtAkms(selbs->ni_rsnie) & (fr_session.akm == kAkmFt8021x ? 1u : 2u)) &&
-	    !(fr_blocked && IEEE80211_ADDR_EQ(fr_blocked_bssid, selbs->ni_bssid))) {
+	if (roamscan && selbs != NULL && curbs != NULL && selbs != curbs && fr_can_roam_to(ic, selbs)) {
 		uint8_t snonce[kNonceLen];
 		arc4random_buf(snonce, sizeof(snonce));
 		fr_session.beginRoam(selbs->ni_bssid, curbs->ni_bssid, snonce);
@@ -895,14 +967,18 @@ ieee80211_fr_action(struct ieee80211com *ic, mbuf_t m, struct ieee80211_node *ni
 		    ether_sprintf(ni->ni_bssid), request.mode, request.candidateCount);
 		fr_btm = request;
 		fr_btm_pending = true;
-		/* The answer goes out when the roam scan ends (ieee80211_fr_end_scan). */
-		ieee80211_begin_bgscan(&ic->ic_if);
-		if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {
+		/* The answer goes out when the roam scan ends (ieee80211_fr_end_scan). An association
+		 * without FT has nowhere to go: say so at once (it doesn't offer 802.11v either). */
+		const bool ft = fr_ft_node(ic, ni);
+		if (ft)
+			ieee80211_begin_bgscan(&ic->ic_if);
+		if (!ft || !(ic->ic_flags & IEEE80211_F_BGSCAN)) {
 			uint8_t frame[16];
-			const size_t n = writeBtmResponse(request.token, kBtmRejectUnspecified, NULL, frame);
+			const uint8_t status = ft ? kBtmRejectUnspecified : kBtmRejectNoCandidate;
+			const size_t n = writeBtmResponse(request.token, status, NULL, frame);
 			fr_send_action(ic, ni, frame, n);
 			fr_stats.btmRejected++;
-			fr_stats.lastBtmStatus = kBtmRejectUnspecified;
+			fr_stats.lastBtmStatus = status;
 			fr_btm_pending = false;
 		}
 	}

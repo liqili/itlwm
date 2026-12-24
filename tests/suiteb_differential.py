@@ -2,7 +2,7 @@
 """WPA3-Enterprise 192-bit mode (docs/WPA2-ENTERPRISE-PLAN.md G10) leaves every other join as it was.
 
 1. Source: in each shared file G10 touched, undoing exactly the G10 lines (tests/g10_strip.py) gives
-   the pre-G10 file (BASE) byte for byte. Nothing else changed there.
+   the pre-G10 file (BASE) byte for byte. Nothing else changed there, apart from the LATER lines below.
 2. Targets without WCL (Ventura, Sonoma): each hooked line, preprocessed with the header's non-WCL
    macros, is token for token the line it replaced. The two exceptions are checked by value instead:
    MGMT_OK is `!(c == BIP)` for `c != BIP` (every cipher value tried), and DELETE_KEY leaves an empty
@@ -46,8 +46,21 @@ def body(source, signature):
 
 
 # --- 1. source ---------------------------------------------------------------------------------
+# Lines changed after G10 for something else, (now, before), undone too: each must be there exactly once.
+LATER = {
+    # Fast roaming: a refused FT reassociation ends the roam (ieee80211_fr_assoc_refused). It acts only
+    # while an FT roam waits for its reassociation response; tests/fastroam_roam_sim.py covers it.
+    NET + "ieee80211_input.c": [
+        ("ic->ic_stats.is_rx_auth_fail++; ieee80211_fr_assoc_refused(ic, wh, ni, status);\n",
+         "ic->ic_stats.is_rx_auth_fail++;\n"),
+    ],
+}
 for path in REPLACEMENTS:
-    assert strip(path, (root / path).read_text()) == git_show(path), f"{path} changed beyond the G10 lines"
+    text = (root / path).read_text()
+    for now, before in LATER.get(path, []):
+        assert text.count(now) == 1, (path, now)
+        text = text.replace(now, before)
+    assert strip(path, text) == git_show(path), f"{path} changed beyond the G10 lines"
 
 header = (root / NET / "ieee80211_suiteb.h").read_text()
 wcl_part, plain_part = header.split("#else\t/* !AIRPORT_WCL: the lines as they were */")

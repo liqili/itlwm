@@ -29,7 +29,9 @@ frames instead of a full EAP exchange or handshake.
 
 If the target refuses FT authentication, the driver falls back to open authentication and an initial
 association there. If an access point's association or reassociation response doesn't check out (no
-FTE, wrong MIC), FT is turned off for that access point until macOS asks for another join.
+FTE, wrong MIC), FT is turned off for that access point until macOS asks for another join. The same goes for
+a target that refuses the reassociation: the roam ends at once, the link goes down and macOS rejoins.
+(v2.4.0 kept the link up with no data passing for up to 5 s.)
 
 **When it roams.** macOS names the access point's BSSID in every join, and net80211 only starts its own
 roam scan when no BSSID was named, so in the first release (v2.4.0) a Mac roamed only when the access point
@@ -57,13 +59,22 @@ passive/active/table measurement) and the RM capability bit. The driver:
 - asks for a neighbor report once the link is up (when the access point offers it) and keeps the list;
 - answers other measurement types with "incapable".
 
-**802.11v, BSS Transition Management (`-itlwnm`).** Only with access points that advertise it, the
-association request carries the Extended Capabilities element with the BSS Transition bit. When the
-access point sends a BSS Transition Management Request, the driver starts a roam scan, picks the
-candidate from the access point's list that it can hear well enough (at least -82 dBm, preferred by the
-access point, never preference 0; with no list, the best other access point of the network), answers
-"accept" with that target or "no suitable candidate" (status 7) and, on accept, moves there with the
-normal roam, using 802.11r when the target supports it.
+**802.11v, BSS Transition Management (`-itlwnm`).** Only on an 802.11r association, with access points that
+advertise 802.11v, the association request carries the Extended Capabilities element with the BSS Transition
+bit. When the access point sends a BSS Transition Management Request, the driver starts a roam scan, picks a
+target, answers "accept" with it or "no suitable candidate" (status 7) and, on accept, moves there by FT. On
+status 7 it stays where it is. A target must:
+
+- be one the station can move to by FT: same network and mobility domain, WPA2 with CCMP, an FT AKM of the
+  same kind as the current one, compatible management frame protection, and no refused roam since the join;
+- be heard at -82 dBm or better, and not have preference 0 (or be missing from an abridged list);
+- unless the request says the access point is about to end the association: be at least as strong as the
+  current access point, or, if the request names it, at least -70 dBm.
+
+Of those, the access point's preference decides, then the signal. Without 802.11r a move would have to leave the
+current access point first, and on Tahoe and Sequoia macOS then leaves the network. So the driver doesn't offer
+802.11v there, and answers a request that comes anyway with status 7. (v2.4.0 accepted such requests, and also
+picked access points it could not join or that were much weaker; `-itlnownm` avoids that there.)
 
 ## Boot flags
 
@@ -72,7 +83,7 @@ The same rule as AirDrop's flags ([BOOT-FLAGS](BOOT-FLAGS.md)): without any flag
 
 | Flag | Effect |
 | --- | --- |
-| `-itlnoft` | 802.11r off |
+| `-itlnoft` | 802.11r off, and with it the roams 802.11v and weak signal start |
 | `-itlnorrm` | 802.11k off |
 | `-itlnownm` | 802.11v off |
 | `-itlnoweakroam` | No roam scan on weak signal: roam only when the access point asks (802.11v) |
@@ -118,7 +129,8 @@ supplicant, compiles exactly as before: there every hook is the expression the l
   identically; the only change is that FT-PSK join requests, which were refused, now join as WPA2-PSK
   (net80211 then picks FT-PSK when the access point offers it and 802.11r is on).
 - `tests/fastroam_roam_sim.py`: the driver's `ieee80211_fastroam.c` through modelled FT roams on the default
-  flags, and every boot-flag rule above.
+  flags, and every boot-flag rule above; refused reassociations; and 802.11v requests the station must not
+  follow (no 802.11r, an access point it can't join by FT, a much weaker one).
 
 ## Testing with OpenWrt
 

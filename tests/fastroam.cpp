@@ -547,19 +547,38 @@ static void testBssTransition()
     BtmRequest r;
     assert(parseBtmRequest(req, sizeof(req), r) && r.token == 12 && r.disassocImminent() &&
            r.candidateCount == 3 && r.disassocTimer == 10);
-    assert(chooseBtmTarget(r, list, 4, kApA) == 2);
+    assert(chooseBtmTarget(r, list, 4, kApA, -75) == 2);
     // C excluded (preference 0): B.
     req[6 + 2 + 16 + 2 + 15] = 0;
-    assert(parseBtmRequest(req, sizeof(req), r) && chooseBtmTarget(r, list, 4, kApA) == 1);
+    assert(parseBtmRequest(req, sizeof(req), r) && chooseBtmTarget(r, list, 4, kApA, -75) == 1);
     // Abridged: a BSS not on the list counts as excluded; only B (and the weak D) are listed.
     req[2] |= 0x02;
-    assert(parseBtmRequest(req, sizeof(req), r) && chooseBtmTarget(r, list, 4, kApA) == 1);
+    assert(parseBtmRequest(req, sizeof(req), r) && chooseBtmTarget(r, list, 4, kApA, -75) == 1);
     // Without a list: the strongest other BSS of the network.
     uint8_t bare[] = {kWnmBtmReq, 13, 0x04, 0, 0, 0};
-    assert(parseBtmRequest(bare, sizeof(bare), r) && chooseBtmTarget(r, list, 4, kApA) == 2);
+    assert(parseBtmRequest(bare, sizeof(bare), r) && chooseBtmTarget(r, list, 4, kApA, -75) == 2);
     // Only the current AP and a weak one: no target.
     Bss lonely[2] = {list[0], list[3]};
-    assert(chooseBtmTarget(r, lonely, 2, kApA) == -1);
+    assert(chooseBtmTarget(r, lonely, 2, kApA, -75) == -1);
+    // The AP isn't ending the association: no list, so the target must be at least as strong as the
+    // current AP (C, -50 dBm). Told that it is ending, the station takes what there is.
+    bare[2] = 0;
+    assert(parseBtmRequest(bare, sizeof(bare), r) && !r.leaving());
+    assert(chooseBtmTarget(r, list, 4, kApA, -50) == 2 && chooseBtmTarget(r, list, 4, kApA, -49) == -1);
+    for (uint8_t mode : {0x04, 0x10}) {
+        r.mode = mode;
+        assert(r.leaving() && chooseBtmTarget(r, list, 4, kApA, -40) == 2);
+    }
+    // An AP on the list needs -70 dBm or the current AP's signal, whatever its preference.
+    uint8_t steer[] = {kWnmBtmReq, 15, 0x01, 0, 0, 50,
+                       kElemNeighbor, 16, 0x0a, 0x0a, 0x0a, 0, 0, 2, 0, 0, 0, 0, 125, 149, 9, 3, 1, 255};
+    assert(parseBtmRequest(steer, sizeof(steer), r) && !r.leaving() && r.candidateCount == 1);
+    Bss two[2] = {bss(kApA, 36, -40, "ft-test"), bss(kApB, 149, -70, "ft-test")};
+    assert(chooseBtmTarget(r, two, 2, kApA, -40) == 1);
+    two[1].rssi = -71;
+    assert(chooseBtmTarget(r, two, 2, kApA, -40) == -1 && chooseBtmTarget(r, two, 2, kApA, -71) == 1);
+    // ... and one that isn't on it (C, stronger than B) the current AP's signal, even next to a listed B.
+    assert(chooseBtmTarget(r, list, 4, kApA, -45) == 1);
     // BSS termination and a session URL come before the list.
     uint8_t term[] = {kWnmBtmReq, 14, 0x01 | 0x08 | 0x10, 0, 0, 0,
                       4, 10, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0,
@@ -609,7 +628,7 @@ static void testFuzz()
             (void)parseNeighborResponse(buf, length, buf[1 % length], nb, 8);
             buf[0] = kWnmBtmReq;
             BtmRequest r;
-            if (parseBtmRequest(buf, length, r)) (void)chooseBtmTarget(r, list, 2, kApA);
+            if (parseBtmRequest(buf, length, r)) (void)chooseBtmTarget(r, list, 2, kApA, -60);
             buf[0] = kRmLinkReq;
             (void)answerLinkMeasurement(buf, length, -50, 10, out, sizeof(out));
         }

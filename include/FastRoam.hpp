@@ -958,6 +958,8 @@ struct BtmRequest {
     bool abridged() const { return mode & 0x02; }
     bool disassocImminent() const { return mode & 0x04; }
     bool essDisassoc() const { return mode & 0x10; }
+    // The AP is about to end this association or go away.
+    bool leaving() const { return mode & (0x04 | 0x08 | 0x10); }
 };
 
 // A BSS Transition Management Request (body starts at the action field).
@@ -986,11 +988,13 @@ inline bool parseBtmRequest(const uint8_t *body, size_t length, BtmRequest &out)
     return true;
 }
 
-// The transition target for a BTM request among the BSSs the driver just scanned (same network
-// only), or -1. A listed candidate with preference 0 is excluded; on an abridged request a BSS not
-// listed counts as preference 0 too. Without a list, the best other BSS of the network is taken.
+// The transition target for a BTM request among the BSSs the driver just scanned (the caller passes
+// only those it can roam to), or -1 to stay. A listed candidate with preference 0 is excluded; on an
+// abridged request a BSS not listed counts as preference 0 too. Every target needs minRssi. While the
+// AP isn't about to end the association, a move must not cost the connection either: a BSS the AP
+// named needs goodRssi or the current AP's signal, one it did not name the current AP's signal.
 inline int chooseBtmTarget(const BtmRequest &r, const Bss *bss, size_t count, const uint8_t current[6],
-                           int minRssi = -82)
+                           int currentRssi, int minRssi = -82, int goodRssi = -70)
 {
     int best = -1, bestPref = 0, bestRssi = -128;
     for (size_t i = 0; i < count; ++i) {
@@ -998,10 +1002,15 @@ inline int chooseBtmTarget(const BtmRequest &r, const Bss *bss, size_t count, co
         if (!memcmp(b.bssid, current, 6) || b.rssi < minRssi)
             continue;
         int pref = r.candidateList() ? (r.abridged() ? 0 : 1) : 1;
+        bool named = false;
         for (size_t c = 0; c < r.candidateCount; ++c)
-            if (!memcmp(r.candidates[c].bssid, b.bssid, 6))
+            if (!memcmp(r.candidates[c].bssid, b.bssid, 6)) {
                 pref = r.candidates[c].preference < 0 ? 1 : r.candidates[c].preference;
+                named = true;
+            }
         if (pref <= 0)
+            continue;
+        if (!r.leaving() && b.rssi < currentRssi && !(named && b.rssi >= goodRssi))
             continue;
         if (pref > bestPref || (pref == bestPref && b.rssi > bestRssi)) {
             best = int(i);

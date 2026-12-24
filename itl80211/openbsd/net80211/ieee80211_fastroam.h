@@ -35,6 +35,9 @@ int	ieee80211_fr_recv_auth(struct ieee80211com *, const struct ieee80211_frame *
 /* (Re)Association Response: negative refuses the association. */
 int	ieee80211_fr_assoc_resp(struct ieee80211com *, struct ieee80211_node *,
 	    const u_int8_t *, const u_int8_t *);
+/* From ieee80211_recv_assoc_resp, an error status: ends an FT roam the target refused. */
+void	ieee80211_fr_assoc_refused(struct ieee80211com *, const struct ieee80211_frame *,
+	    struct ieee80211_node *, u_int16_t);
 /* RUN after an FT roam: installs the keys; nonzero when the port is open. */
 int	ieee80211_fr_run(struct ieee80211com *, struct ieee80211_node *);
 /* 4-way handshake of an initial mobility domain association. */
@@ -91,6 +94,7 @@ int	ieee80211_fr_from_old_ap(struct ieee80211com *, const struct ieee80211_frame
 #define ieee80211_fr_get_auth(ic, ni)			NULL
 #define ieee80211_fr_recv_auth(ic, wh, frm, len, ni, seq, status)	0
 #define ieee80211_fr_assoc_resp(ic, ni, frm, efrm)	0
+#define ieee80211_fr_assoc_refused(ic, wh, ni, status)	do {} while (0)
 #define ieee80211_fr_run(ic, ni)			0
 #define ieee80211_fr_derive_ptk(ic, ni, akm, pmk, aa, spa, an, sn, ptk) \
 	ieee80211_derive_ptk((enum ieee80211_akm)(akm), pmk, aa, spa, an, sn, ptk)

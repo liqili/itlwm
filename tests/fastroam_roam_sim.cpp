@@ -13,7 +13,8 @@
 // Scenarios: a clean roam (RSSI and 802.11v), a roam started by weak signal on a join that named its
 // BSSID (as every macOS join does) and staying put when nothing is better, the card failing the
 // RUN -> AUTH change (the firmware restart path), a SCAN request overtaking the pending AUTH change, an
-// AP that never answers the FT authentication, and a rejected reassociation. Each checks the counters and the state trail that the
+// AP that never answers the FT authentication, a refused reassociation, and 802.11v requests the station
+// can't follow (no 802.11r, an AP it can't join by FT, a much weaker one). Each checks the counters and the state trail that the
 // hardware build publishes, so a trail read from the X1C8 can be matched against them.
 //
 // Built by tests/fastroam_roam_sim.py (stub kernel headers, ASan/UBSan).
@@ -309,6 +310,7 @@ struct SimAp {
     bool answersFtAuth = true, refusesReassoc = false;
     // what it saw
     int openAuths = 0, ftAuths = 0, assocs = 0, reassocs = 0, reassocMicOk = 0, deauths = 0, actions = 0;
+    std::vector<uint8_t> lastAction;
 };
 
 static const Crypto &apCrypto() { return fr_crypto; }   // the APs derive with the same primitives
@@ -380,7 +382,7 @@ static void protoNewstate(ieee80211com *ic, ieee80211_state nstate, int mgt);
 static int ieee80211_mgmt_output(_ifnet *, ieee80211_node *ni, mbuf_t m, int)
 {
     SimAp *ap = apFor(ni->ni_bssid);
-    if (ap) ap->actions++;
+    if (ap) { ap->actions++; ap->lastAction.assign(m->buf, m->buf + m->len); }
     W->sent.push_back("action");
     delete m;
     return 0;
@@ -695,9 +697,12 @@ static void stationRxAssocResp(SimAp &ap, uint16_t status, const std::vector<uin
     ieee80211com *ic = &W->ic;
     if (ic->ic_state != IEEE80211_S_ASSOC || !IEEE80211_ADDR_EQ(ic->ic_bss->ni_bssid, ap.bssid)) return;
     if (status) {
-        // A refused (re)association: ieee80211_recv_assoc_resp goes back to scanning. The FT hook
-        // only sees successful responses; a refused FT reassociation ends the roam at the next scan.
-        ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+        // A refused (re)association: ieee80211_recv_assoc_resp counts it, tells the FT hook and returns.
+        // Without the hook the state stays ASSOC until the management timeout (5 s).
+        ieee80211_frame wh = {};
+        IEEE80211_ADDR_COPY(wh.i_addr2, ap.bssid);
+        IEEE80211_ADDR_COPY(wh.i_addr3, ap.bssid);
+        ieee80211_fr_assoc_refused(ic, &wh, ic->ic_bss, status);
         drain();
         return;
     }
@@ -1023,6 +1028,30 @@ static void show(const char *name, World &w)
     }
 }
 
+// A BSS Transition Management Request (token 7), with B as its one candidate when `named`.
+static std::vector<uint8_t> btmRequest(uint8_t mode, bool named)
+{
+    std::vector<uint8_t> req = {kCatWnm, kWnmBtmReq, 7, mode, 10, 0, 50};
+    static const uint8_t candidateB[] = {kElemNeighbor, 16, 0x0a, 0x0a, 0x0a, 0, 0, 2, 0, 0, 0, 0, 115, 149, 9, 3, 1, 200};
+    if (named) req.insert(req.end(), candidateB, candidateB + sizeof(candidateB));
+    return req;
+}
+// The AP as a plain WPA2-PSK one: no FT AKM, no Mobility Domain element; 802.11k and 802.11v stay.
+static void plainPsk(SimAp &ap)
+{
+    std::vector<uint8_t> ies(80);
+    RsnParams rsn;
+    rsn.akm = 2;
+    ies.resize(writeRsne(ies.data(), rsn, nullptr));
+    const uint8_t rm[] = {kElemRmCaps, 5, 0x73, 0, 0, 0, 0}, ext[] = {kElemExtCaps, 3, 0, 0, 0x08};
+    ies.insert(ies.end(), rm, rm + sizeof(rm));
+    ies.insert(ies.end(), ext, ext + sizeof(ext));
+    ap.ies = ies;
+    ap.node->ni_rsnie = ap.node->ni_rsnie_tlv = ap.ies.data();
+    ap.node->ni_rsnie_tlv_len = uint32_t(ap.ies.size());
+    ap.node->ni_rsnakms = IEEE80211_AKM_PSK;
+}
+
 // ---------------------------------------------------------------- scenarios
 
 // A clean roam after an RSSI-driven background scan.
@@ -1033,9 +1062,7 @@ static void clean(bool btm)
     moveAway(w);
     if (btm) {
         // A's BSS Transition Management request naming B, as the hardware walks got (btmRequests=1).
-        std::vector<uint8_t> req = {kCatWnm, kWnmBtmReq, 7, 0x01 | 0x04, 10, 0, 50,
-            kElemNeighbor, 16, 0x0a, 0x0a, 0x0a, 0, 0, 2, 0, 0, 0, 0, 115, 149, 9, 3, 1, 200};
-        apAction(w.ap[0], req);
+        apAction(w.ap[0], btmRequest(0x01 | 0x04, true));
         assert(num("btmRequests") == 1 && (w.ic.ic_flags & IEEE80211_F_BGSCAN));
         endScan(true);
         assert(num("btmAccepted") == 1 && num("lastBtmStatus") == 0);
@@ -1151,7 +1178,9 @@ static void apSilent()
     cleanup(w);
 }
 
-// The target refuses the reassociation (status 53): rescan, the roam ends at the scan, rejoin works.
+// The target refuses the reassociation (status 53): the roam ends at once, the link goes down (macOS
+// rejoins) instead of staying up with no data until the 5 s management timeout, and that AP gets no
+// further FT roam until the next join.
 static void reassocRefused()
 {
     World w;
@@ -1162,12 +1191,207 @@ static void reassocRefused()
     switchBss();
     drain();
     assert(num("authSent") == 1 && num("reassocSent") == 1 && w.ap[1].reassocMicOk == 1);
-    assert(w.ic.ic_state == IEEE80211_S_SCAN);
+    assert(w.ic.ic_state == IEEE80211_S_SCAN && !w.linkUp && !w.macJoined);
+    assert(num("reassocFailed") == 1 && num("blocked") == 1 && num("roamsDone") == 0 && num("phase") == 0);
+    assert(num("aborts") == 1 && num("lastAbort") == 4 && num("lastAbortPhase") == 3 && w.ap[1].deauths == 1);
     w.ap[1].refusesReassoc = false;
     endScan(false);
     drain();
-    assert(num("aborts") == 1 && num("lastAbort") == 6 && num("lastAbortPhase") == 3 && w.linkUp);
+    assert(num("aborts") == 1 && w.linkUp && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[0].bssid));
+    moveAway(w);                                         // B is stronger again, but it refused
+    bgscanEnds(w);
+    assert(num("weakScans") == 2 && num("roams") == 1 && !w.switchArmed && w.linkUp);
+    apAction(w.ap[0], btmRequest(0x01 | 0x04, true));    // not on an 802.11v request either
+    endScan(true);
+    assert(num("btmAccepted") == 0 && num("roams") == 1 && !w.switchArmed && w.linkUp);
     show("target refuses the reassociation", w);
+    cleanup(w);
+}
+
+// Only the target's own refusal of a reassociation ends the roam: another AP's frame, one that comes
+// before the reassociation went out, and one with no roam on change nothing.
+static void refusalFromElsewhere()
+{
+    World w;
+    setup(w);
+    ieee80211_frame a = {}, b = {};
+    IEEE80211_ADDR_COPY(a.i_addr2, w.ap[0].bssid);
+    IEEE80211_ADDR_COPY(a.i_addr3, w.ap[0].bssid);
+    IEEE80211_ADDR_COPY(b.i_addr2, w.ap[1].bssid);
+    IEEE80211_ADDR_COPY(b.i_addr3, w.ap[1].bssid);
+    ieee80211_fr_assoc_refused(&w.ic, &a, w.ic.ic_bss, 1);       // no roam
+    assert(!w.taskPending && w.linkUp && num("blocked") == 0);
+    w.ap[1].answersFtAuth = false;
+    moveAway(w);
+    bgscanEnds(w);
+    switchBss();
+    drain();
+    assert(w.ic.ic_state == IEEE80211_S_AUTH);
+    ieee80211_fr_assoc_refused(&w.ic, &b, w.ic.ic_bss, 1);       // still authenticating
+    assert(!w.taskPending && num("phase") == 1 && num("blocked") == 0);
+    w.ic.ic_state = IEEE80211_S_ASSOC;                           // the reassociation is out ...
+    fr_session.phase = Session::ReassocSent;
+    ieee80211_fr_assoc_refused(&w.ic, &a, w.ic.ic_bss, 1);       // ... and the old AP answers
+    assert(!w.taskPending && num("phase") == 3 && num("blocked") == 0);
+    ieee80211_fr_assoc_refused(&w.ic, &b, w.ic.ic_bss, 1);       // the target does
+    assert(w.taskPending && w.nsNstate == IEEE80211_S_SCAN && num("phase") == 0 && num("blocked") == 1);
+    drain();
+    printf("  only the target's refusal ends the roam\n");
+    cleanup(w);
+}
+
+// An 802.11v request the station can't follow: it answers "no suitable candidate" and stays on A with the
+// link up. Each case also shows what the request would have cost.
+static void assertStays(World &w, const char *name)
+{
+    assert(num("btmRequests") == 1 && num("btmAccepted") == 0 && num("btmRejected") == 1);
+    assert(num("lastBtmStatus") == kBtmRejectNoCandidate && num("roams") == 0);
+    const std::vector<uint8_t> &answer = w.ap[0].lastAction;     // it went to A, with the request's token
+    assert(answer.size() == 5 && answer[0] == kCatWnm && answer[1] == kWnmBtmResp && answer[2] == 7 &&
+           answer[3] == kBtmRejectNoCandidate);
+    assert(!w.switchArmed && !w.taskPending && w.ap[0].deauths == 0);
+    assert(!(w.ic.ic_flags & IEEE80211_F_BGSCAN) && !(w.ic.ic_xflags & IEEE80211_F_TX_MGMT_ONLY));
+    beacon(w.ap[0]);
+    assert(macosHappy() && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[0].bssid));
+    show(name, w);
+}
+
+// A network without 802.11r (a mesh or an office that steers its clients). v2.4.0 accepted: it
+// deauthenticated from A, the link went down and macOS left the network.
+static void btmWithoutFt()
+{
+    World w;
+    setup(w);
+    for (SimAp &ap : w.ap) plainPsk(ap);
+    ieee80211_fr_join_reset(&w.ic);                      // the association a plain WPA2 AP gives
+    *w.ic.ic_bss = *w.ap[0].node;
+    chooseRsnParams(&w.ic);
+    w.ic.ic_bss->ni_port_valid = 1;
+    assert(field("session") == "off" && w.ic.ic_bss->ni_rsnakms == IEEE80211_AKM_PSK);
+    // Such an association doesn't offer 802.11v; 802.11k stays.
+    uint8_t caps[64];
+    const size_t n = size_t(ieee80211_fr_add_caps(caps, &w.ic, w.ic.ic_bss) - caps);
+    assert(!findElement(caps, n, kElemExtCaps) && findElement(caps, n, kElemRmCaps));
+    assert(n <= ieee80211_fr_assoc_extra(&w.ic, w.ic.ic_bss));
+    const int scans = w.scansStarted;
+    apAction(w.ap[0], btmRequest(0x01 | 0x04, true));    // an AP that asks all the same
+    assert(w.scansStarted == scans);                     // answered without a scan
+    assertStays(w, "802.11v request without 802.11r: stays");
+    // If the station did leave, macOS would hear it: nothing holds the link for a move that isn't FT.
+    assert(ieee80211_fr_keep_link(&w.ic, IEEE80211_S_AUTH) == 0);
+    cleanup(w);
+}
+
+// The FT association offers 802.11v (it can follow a request).
+static void ftOffersBtm()
+{
+    World w;
+    setup(w);
+    uint8_t caps[64];
+    const size_t n = size_t(ieee80211_fr_add_caps(caps, &w.ic, w.ic.ic_bss) - caps);
+    assert(findElement(caps, n, kElemExtCaps) && findElement(caps, n, kElemRmCaps));
+    cleanup(w);
+}
+
+// The AP asked for (B) has the SSID but the station can't roam to it by FT. `spoil` makes it so.
+static void btmUnfitTarget(const char *name, void (*spoil)(World &))
+{
+    World w;
+    setup(w);
+    spoil(w);
+    apAction(w.ap[0], btmRequest(0x01 | 0x04, true));    // B named, and A is ending the association
+    assert(w.ic.ic_flags & IEEE80211_F_BGSCAN);
+    endScan(true);
+    assertStays(w, name);
+    // Weak signal doesn't move it there either.
+    moveAway(w);
+    bgscanEnds(w);
+    assert(num("weakScans") == 1 && num("weakRoams") == 0 && !w.switchArmed && macosHappy());
+    cleanup(w);
+}
+static void btmUnfitTargets()
+{
+    btmUnfitTarget("802.11v names an open AP: stays", [](World &w) {
+        ieee80211_node *n = w.ap[1].node;
+        n->ni_rsnprotos = n->ni_rsnakms = n->ni_rsnciphers = 0;
+        n->ni_rsnie = n->ni_rsnie_tlv = nullptr;
+        n->ni_rsnie_tlv_len = 0;
+    });
+    btmUnfitTarget("802.11v names an AP without FT: stays", [](World &w) { plainPsk(w.ap[1]); });
+    btmUnfitTarget("802.11v names another mobility domain: stays", [](World &w) {
+        uint8_t *mde = const_cast<uint8_t *>(findElement(w.ap[1].ies.data(), w.ap[1].ies.size(), kElemMde));
+        mde[2] ^= 0xff;
+    });
+    btmUnfitTarget("802.11v names a WPA (not WPA2) AP: stays", [](World &w) {
+        w.ap[1].node->ni_rsnprotos = IEEE80211_PROTO_WPA;
+    });
+    btmUnfitTarget("802.11v names an AP with a TKIP group key: stays", [](World &w) {
+        w.ap[1].node->ni_rsngroupcipher = IEEE80211_CIPHER_TKIP;
+    });
+    btmUnfitTarget("802.11v names an 802.1X AP: stays", [](World &w) {
+        w.ap[1].node->ni_rsnakms = IEEE80211_AKM_8021X;
+    });
+    btmUnfitTarget("802.11v names an AP that needs PMF, card has none: stays", [](World &w) {
+        w.ap[1].node->ni_rsncaps = IEEE80211_RSNCAP_MFPC | IEEE80211_RSNCAP_MFPR;
+    });
+    btmUnfitTarget("802.11v names an AP without PMF, PMF required: stays", [](World &w) {
+        w.ic.ic_caps |= IEEE80211_C_MFP;
+        w.ic.ic_flags |= IEEE80211_F_MFPR;
+    });
+    btmUnfitTarget("802.11v names another network's AP: stays", [](World &w) {
+        w.ap[1].node->ni_essid[0] ^= 1;
+    });
+}
+
+// The signal rule (chooseBtmTarget) through the driver: A at -40 dBm asks; B at `rssiB`.
+static void btmSignal(uint8_t mode, bool named, uint8_t rssiB, bool moves, const char *name)
+{
+    World w;
+    setup(w);
+    setRssi(w, 1, rssiB);
+    apAction(w.ap[0], btmRequest(mode, named));
+    endScan(true);
+    if (!moves) {
+        assertStays(w, name);
+    } else {
+        assert(num("btmAccepted") == 1 && w.switchArmed && w.ap[0].deauths == 0);
+        assert(w.ap[0].lastAction.size() == 11 && !memcmp(&w.ap[0].lastAction[5], w.ap[1].bssid, 6));
+        switchBss();
+        drain();
+        beacon(w.ap[1]);
+        assert(num("roamsDone") == 1 && macosHappy() && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[1].bssid));
+        show(name, w);
+    }
+    cleanup(w);
+}
+static void btmSignalRule()
+{
+    btmSignal(0x00, false, 20, false, "802.11v without a list, B -80 dBm: stays");
+    btmSignal(0x00, false, 50, false, "802.11v without a list, B -50 dBm: stays");
+    btmSignal(0x00, false, 65, true, "802.11v without a list, B -35 dBm: FT roam");
+    btmSignal(0x04, false, 20, true, "... A is leaving, B -80 dBm: FT roam");
+    btmSignal(0x01, true, 20, false, "802.11v names B at -80 dBm: stays");
+    btmSignal(0x01, true, 35, true, "802.11v names B at -65 dBm: FT roam");
+    btmSignal(0x05, true, 20, true, "... A is leaving, B -80 dBm: FT roam");
+    btmSignal(0x05, true, 10, false, "... A is leaving, B -90 dBm: stays");
+}
+
+// After a roam to B, a rejected request leaves the station on B: not back on A because macOS named it.
+static void btmRejectAfterRoam()
+{
+    World w;
+    setup(w);
+    moveAway(w);
+    bgscanEnds(w);
+    switchBss();
+    drain();
+    beacon(w.ap[1]);
+    assert(macosHappy() && num("roamsDone") == 1);
+    apAction(w.ap[1], {kCatWnm, kWnmBtmReq, 7, 0x00, 0, 0, 50});
+    endScan(true);                                       // B -30 dBm, A -80 dBm
+    assert(num("btmRejected") == 1 && num("btmAccepted") == 0 && num("roams") == 1 && !w.switchArmed);
+    assert(macosHappy() && IEEE80211_ADDR_EQ(w.ic.ic_bss->ni_bssid, w.ap[1].bssid));
+    show("802.11v rejected after a roam: no return to the named AP", w);
     cleanup(w);
 }
 
@@ -1459,6 +1683,12 @@ int main(int argc, char **argv)
     scanOvertakesAuth();
     apSilent();
     reassocRefused();
+    refusalFromElsewhere();
+    ftOffersBtm();
+    btmWithoutFt();
+    btmUnfitTargets();
+    btmSignalRule();
+    btmRejectAfterRoam();
     switchNeverFires();
     fallbackAfterSwitch();
     bgscanClearedFirst();

@@ -85,7 +85,7 @@ To change it, add flags to `boot-args` (OpenCore `config.plist`: `NVRAM` → `Ad
 | Flag | Effect |
 | --- | --- |
 | `-itlfastroamoff` | Turn fast roaming off completely |
-| `-itlnoft`, `-itlnorrm`, `-itlnownm` | Turn off 802.11r, 802.11k or 802.11v only |
+| `-itlnoft`, `-itlnorrm`, `-itlnownm` | Turn off 802.11r, 802.11k or 802.11v only (802.11v moves need 802.11r) |
 | `-itlnoweakroam` | Don't start a roam on weak signal; move only when the access point asks (802.11v) |
 | `-itlft8021x` | Experimental: also use 802.11r on enterprise (802.1X) networks |
 | `-itlfastroamnodefaults` | The old rule: off unless `-itlfastroam` (or `-itlft`, `-itlrrm`, `-itlwnm`) is set |

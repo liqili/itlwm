@@ -2863,7 +2863,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
                   status, ether_sprintf((u_int8_t *)wh->i_addr3));
         if (ni != ic->ic_bss)
             ni->ni_fails++;
-        ic->ic_stats.is_rx_auth_fail++;
+        ic->ic_stats.is_rx_auth_fail++; ieee80211_fr_assoc_refused(ic, wh, ni, status);
         return;
     }
     associd = LE_READ_2(frm); frm += 2;
